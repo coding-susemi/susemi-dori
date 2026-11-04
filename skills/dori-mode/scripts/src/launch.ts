@@ -167,4 +167,10 @@ const startLane = async (deps: FlowDeps, input: LaunchInput, draft: Lane, preamb
 const lastLines = (screen: string): string =>
   screen.split("\n").map((s) => s.trim()).filter(Boolean).slice(-3).join(" / ").replace(/\/(Users|home|Volumes|private)\/\S+/g, "(local path)").slice(0, 240) || "(blank)";
 
-export const quoteForPane = (arg: string): string => (/^[\w./:@=-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`);
+// Panes on Windows run PowerShell, where a single quote inside a single-quoted string is doubled rather than
+// closed with bash's '\'' — using the bash form leaves the shell waiting at a continuation prompt.
+export const quoteForPane = (arg: string): string => {
+  if (/^[\w./:@=-]+$/.test(arg)) return arg;
+  if (process.platform === "win32") return `'${arg.replace(/'/g, "''")}'`;
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+};

@@ -1,9 +1,16 @@
 import type { DoriConfig } from "./config.ts";
-import { ALIVE_STATUSES, listPanes, readScreen } from "./panes.ts";
+import { ALIVE_STATUSES, listPanes, readScreen, type Pane } from "./panes.ts";
 import type { Runner } from "./run.ts";
 
 /** Unrecognised ticks in a row before one alert names the pane. */
 export const UNRECOGNISED_ALERT_AFTER = 3;
+
+/**
+ * omo's dashboard viewer panes ("OmO Todo", "OmO Collab", "OmO Workers", "OmO DAG") carry no agent and are recreated
+ * with a new pane id as the TUI redraws. They are not lanes, so counting them as dead panes only adds noise.
+ */
+const isDashboardViewer = (pane: Pane): boolean =>
+  !pane.agent && /^OmO /.test(pane.terminal_title_stripped ?? pane.title ?? "");
 
 /** Per-pane memory across ticks: the CLI keeps one of these for the life of the loop. */
 export type DeadPaneState = { readonly unknown: Map<string, number>; readonly lastTail: Map<string, string> };
@@ -22,6 +29,7 @@ export const deadPaneTick = async (run: Runner, config: DoriConfig, seen: Set<st
   const marked = (tail: string) => config.deadPanePatterns.some((p) => tail.includes(p.toLowerCase()));
   for (const pane of await listPanes(run)) {
     if (skip.has(pane.pane_id) || (watch.size > 0 && !watch.has(pane.workspace_id))) continue;
+    if (isDashboardViewer(pane)) continue;
     if (pane.agent_status && ALIVE_STATUSES.has(pane.agent_status)) {
       state.unknown.delete(pane.pane_id);
       state.lastTail.delete(pane.pane_id);

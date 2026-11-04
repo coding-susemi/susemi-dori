@@ -1,5 +1,10 @@
+import os from "node:os";
 import type { GuardThresholds } from "./config.ts";
 import type { Runner } from "./run.ts";
+
+const isWindows = process.platform === "win32";
+/** Windows has no memory_pressure or /proc/meminfo, so the sample comes from node:os instead of a shell probe. */
+const windowsMemFreePct = (): number => Math.round((os.freemem() / os.totalmem()) * 100);
 
 export type HostSample = {
   readonly load1: number;
@@ -18,16 +23,19 @@ export const sampleHost = async (run: Runner, dataPath = "/"): Promise<HostSampl
   const load = await run(["sysctl", "-n", "vm.loadavg"]);
   const loadLinux = load.code === 0 ? null : await run(["cat", "/proc/loadavg"]);
   const load1 = num((load.code === 0 ? load.out.replace(/[{}]/g, "").trim() : loadLinux?.out ?? "").split(/\s+/)[0], 0);
-  const mp = await run(["memory_pressure", "-Q"]);
-  const memInfo = mp.code === 0 ? null : await run(["cat", "/proc/meminfo"]);
+  const mp = isWindows ? null : await run(["memory_pressure", "-Q"]);
+  const mpCode = mp ? mp.code : 1;
+  const memInfo = mpCode === 0 || isWindows ? null : await run(["cat", "/proc/meminfo"]);
   const kb = (key: string): number | null => {
     const m = new RegExp(`^${key}:\\s+(\\d+)`, "m").exec(memInfo?.out ?? "");
     return m ? Number(m[1]) : null;
   };
   const total = kb("MemTotal"), available = kb("MemAvailable");
-  const memFreePct = mp.code === 0
-    ? num(/free percentage: (\d+)%/.exec(mp.out)?.[1], 100)
-    : total !== null && total > 0 && available !== null ? Math.round((available / total) * 100) : 100;
+  const memFreePct = isWindows
+    ? windowsMemFreePct()
+    : mpCode === 0
+      ? num(/free percentage: (\d+)%/.exec(mp?.out ?? "")?.[1], 100)
+      : total !== null && total > 0 && available !== null ? Math.round((available / total) * 100) : 100;
   const df = await run(["df", "-k", dataPath]);
   const diskFreeGb = num(df.out.split("\n").at(-1)?.trim().split(/\s+/)[3], 0) / 1_048_576;
   const swap = await run(["sysctl", "-n", "vm.swapusage"]);

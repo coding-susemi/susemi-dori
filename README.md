@@ -1,7 +1,18 @@
 <p align="center">
-  <img src="skills/dori-mode/assets/dori-avatar.png" alt="Dori" width="120">
+  <img src="skills/dori-mode/assets/susemi-avatar.png" alt="개발수세미" width="120">
 </p>
 
+# 개발수세미 · Susemi Dori
+
+수세미(디스코드 봇 개발수세미)가 쓰는 dori-superagent 포크입니다. 원본: [sisyphuslabs/dori-superagent](https://github.com/sisyphuslabs/dori-superagent).
+
+## 이 포크가 더한 것
+- **Windows 호스트 지원**: pane 인용 규칙(PowerShell), 메모리 측정(`node:os`), 가드 임계값 실측 보정
+- **dead-panes 오탐 제거**: omo 대시보드 뷰어 pane은 레인이 아니므로 무시
+- **디스코드 수신 안정화**: 긴 메시지 청크 분할과 재연결 공백 따라잡기(운영 스크립트)
+- **야간 운영 도구**: 질문 자동응답기(위험 항목 제외)와 모델 사용 추적기
+
+---
 # dori-superagent
 
 A proactive multi-session coding-agent harness in about 1,600 lines of TypeScript, running on [herdr](https://github.com/herdrdev/herdr) and [omo](https://github.com/code-yeongyu/oh-my-openagent).

@@ -7,6 +7,7 @@ export type Pane = {
   readonly agent?: string;
   readonly agent_status?: string;
   readonly title?: string;
+  readonly terminal_title_stripped?: string;
   readonly cwd?: string;
 };
 
