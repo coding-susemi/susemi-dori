@@ -4,21 +4,20 @@
 
 ## 1. 개요 및 현재 검증 상태
 
-현재까지 무인 자동 점검으로 확인된 영역과, 실제 소유자 음성 입력이 필요한 대기 영역은 아래와 같이 구분된다.
+Todos 1~8 구현과 실측 검증이 끝난 항목과, 최종 승인 전에 남은 수동 검증 1건은 아래와 같다.
 
-### 무인 점검 통과 항목
-- **Discord 송신 오프라인 점검**: `ffmpeg-static` 바이너리 검증과 48 kHz 스테레오 PCM -> Opus 패킷 변환 확인, `--ffmpeg-path` 오류 주입(`FFMPEG_NOT_FOUND`) 확인.
-- **Discord 수신 사전점검**: 봇 로그인, 음성방 입장, DAVE 세션 초기화 관찰(`PRECHECK_OK`), 미입장 거부(`NOT_IN_VOICE`), DAVE 복호화 오류 경계 주입(`BLOCKED_BY_DAVE_DECRYPT`) 확인.
-- **오프라인 STT 모델**: `faster-whisper large-v3` 및 `silero-vad`의 네트워크 차단 상태 CUDA 로드·언로드, VRAM 회수, 모델 누락 거부(`MODEL_PATH_MISSING`) 확인.
-- **오프라인 TTS 모델**: `fish-speech 1.5` 오프라인 CUDA 로드 확인, 소유자 참조 음성(`reference-owner.wav`) 누락 시 작업 전 즉시 차단(`PENDING_OWNER_VOICE_SAMPLE`) 확인, XTTS 비교 합성 확인.
-- **PiOMO 본체 브리지**: 지정 본체 세션에 글 요청 전달, 완료 이벤트 수신, 기록 재조회 검증, 일시정지(`BRIDGE_BODY_PAUSED`)·연결 끊김 처리 확인.
-- **확인 채널 격리 및 오류 기록**: 홈 채널 지정 시 Discord 접속 전 거부(`CONFIRM_CHANNEL_NOT_ISOLATED`), 미등록 오류 코드 원문 기록(`--inject-unknown-error`) 확인.
-- **GPU 자원 가드**: 유휴 타임아웃 언로드, 읽기 전용 WMI(`Win32_Process`) 기반 게임·OBS 감지와 재로드 차단(`GPU_BUSY_GAME_ACTIVE`), 종료 후 재로드 허용(`gpu_reloaded`) 확인.
+### 검증 완료 항목
+- **Discord 송신 오프라인 및 실음성 재생 점검**: `ffmpeg-static` 바이너리 검증과 48 kHz 스테레오 PCM -> Opus 패킷 변환(`offline-check: ok`), `--ffmpeg-path` 오류 주입(`FFMPEG_NOT_FOUND`), 실제 음성방 재생 완료(`playback: finished`)를 확인했다.
+- **실제 휴대폰 발화 수신 및 DAVE 복호화**: `@discordjs/voice@1.0.0-dev`와 `@snazzah/davey@0.2.0` 조합으로 활성 DAVE 세션(protocol version 1, `passthroughDisabled: true`)에서 실제 휴대폰 발화 수신과 복호화(`RECEIVE_CAPTURE_OK`, `daveDecryptedPackets > 0`, `decryptFailures: 0`, `unencryptedPassthroughPackets: 0`)를 확인했다. 미입장 거부(`NOT_IN_VOICE`)와 복호화 오류 경계 주입(`BLOCKED_BY_DAVE_DECRYPT`)도 검증했다.
+- **Silero VAD + faster-whisper large-v3 한국어 3문장 실음성 전사**: 실제 휴대폰 녹음 3문장(`voice/e2e/out/stt-sample-1.wav`~`3.wav`)을 로컬 CUDA 모델로 전사해 문장당 오인식 0단어(공백 및 문장부호 제외 기준)를 확인했고, 모델 누락 거부(`MODEL_PATH_MISSING`)를 검증했다.
+- **Fish-Speech 1.5 + XTTS2 소유자 참조음 합성**: 소유자 참조 음성(`voice/models/fish-speech/reference-owner.wav`, 11.9초, 24 kHz mono)을 기준으로 Fish-Speech 1.5와 XTTS2 비교 합성(2문장 모두 1초 초과)을 완료했고, 참조음 누락 시 작업 전 즉시 차단(`PENDING_OWNER_VOICE_SAMPLE`)을 확인했다.
+- **PiOMO 본체 브리지**: 지정 본체 세션에 글 요청을 보내 완료 이벤트와 최종 답을 받고, 기록 재조회 일치와 일시정지(`BRIDGE_BODY_PAUSED`) 및 연결 끊김(`BODY_ENDPOINT_CLOSED`) 처리를 확인했다.
+- **끝단 폰-음성 통합 왕복(취소/수정/확인+청취 일치)**: 비-홈 격리 확인 채널(`1471365370723176550`, 봇 `@멘션` 금지, `discord-watch` 유입 0건)에서 실제 Discord 입력 `취소`(본체 요청 0건), `수정: <정정문>`(정정문만 1건 전달), `확인` 실발화 왕복과 소유자 청취 내용 일치(`OWNER_CONFIRMED_MATCH`)를 확인했다. 실측 지연은 소유자 결정(`#1735 -> A`)에 따라 콜드 왕복 약 55~88초(`qa-auto-confirm` 약 54.8~77.9초, 실통화 Run 9 캡처 및 확인 대기 제외 약 87.8초)다.
+- **실 GPU 유휴 해제 및 읽기 전용 WMI 게임 차단과 복구**: 유휴 만료 시 실 GPU VRAM 회수(8612 MiB -> 3379 MiB, `gpu_unloaded: idle_timeout`), 읽기 전용 WMI(`Win32_Process`) 더미 게임 프로세스(`voice-qa-dummy-game.exe`) 감지 즉시 언로드(8596 MiB -> 3361 MiB, `gpu_unloaded: game_active`), 실행 중 재로드 차단(`GPU_BUSY_GAME_ACTIVE`), 종료 후 재적재(`gpu_reloaded`)를 확인했다.
+- **확인 채널 격리 및 오류 기록**: 홈 채널 지정 시 Discord 접속 전 거부(`CONFIRM_CHANNEL_NOT_ISOLATED`)와 미등록 오류 코드 원문 기록(`--inject-unknown-error`)을 확인했다.
 
-### 소유자 실발화 대기 항목 (미검증)
-- **실제 휴대폰 발화 수신 및 DAVE 복호화**: `RECEIVE_CAPTURE_OK` 및 실음성 STT 정확도 평가는 `PENDING_OWNER_LIVE_SPEECH` 상태다.
-- **Fish-Speech 1.5 소유자 목소리 합성**: `voice/models/fish-speech/reference-owner.wav` 파일이 아직 없어 `PENDING_OWNER_VOICE_SAMPLE` 상태다.
-- **전체 F3 E2E 왕복 및 청취 확인**: 실제 음성 수신 -> 확인 채널(`확인`/`수정:`/`취소`) -> 본체 -> TTS -> 음성방 재생과 소유자 청취 일치는 아직 검증되지 않았다(`PENDING_OWNER_LIVE_SPEECH`).
+### 남은 최종 검증 항목
+- **최종 F3 수동 검증(모델 언로드 상태 폰 실발화 최종 왕복 1회)**: GPU 음성 모델이 내려간 상태에서 휴대폰 실발화, 모델 재적재, 전사, 확인 채널, 본체, 합성, 음성방 재생과 소유자 청취 일치까지 최종 확인하는 F3 수동 검증 1회만 남아 있다.
 
 ---
 
@@ -57,10 +56,11 @@ node voice/e2e/roundtrip.mjs \
 ```
 
 주요 선택 옵션:
+- `--body-timeout-ms <ms>`: PiOMO 본체 응답 완료를 기다리는 최대 시간. 기본값은 `240000`(240초)이다.
+- `--capture-timeout-ms <ms>`: 음성방에서 소유자 발화를 기다리는 최대 시간(기본 `120000`ms).
+- `--confirm-timeout-ms <ms>`: 확인 채널에서 소유자 응답(`확인`, `수정: <정정문>`, `취소`)을 기다리는 최대 시간(기본 `600000`ms).
 - `--idle-timeout-ms <ms>`: 마지막 음성 활동 뒤 GPU 모델(STT/TTS)을 메모리에서 내릴 때까지 기다리는 시간. 기본값은 `600000`(10분)이다.
 - `--game-process-names <csv>`: 읽기 전용 WMI(`Win32_Process`)로 감시할 프로세스 이름 목록(쉼표 구분). 생략 시 기본값(`crimsondesert.exe`, `obs64.exe`, `obs32.exe`, `obs.exe`)을 사용한다. 감시 대상이 실행 중이면 유휴 시간을 기다리지 않고 즉시 GPU 모델을 내리며, 해당 프로세스가 모두 닫힐 때까지 다음 음성 요청의 모델 재로드를 보류한다.
-- `--confirm-timeout-ms <ms>`: 확인 채널에서 소유자 응답(`확인`, `수정: <정정문>`, `취소`)을 기다리는 최대 시간(기본 `600000`ms).
-- `--capture-timeout-ms <ms>`: 음성방에서 소유자 발화를 기다리는 최대 시간(기본 `120000`ms).
 - `--silence-ms <ms>`: 발화 종료로 판단하는 무음 길이(기본 `1000`ms).
 - `--input-wav <경로> --confirm-mode qa-auto-confirm`: 사전 녹음된 WAV로 Discord 접속 없이 오프라인 파이프라인만 점검할 때 사용한다.
 
