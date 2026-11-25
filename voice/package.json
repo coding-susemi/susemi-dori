@@ -1,0 +1,12 @@
+{
+  "name": "susemi-voice-discord",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@discordjs/opus": "^0.11.0",
+    "@discordjs/voice": "0.19.2",
+    "discord.js": "^14.28.1",
+    "ffmpeg-static": "^5.3.0",
+    "libsodium-wrappers": "^0.8.4"
+  }
+}

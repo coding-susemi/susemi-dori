@@ -1,0 +1,832 @@
+{
+  "generated_at": "2026-11-25T06:43:21.667Z",
+  "root": "voice",
+  "file_count": 165,
+  "files": [
+    {
+      "path": "codex-relay/.codex/config.toml",
+      "bytes": 485,
+      "sha256": "a19403851725cabe3693d49ef11db77ad074bfd7950a840e3c2b0011a7e09547"
+    },
+    {
+      "path": "codex-relay/AGENTS.md",
+      "bytes": 640,
+      "sha256": "ffe156127cbc33d175757d6b87290838d8a21b639842ce20ceb9c86c068c54b3"
+    },
+    {
+      "path": "docs/voice-front-boundary.md",
+      "bytes": 18726,
+      "sha256": "325d10be442088b8ffd57af3a62f4a6dfa35153f63b88b3c4bcdd39cab987aa3"
+    },
+    {
+      "path": "docs/voice-paths-comparison-20261112.md",
+      "bytes": 11891,
+      "sha256": "f5c624d5bba2e5013067b7c2cc0d4c7664975efa8daf58e4ea13777fcfef554d"
+    },
+    {
+      "path": "docs/voice-product-discord-ops-20261113.md",
+      "bytes": 28354,
+      "sha256": "7a5290409194c5afe1a0d24b24082b17cf18cdfee2865c95c7b10dd7f396a3f2"
+    },
+    {
+      "path": "docs/voice-product-discord-paths-20261113.md",
+      "bytes": 14683,
+      "sha256": "1391941368a5f4923270634e6056475931be4d8949b7a262b0f11d988bb8b17d"
+    },
+    {
+      "path": "qa/discord/body-voice-verdict-part2.mjs",
+      "bytes": 19936,
+      "sha256": "deccc9d27508d9eb769c35dff7c3390b88958346a5cc54c5014d1f99c1ad9a44"
+    },
+    {
+      "path": "qa/discord/body-voice-verdict.mjs",
+      "bytes": 3159,
+      "sha256": "a3312a6d053354ecaf6864565fb18ccbd9e74aec7e83065afa888e46de9dccbe"
+    },
+    {
+      "path": "qa/discord/dave-live-verdict-part2.mjs",
+      "bytes": 10581,
+      "sha256": "fa934927facb9a6194383d8c9db4ae217c53fb77442279960fe2289376edf84c"
+    },
+    {
+      "path": "qa/discord/dave-live-verdict.mjs",
+      "bytes": 7587,
+      "sha256": "33a6055cbcf2ddf61f96081e23d200502c20eb2b5e85d70a66ecbd6dc988809b"
+    },
+    {
+      "path": "qa/discord/surface-evidence-audit-part2.mjs",
+      "bytes": 20053,
+      "sha256": "41297ebb0cee87df226829182dda6230dc3c5dfa638f3d0a75d688cefc03757a"
+    },
+    {
+      "path": "qa/discord/surface-evidence-audit.mjs",
+      "bytes": 14874,
+      "sha256": "6f95daa15b7ffb6293ba289d2a107325e2431a71340f85480196bc769a37e8dd"
+    },
+    {
+      "path": "qa/discord/transport-proof-part2.mjs",
+      "bytes": 13052,
+      "sha256": "7718312a8682fd8e622f5c01a374d49a6d1892c06b2e08bae6afd1a3c14a91ab"
+    },
+    {
+      "path": "qa/discord/transport-proof.mjs",
+      "bytes": 12447,
+      "sha256": "c35abd8d2113a0cd1478395c4f3b9334974459f79829bc5565c55715a22ff10c"
+    },
+    {
+      "path": "qa/front/baseline-regression.test.mjs",
+      "bytes": 5805,
+      "sha256": "0117d2020758f4a8239aa9fe392497ec79b9fb465c7564b55e30133e23b03b89"
+    },
+    {
+      "path": "qa/front/baseline.mjs",
+      "bytes": 7100,
+      "sha256": "9de49704de68313161993643dd9540ff6e02fb02861fcc21677758ac21c25d4c"
+    },
+    {
+      "path": "qa/front/body-probe.mjs",
+      "bytes": 6879,
+      "sha256": "0c2fdc436b05ca012e060401cf08da8f0396c5e6d6f69a2c69a0d8fcdbcb0cfe"
+    },
+    {
+      "path": "qa/front/device-page-check.mjs",
+      "bytes": 10743,
+      "sha256": "ae3b43333a9d338d2ab67e9f13ffcc0f07765c237c53f151ebbbe5e0eac57e84"
+    },
+    {
+      "path": "qa/front/docs-check.mjs",
+      "bytes": 4003,
+      "sha256": "2e7ce2d2386e39501007bd635010babe028aec49f2b8e8e40c7482831a69eb91"
+    },
+    {
+      "path": "qa/front/e2e-fixture.mjs",
+      "bytes": 15077,
+      "sha256": "60bbdbcbbc02b5e3577a016228ea8e92bc8958d44fcc6f03952413f5ada0e27e"
+    },
+    {
+      "path": "qa/front/engine-latency.mjs",
+      "bytes": 26413,
+      "sha256": "1a536124df576fdb90d23740944fa8da21d550e438c7028125390b41cf00f800"
+    },
+    {
+      "path": "qa/front/fixture-playback.mjs",
+      "bytes": 3014,
+      "sha256": "80fe47c65e5a6adf7b4ba626613c1a582203e6f2de63eef2c65023a4819f2abf"
+    },
+    {
+      "path": "qa/front/utterances.json",
+      "bytes": 576,
+      "sha256": "fc19aef702756f941470c06d09e5a9d53e8503d379444a617f3c3cc676c5bbb9"
+    },
+    {
+      "path": "qa/product/audio-write-trace-part2.mjs",
+      "bytes": 15342,
+      "sha256": "ef1aa19e0e9434217ca60cca1bdd628ebaff2137cdbd1a0780963925cf7e809a"
+    },
+    {
+      "path": "qa/product/audio-write-trace.mjs",
+      "bytes": 14909,
+      "sha256": "fe918023153fdbbac8fa86e2c6ad0b098a7319f5a5649150dc22f9ea394ef98f"
+    },
+    {
+      "path": "qa/product/body-mcp-roundtrip.mjs",
+      "bytes": 8489,
+      "sha256": "24de817e1142c9d65833b96ef319c59c075753cbd9d4170e3b69a63d4976be47"
+    },
+    {
+      "path": "qa/product/docs-check.mjs",
+      "bytes": 3943,
+      "sha256": "edfe92a37575323884e6619001c609e87f134dec83eafbfd78f80c64fef22b19"
+    },
+    {
+      "path": "qa/product/guard-20261121-part2.mjs",
+      "bytes": 11707,
+      "sha256": "96f9d85c153f3b3f72c582c1f2594998d1d0cd4d8912c16facbd8a3b875ad3ca"
+    },
+    {
+      "path": "qa/product/guard-20261121.mjs",
+      "bytes": 12745,
+      "sha256": "ed5d406aaca08d318f8036e5eb7d540766eab9776517a86cdceba2b4977b520e"
+    },
+    {
+      "path": "qa/product/guard.mjs",
+      "bytes": 8877,
+      "sha256": "4b4ae1a9500d7fd4f5faa5e362fc3c5805ba42f194f9e80072b5db6e670114a1"
+    },
+    {
+      "path": "qa/product/product-voice-route-probe.mjs",
+      "bytes": 15378,
+      "sha256": "a71bb2beaa0cd5250162edc7b3d39bbb6401abf01fff8710d77cb5f1837bfd5c"
+    },
+    {
+      "path": "qa/product/ptt-capture-evidence.mjs",
+      "bytes": 7922,
+      "sha256": "72b7ade9f74c572394c03b89f45baf7fe931c67933321cdbe33781382eb75d2a"
+    },
+    {
+      "path": "qa/product/ptt-capture-sidecar.mjs",
+      "bytes": 18841,
+      "sha256": "bc416beeafcf0dd0a0dccb1fd9c2a8a19f578645d4d8a4a3dc655ca35b994d19"
+    },
+    {
+      "path": "qa/product/ptt-capture.mjs",
+      "bytes": 15282,
+      "sha256": "87c59cba88e53a8f212872b725e4251a0eaffdff823cf81308cd56f1290eb665"
+    },
+    {
+      "path": "qa/product/ptt-guard-proof.mjs",
+      "bytes": 5420,
+      "sha256": "695d705e8d6bafaf572f51d5cd05a462fe491e5d0afe7d2b3bc9041813ef393d"
+    },
+    {
+      "path": "qa/product/ptt-verdict.mjs",
+      "bytes": 22606,
+      "sha256": "54bc52a7f925abe498537cb9e4bf83c47e006ad6f27986dedd65cc3c5f24b37f"
+    },
+    {
+      "path": "qa/product/readonly-git-guard-part2.mjs",
+      "bytes": 3932,
+      "sha256": "863cf2daea95129af7152c8503d0f717a6ba174f7734551204f1897576207e29"
+    },
+    {
+      "path": "qa/product/readonly-git-guard.mjs",
+      "bytes": 11881,
+      "sha256": "62f01a8d22ba008520d4f30e15b9b0e6573cd372559f47a2cd05322c6652d034"
+    },
+    {
+      "path": "qa/product/tools-roundtrip.mjs",
+      "bytes": 6826,
+      "sha256": "1eb8929a508791c9f1661550d4bf0d372b3a92bc66046a172ae7aa3ddde6eb45"
+    },
+    {
+      "path": "qa/product/u2-voice-probe-part2.mjs",
+      "bytes": 7399,
+      "sha256": "df709e571e0509af0f7d041476f0dfe1d6f58037fca6082b39c55109dd7d361a"
+    },
+    {
+      "path": "qa/product/u2-voice-probe.mjs",
+      "bytes": 8529,
+      "sha256": "efdd2ceb41ff7ab8f51f9b32c1333121a37f732ae34bba4aad918fffb68f639b"
+    },
+    {
+      "path": "src/adapters/body-endpoint/client.mjs",
+      "bytes": 4916,
+      "sha256": "f135d2832ab9c98cf3921ad7d2b54a464e818d5820e32c1817f50637c0ef6c31"
+    },
+    {
+      "path": "src/adapters/body-endpoint/connect.mjs",
+      "bytes": 1442,
+      "sha256": "b118b2c4b5df61b4c301788fd9cdb4a7cb07bf56b2cf6d3ee1dbde9cf45c0136"
+    },
+    {
+      "path": "src/adapters/body-endpoint/discover.mjs",
+      "bytes": 3731,
+      "sha256": "ed6aca3b039fd2dbd3520437892b74d243b652e1e0ed9e76f642033054f0679a"
+    },
+    {
+      "path": "src/adapters/body-endpoint/errors.mjs",
+      "bytes": 898,
+      "sha256": "1b6c2a5fdfb65852c250002a7bbab405a20375eb861fa223b8bd05e701979761"
+    },
+    {
+      "path": "src/adapters/body-endpoint/port.mjs",
+      "bytes": 8543,
+      "sha256": "ff6d7f4a29613a1e2cd9a56852f6bc4e4a15d4b7f7f92ed9e5ee2f76315131ea"
+    },
+    {
+      "path": "src/adapters/body-endpoint/prefaces.mjs",
+      "bytes": 995,
+      "sha256": "0f0c768b628e7fb0da078c33369ba23e2175981e4c6099c19efc12ffea7ae8fc"
+    },
+    {
+      "path": "src/adapters/body-mcp/cancel-gate.mjs",
+      "bytes": 1541,
+      "sha256": "6429b7ce107b64388c903757a420b06dd53deb2adbb1f572d650a0ad34cdb6a6"
+    },
+    {
+      "path": "src/adapters/body-mcp/cli.mjs",
+      "bytes": 3320,
+      "sha256": "9b52d27bba2d77255a53368d2dc4b63ec85056c19c766c2ba9ccf8f630d7ec48"
+    },
+    {
+      "path": "src/adapters/body-mcp/protocol.mjs",
+      "bytes": 2917,
+      "sha256": "20808c0e8a8152856d93bc3812b59e3a55fe2eaf6c2f1a36f20f1d255f0e23a4"
+    },
+    {
+      "path": "src/adapters/body-mcp/server.mjs",
+      "bytes": 13515,
+      "sha256": "5be627c4ea27f42259ca11e307ac11f01a1170759de744f896399a6cade9e9d0"
+    },
+    {
+      "path": "src/adapters/body-mcp/single-send.mjs",
+      "bytes": 1278,
+      "sha256": "954b0ac127a8f050249bd4def553ee7f1b348ede64aea3886359c50d54415e11"
+    },
+    {
+      "path": "src/adapters/body-mcp/speakable.mjs",
+      "bytes": 3846,
+      "sha256": "d161702fb759c703a22f141cc6d40cb3d407ddb405bffd071ff3abbb610ea5a2"
+    },
+    {
+      "path": "src/adapters/device-page/capture-worklet.js",
+      "bytes": 810,
+      "sha256": "784fc76bb7b1ba26dd7f35eb5506fd7e386dde0e7c1df8ae665a00c1b8311a25"
+    },
+    {
+      "path": "src/adapters/device-page/page.html",
+      "bytes": 330,
+      "sha256": "d5775bda1984f84e882be400f92fdc76d5b22a8b44edfbd22dec3e1a4dd04f13"
+    },
+    {
+      "path": "src/adapters/device-page/page.js",
+      "bytes": 5608,
+      "sha256": "a3e048f6a1321ba9526477d2bc1af6e49040d6e2f40bb009eb07f67dc0f6c606"
+    },
+    {
+      "path": "src/adapters/device-page/playback-worklet.js",
+      "bytes": 3136,
+      "sha256": "ef6151464dba6a2f18a685ae15c1aa1b50a2b39ed5b168bc858472cb767f0b4c"
+    },
+    {
+      "path": "src/adapters/device-page/server.mjs",
+      "bytes": 7977,
+      "sha256": "88ed7e657c0d6bbbcd5c190f9bd8144e4e174f1414b5dde5bfd3c21ea7bff1d3"
+    },
+    {
+      "path": "src/adapters/device-page/vad.mjs",
+      "bytes": 1122,
+      "sha256": "6cb1be97d43ae3dcbf486fa1050866447598981c248641e40b6754e59de0a9b2"
+    },
+    {
+      "path": "src/adapters/discord-device/audio.mjs",
+      "bytes": 4104,
+      "sha256": "f4b6da32302f736ebdd177deef47fa7988d6d6ce3c65f55a3bded7e197616928"
+    },
+    {
+      "path": "src/adapters/discord-device/device.mjs",
+      "bytes": 10203,
+      "sha256": "851d9e966cbbc6a8a448ac345a7a9a5a21cb0aeb88a1014524f735e5b76fe3b0"
+    },
+    {
+      "path": "src/adapters/discord-device/gateway-session.mjs",
+      "bytes": 5976,
+      "sha256": "a894553f230a406a451d63356c5805be791e573708e3213eeb400aede6dcd4be"
+    },
+    {
+      "path": "src/adapters/discord-device/product-dave-diagnostics-part2.mjs",
+      "bytes": 2545,
+      "sha256": "c4faf719537853b4a89c188b430a441f1f4593a2efb24736e0af2ee9a73fc3e9"
+    },
+    {
+      "path": "src/adapters/discord-device/product-dave-diagnostics.mjs",
+      "bytes": 9537,
+      "sha256": "9cc848f7c3edb0eb2d4e4941846e7de4ddb1afabbefa65e6b3f7288c5a12ade7"
+    },
+    {
+      "path": "src/adapters/discord-device/product-dave-repair.mjs",
+      "bytes": 4573,
+      "sha256": "643e9b029fea37579d301fcc91639ae22e76b4bdd75bcaf848134f699b5f0853"
+    },
+    {
+      "path": "src/adapters/local-audio/adapter.mjs",
+      "bytes": 12831,
+      "sha256": "de18bd7f9fcc2c99990201811f2b34a03d14465098f0de6223f10399701acd41"
+    },
+    {
+      "path": "src/adapters/local-audio/gpu-process-guard.mjs",
+      "bytes": 3853,
+      "sha256": "8f8b0a602d231b1ac745d19adc275f20bb6d6eb64832388fb77b8eab13b6e376"
+    },
+    {
+      "path": "src/adapters/local-audio/heami-tts.mjs",
+      "bytes": 3873,
+      "sha256": "f2132ed006df96c4095940a8b200e3d456e32f213cfc6f46ea480d306c0234e9"
+    },
+    {
+      "path": "src/adapters/local-audio/runtime.mjs",
+      "bytes": 7358,
+      "sha256": "cbe3bfbed839e76353b6f8d715fd745017e7e57a41ac744ba9120f16dc8f45a9"
+    },
+    {
+      "path": "src/adapters/local-audio/worker.py",
+      "bytes": 11796,
+      "sha256": "12604b4275b3e4e410ebe20a4005b6fd2e2030deb059b232f7c3f8ae9965f68a"
+    },
+    {
+      "path": "src/adapters/product-audio/README.md",
+      "bytes": 3856,
+      "sha256": "8e7e43a29e513aac4fe593de36571c9e4d99cf6883337322410ed76f62952877"
+    },
+    {
+      "path": "src/adapters/product-audio/pcm-core.hpp",
+      "bytes": 2572,
+      "sha256": "6bcbae3bd9f1a95f42a7f5cffaf607831742dff8eb4173c5a2c1028e454e9827"
+    },
+    {
+      "path": "src/adapters/product-audio/probe.mjs",
+      "bytes": 2906,
+      "sha256": "9981c87fb012223d347ef9df1b92332b1bedac235fafab288fe3d901a2d2fc6e"
+    },
+    {
+      "path": "src/adapters/product-audio/protocol.mjs",
+      "bytes": 6138,
+      "sha256": "7e435680782541f0b8a1c3cabaf6f10dff268d6011d9aa151bb4ba59618aa500"
+    },
+    {
+      "path": "src/adapters/product-audio/render-sessions.cpp",
+      "bytes": 9530,
+      "sha256": "33154e607f40f4a375f1a4669d0cbbf2c653b681061bfb039cb6d4ceaf7299b8"
+    },
+    {
+      "path": "src/adapters/product-audio/render-sessions.exe",
+      "bytes": 185344,
+      "sha256": "5cbf33058093a75cf227fe5b073d4908f8693922936b2937fa5a1d6ebbadb391"
+    },
+    {
+      "path": "src/adapters/product-audio/voicemeeter-plan.mjs",
+      "bytes": 8128,
+      "sha256": "e43c2a6adf3be27c5dd7bf15003c6dd2e1cbae9865ab83a34601602034c2e07b"
+    },
+    {
+      "path": "src/adapters/product-audio/voicemeeter-route.mjs",
+      "bytes": 10201,
+      "sha256": "b19b4065ec82b048eec2b499a83d0f84c2ac73e89683d9a5b5369239d0b10cf5"
+    },
+    {
+      "path": "src/adapters/product-audio/voicemeeter-route.ps1",
+      "bytes": 10370,
+      "sha256": "a52fc375430d37aa9d0c8d106826524248d41d714f8fc8ea12b7268baca47580"
+    },
+    {
+      "path": "src/adapters/product-audio/wasapi-bridge.cpp",
+      "bytes": 40204,
+      "sha256": "13f32956e896a9d21aba7bbba40c1bb5ea7007614b3d94a56557e491da273096"
+    },
+    {
+      "path": "src/adapters/product-audio/wasapi-bridge.exe",
+      "bytes": 242176,
+      "sha256": "10c0d7dcf8e097ca637c5649eaf2c2f038647f55dfe6b71a5276f15e377fffe4"
+    },
+    {
+      "path": "src/adapters/product-audio/windows-audio.mjs",
+      "bytes": 10669,
+      "sha256": "e8d08a6e6490d693814149734e7dab5d2ead7cc17e549b2f2dba7d9e3f8045e4"
+    },
+    {
+      "path": "src/adapters/ptt-page/page.html",
+      "bytes": 921,
+      "sha256": "11dac2e2606c489b8ea40da5ed6a524284a551d124885fcca4a758d87a65a123"
+    },
+    {
+      "path": "src/adapters/ptt-page/page.js",
+      "bytes": 7789,
+      "sha256": "c30873c7a7149b50c53a169231a7f3659b4d47b30e6dd0a8598817864d2f64dd"
+    },
+    {
+      "path": "src/adapters/ptt-page/server.mjs",
+      "bytes": 10469,
+      "sha256": "c8e9866a0856cf040429d5c731101910176dd19b6fd0e6dea86adc38a4b72656"
+    },
+    {
+      "path": "src/cli/front-discord-heami-part2.mjs",
+      "bytes": 13258,
+      "sha256": "74d9f2a30f1b4fc2a631a7eaba425c261bb1e9e621d7194889de56e693828bb4"
+    },
+    {
+      "path": "src/cli/front-discord-heami.mjs",
+      "bytes": 17673,
+      "sha256": "667c1c5ddb41066eaae0514153f8b70808bc83fad186b5827a4adc2cf33d425f"
+    },
+    {
+      "path": "src/cli/front-discord.mjs",
+      "bytes": 11918,
+      "sha256": "c361a3bd972b98984ded1f7dd91b073448a209a881ec31ad6cb862ce4faaa93f"
+    },
+    {
+      "path": "src/cli/front-ptt.mjs",
+      "bytes": 13599,
+      "sha256": "094cccac69363a7230029cff8e0c40102e0639dfd8120200bed55feade66c4a6"
+    },
+    {
+      "path": "src/cli/front.mjs",
+      "bytes": 12343,
+      "sha256": "8208d24828e2eecb76633ab1faf680d4dfaab36b5ddfacaa9e8eb0f488a3742e"
+    },
+    {
+      "path": "src/cli/product-discord.mjs",
+      "bytes": 12893,
+      "sha256": "b326b7d7cbfca58aafb127cc94778afcbebb2db7b6a8753ecfcd3613b3e00839"
+    },
+    {
+      "path": "src/core/events.mjs",
+      "bytes": 5173,
+      "sha256": "f6c9c6b8ff01ba375b44a1c6cccaea349eafd9d53838305454fdb93f4f43a951"
+    },
+    {
+      "path": "src/core/pcm.mjs",
+      "bytes": 2935,
+      "sha256": "9988a9ffc64c38e11bd87898eef4efc1558dbf0e3204b5c704a92aa939431c14"
+    },
+    {
+      "path": "src/core/resources.mjs",
+      "bytes": 2643,
+      "sha256": "2f64095dd4709dcd52d7b968d345847ab6d55708286d1ab8e3befed4ca20291d"
+    },
+    {
+      "path": "src/core/router/README.md",
+      "bytes": 3465,
+      "sha256": "7da69a0fce17bbeb82e718d8eecb153a1e060056a4ba565bca87602a5c8377bf"
+    },
+    {
+      "path": "src/core/router/index.mjs",
+      "bytes": 19534,
+      "sha256": "0e7377728e2f891c4cd00e612a3350650d3747dde2ace4253c8c0c8207d45b1c"
+    },
+    {
+      "path": "src/core/speech.mjs",
+      "bytes": 12753,
+      "sha256": "0ae69fb8fe257e47f0d8e4901fb40eba9c0922ed6235ed49c2385f8bd2ff1bc4"
+    },
+    {
+      "path": "src/core/state.mjs",
+      "bytes": 13999,
+      "sha256": "ffe3284a1c121f0934155d28720112580dec94b6ca539f25dd485c1ee2cf45b9"
+    },
+    {
+      "path": "src/front/body-tools-track.mjs",
+      "bytes": 8199,
+      "sha256": "20cdb0599cfb861eab252f02664b394b88e62596dea9088eaf242518edee1bcc"
+    },
+    {
+      "path": "src/front/body-tools.mjs",
+      "bytes": 9603,
+      "sha256": "bd37c3bbe79fe3e7f9721cb3396fed54ba0cd4abd480ae8f28dafeea45dce557"
+    },
+    {
+      "path": "src/front/coordinator-heami.mjs",
+      "bytes": 17219,
+      "sha256": "b8354d4b2c38533c31cfbad5bcb33ee1a143e51ae2ddc61a19aa54f123904bd6"
+    },
+    {
+      "path": "src/front/coordinator.mjs",
+      "bytes": 11362,
+      "sha256": "2bcc0d7e57f894da82d957a023e6c26f99931fb71a1647a4139c2126d3cd8c24"
+    },
+    {
+      "path": "src/front/engine-asr-warm.mjs",
+      "bytes": 1590,
+      "sha256": "3baec9179420ea4f02597b961d880bd54a009e5b87a1b34444a7fea5172006ce"
+    },
+    {
+      "path": "src/front/engine-local.mjs",
+      "bytes": 10306,
+      "sha256": "5a11aafd2359f538dd624518cd30caed15e58ef0de28d65f17eefb10dc559b8c"
+    },
+    {
+      "path": "src/front/engine-stages.mjs",
+      "bytes": 2209,
+      "sha256": "b960b27acf524db3523a1d9a60be53499ddc1b2bbcf5c31ac580825ed678ff7a"
+    },
+    {
+      "path": "src/front/intent.mjs",
+      "bytes": 2274,
+      "sha256": "3d1aff85042579b26480c8875eeee7da684b34186f0a515ce7ca9491d1d43f5e"
+    },
+    {
+      "path": "src/front/phrases.mjs",
+      "bytes": 2152,
+      "sha256": "6ec06657bddd65d0b1bec5e268bd31522af27e25e5869821a12a446ebbaf7414"
+    },
+    {
+      "path": "src/front/product-discord-relay-part2.mjs",
+      "bytes": 8791,
+      "sha256": "086e20da76e2dc8f20cf76b7c4d15789a525173d425993211cc2450916e04e4d"
+    },
+    {
+      "path": "src/front/product-discord-relay.mjs",
+      "bytes": 12614,
+      "sha256": "fc19c4c4d2f4f8c7e4f4f5bc0a63b724590870aa359235950eda8bc415eb0f18"
+    },
+    {
+      "path": "src/front/ptt-flow.mjs",
+      "bytes": 8367,
+      "sha256": "b18c82ec6bda27c835020589ca63bbfed044719253d2bf8f81bdccd176726af8"
+    },
+    {
+      "path": "src/front/speech-chunks.mjs",
+      "bytes": 3692,
+      "sha256": "2d0687c896e8811366cd71472cb4f4381e1866ae9930ba35a7117cce81192033"
+    },
+    {
+      "path": "test/audio-write-trace-part2.test.mjs",
+      "bytes": 19099,
+      "sha256": "57122efa096af25b90e77ebd14b6ccbe78a9d4e5bf870301bee262162c339333"
+    },
+    {
+      "path": "test/audio-write-trace.test.mjs",
+      "bytes": 15947,
+      "sha256": "d4cd318f966755c6b443326c04181919e087795ae32906c844f5ffc5fd4d2cd5"
+    },
+    {
+      "path": "test/body-endpoint-write.test.mjs",
+      "bytes": 14730,
+      "sha256": "f02c3f08178ac2fc92a936b14920e5b1c2db166791d92fe7e2ff918f944bc746"
+    },
+    {
+      "path": "test/body-endpoint.test.mjs",
+      "bytes": 11562,
+      "sha256": "f77f327db8032c95e80fff80750b1013a6323c17c33cd8d539b63ccf3175b867"
+    },
+    {
+      "path": "test/body-mcp-part2.test.mjs",
+      "bytes": 15043,
+      "sha256": "bd097672604bce29d48db210d11d7c99e92fca659580995dfb5ba739f736951e"
+    },
+    {
+      "path": "test/body-mcp.test.mjs",
+      "bytes": 10860,
+      "sha256": "dadb4a63d109dabb47bfc7428dc71f09fa15e4ad1c125525b26c913182c0b6bc"
+    },
+    {
+      "path": "test/body-tools-part2.test.mjs",
+      "bytes": 16754,
+      "sha256": "5722b452c19a3929b098159126ec3bb9781422d80c6718a1a238a75db94368c7"
+    },
+    {
+      "path": "test/body-tools.test.mjs",
+      "bytes": 15741,
+      "sha256": "92a4ec952469debbe43ba96869309c83507b32ebe61be7c3df8fe5ff32adcd28"
+    },
+    {
+      "path": "test/body-voice-verdict.test.mjs",
+      "bytes": 18819,
+      "sha256": "14edff7f956ba1e65e0b2b1e27f129b629d6f3efb1f6c53651f5cbb36bdf842c"
+    },
+    {
+      "path": "test/dave-live-verdict.test.mjs",
+      "bytes": 14817,
+      "sha256": "01d20f94e4fb029a677752ad383feeed4ccc96eb056c0720cccb02918d9bbc82"
+    },
+    {
+      "path": "test/device-page.test.mjs",
+      "bytes": 12090,
+      "sha256": "c8b564f831f03cc45b36ad15516394d07681c9e3eee41607039923e2dd0fd236"
+    },
+    {
+      "path": "test/device-playback.test.mjs",
+      "bytes": 9813,
+      "sha256": "bf40adbe4ad38c14ef9bcbb69c6c0b1802f876f3fe8c9cbddea4c7034c2df802"
+    },
+    {
+      "path": "test/discord-device.test.mjs",
+      "bytes": 16501,
+      "sha256": "b0c610e397585b863051aeba427b6d81d1f18c68e4b1a2691092077333648c85"
+    },
+    {
+      "path": "test/front-asr-warm.test.mjs",
+      "bytes": 5182,
+      "sha256": "04d227e498c8a4dea31337db979fa9d669ac852554c3666a484812b7e2b5c7be"
+    },
+    {
+      "path": "test/front-cli-watch.test.mjs",
+      "bytes": 3519,
+      "sha256": "24205efc90b9c23781316cc4a1d26a89b745b2955d67efffe0abab10bd1cd6bb"
+    },
+    {
+      "path": "test/front-composition.test.mjs",
+      "bytes": 7106,
+      "sha256": "3fa2e598e76bb9c2dc6cf303c78da662268197fbb749c73d7b8a1ffc5b065fa2"
+    },
+    {
+      "path": "test/front-coordinator.test.mjs",
+      "bytes": 16459,
+      "sha256": "5cc024aae0e9386860daa8311ca5f0a1a77076a00311f74e473c78355a8592a6"
+    },
+    {
+      "path": "test/front-discord-heami.test.mjs",
+      "bytes": 18693,
+      "sha256": "410de2b3be6ce17851e9a5b88e1f6893e327d27c97112c7f04d23333f45e5156"
+    },
+    {
+      "path": "test/front-discord.test.mjs",
+      "bytes": 15846,
+      "sha256": "fd5e76464aa4a915f6c40eebac447a78cd6aaf37ff72f4a557cf63713a276b0f"
+    },
+    {
+      "path": "test/front-engine.test.mjs",
+      "bytes": 35053,
+      "sha256": "e5aa1bfb9b8870a017ec47f25fb29fcccbfb3178ac9f465308e8a0eb132839b9"
+    },
+    {
+      "path": "test/front-intent.test.mjs",
+      "bytes": 1825,
+      "sha256": "fd5510bf45b9a4e7f0ba4583906fdbdfb54c1aaa0e9b592803bc7d7c29dd8fc4"
+    },
+    {
+      "path": "test/front-ptt-capture.test.mjs",
+      "bytes": 12846,
+      "sha256": "110f132dee7fc85d5fb39b001ce844e5c7b4ef941b19c55dd35ccb5252492ecc"
+    },
+    {
+      "path": "test/front-ptt-part2.test.mjs",
+      "bytes": 8585,
+      "sha256": "68957655445a239d294455b3522c6c1c7e4871bdb3dfae829b4f28f6a1e6b094"
+    },
+    {
+      "path": "test/front-ptt.test.mjs",
+      "bytes": 8322,
+      "sha256": "e88243ba37d7887081d041f647921e814a3f5ec134d6cbee3a888ad1694ad76b"
+    },
+    {
+      "path": "test/front-speech.test.mjs",
+      "bytes": 7254,
+      "sha256": "836ba543fb91b569839290ad9a6bbe3e8cdeb78325917a5819e5fce3e26e06c6"
+    },
+    {
+      "path": "test/guard-20261121-part2.test.mjs",
+      "bytes": 17416,
+      "sha256": "f68b553bfb15acc34aa710e09dde89a1d6b664a33ab3fd919c65914fba6f6af8"
+    },
+    {
+      "path": "test/guard-20261121.test.mjs",
+      "bytes": 11477,
+      "sha256": "1ec3af7701c295de2536c430e065c57b719a754de5b5d3b151f863ebd991bf53"
+    },
+    {
+      "path": "test/heami-tts.test.mjs",
+      "bytes": 14281,
+      "sha256": "58309871911dd061d187dedcb746860ea90ec907b495dfef254ac7967613dffb"
+    },
+    {
+      "path": "test/local-audio.test.ts",
+      "bytes": 37970,
+      "sha256": "a7095c39b7c667d0e3747e2ac3529a98f4cd5cec02db596ab3f1a45dda00a83c"
+    },
+    {
+      "path": "test/product-dave-diagnostics-r1.test.mjs",
+      "bytes": 12882,
+      "sha256": "f3b538954fcdb150136223aa3c0dff296614ddfb9c0dd0b33e85837dfe1691a3"
+    },
+    {
+      "path": "test/product-dave-diagnostics-r2.test.mjs",
+      "bytes": 6016,
+      "sha256": "7f9606b372f7ba8397c92c9ad33f5b100b013269fa1847eacc4271ef7b53e04a"
+    },
+    {
+      "path": "test/product-dave-diagnostics.test.mjs",
+      "bytes": 13811,
+      "sha256": "b54519ecfbafc446aa884d4eb08d04c1ebda78e0556a68044927014b380cfb0f"
+    },
+    {
+      "path": "test/product-discord-relay-part2.test.mjs",
+      "bytes": 7727,
+      "sha256": "7c2039140744544c4119c039bc589f293de3e35d65eda574a3f20597da95648d"
+    },
+    {
+      "path": "test/product-discord-relay-r1.test.mjs",
+      "bytes": 11804,
+      "sha256": "6c7b99f70b008b22a7f756b6229e30ebef3872637d023a3b948d135b96193c32"
+    },
+    {
+      "path": "test/product-discord-relay.test.mjs",
+      "bytes": 11440,
+      "sha256": "a313db4060189c36f7af80a03c9c1ee56be1274f551e242036917bd1eaab5cb9"
+    },
+    {
+      "path": "test/product-guard.test.mjs",
+      "bytes": 11253,
+      "sha256": "f4aaa4efd2356e8d8cc97ad7329bccc229c455383b018ae3981148d7f6aa3673"
+    },
+    {
+      "path": "test/product-voice-route-probe.test.mjs",
+      "bytes": 12899,
+      "sha256": "f2d692ed0a00b99a838f35ad045f6ec8788abf3ce8f68de8cfca8a9b36415045"
+    },
+    {
+      "path": "test/product-voicemeeter-route.test.mjs",
+      "bytes": 13573,
+      "sha256": "4892e406c5aba872bda0948b1523d525d4ba7466cee1b040cc8d48719fed14f9"
+    },
+    {
+      "path": "test/product-windows-audio-core.cpp",
+      "bytes": 3767,
+      "sha256": "198226277f172f2dbce635f1317c094f5e51cabd31c990786dbc25840c0ae67a"
+    },
+    {
+      "path": "test/product-windows-audio-core.exe",
+      "bytes": 175104,
+      "sha256": "459007db9c0130d3e78c4bb37f7180b4c3139b68423e917d6515b5346ac9e975"
+    },
+    {
+      "path": "test/product-windows-audio-native.test.mjs",
+      "bytes": 4340,
+      "sha256": "711b364ede0e059ca3616eb86e3a248841f6f0e0f29f499e44185e96bf3324cf"
+    },
+    {
+      "path": "test/product-windows-audio.test.mjs",
+      "bytes": 10585,
+      "sha256": "7c4973f090673faa18bb995e1c460af8e9ec5c11d88026bd542007472f20f96d"
+    },
+    {
+      "path": "test/ptt-capture-regression.test.mjs",
+      "bytes": 4939,
+      "sha256": "e1549bb2cb203e5a96770d04a0b996ac8cf8aef5150f76100b9a5bf684a8a0d3"
+    },
+    {
+      "path": "test/ptt-capture-sidecar.test.mjs",
+      "bytes": 15137,
+      "sha256": "3994369db4458fd9e4d32a0f55bce136e95878ce7b795685811f2fe9a43e1c7e"
+    },
+    {
+      "path": "test/ptt-capture.test.mjs",
+      "bytes": 15216,
+      "sha256": "3f1b8fd172eb3fb62f5f1e5288c3e74a3fefe0cadde1c08ebed1abb4ce39b192"
+    },
+    {
+      "path": "test/ptt-guard-proof.test.mjs",
+      "bytes": 9847,
+      "sha256": "88cdf00ed64342ed92ceb0090b62add23582dc9fa94292e825914bc4ce7e3c4d"
+    },
+    {
+      "path": "test/ptt-page.test.mjs",
+      "bytes": 13612,
+      "sha256": "27252ae24f3f8fd5eafa0381625a8dcb62acf084c321d87c68146d2d2aa6905b"
+    },
+    {
+      "path": "test/ptt-verdict.test.mjs",
+      "bytes": 14072,
+      "sha256": "58e434a91053d0b5db46496091e636fd6091580e631676d17e57ecb957431c36"
+    },
+    {
+      "path": "test/support/fake-endpoint.mjs",
+      "bytes": 3578,
+      "sha256": "c35919e7d41bfaaea5680ab1be9747aef918fabc491d2a1b17f8788196022684"
+    },
+    {
+      "path": "test/support/ptt-capture-fixtures.mjs",
+      "bytes": 12193,
+      "sha256": "90380d7048e62d19ca9bfba6cd2c14cba968ca4b829e83e31b85599b8acf41a6"
+    },
+    {
+      "path": "test/surface-evidence-audit-part2.test.mjs",
+      "bytes": 18213,
+      "sha256": "3aa014b03b38c51271506334d8edda3870d02524dffcdf461144ff9951a69a08"
+    },
+    {
+      "path": "test/surface-evidence-audit.test.mjs",
+      "bytes": 14969,
+      "sha256": "53008c8921d6ea313fc585116a3a7bf8e3e5f0a3a4b96a744a2503c0bbf696b7"
+    },
+    {
+      "path": "test/u2-voice-probe-part2.test.mjs",
+      "bytes": 11039,
+      "sha256": "d11ca3b15965bab53d35d8e9ef6cd602ce11096240bd3048309ecdc5e80f22ed"
+    },
+    {
+      "path": "test/u2-voice-probe.test.mjs",
+      "bytes": 12269,
+      "sha256": "97875e0769699e5e1761a086255305f61ef580f8dfebc32614ae1b010438c222"
+    }
+  ]
+}
