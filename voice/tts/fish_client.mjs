@@ -23,6 +23,7 @@ export class FishWorker {
   #id = 0;
   #stderr = "";
   #ready = null;
+  #readyWaiters = [];
   #startupError = null;
 
   constructor({ pythonPath = FISH_PYTHON, distro = WSL_DISTRO, modelDir, referenceWav,
@@ -56,6 +57,7 @@ export class FishWorker {
     this.#child = child;
     this.#stderr = "";
     this.#ready = null;
+    this.#readyWaiters = [];
     this.#startupError = null;
     child.stderr.on("data", (data) => {
       this.#stderr = (this.#stderr + data).slice(-8192);
@@ -80,8 +82,10 @@ export class FishWorker {
         return;
       }
       if (event.id === null) {
-        if (event.type === "ready") this.#ready = event;
-        else if (event.type === "error") {
+        if (event.type === "ready") {
+          this.#ready = event;
+          this.#settleReady(event);
+        } else if (event.type === "error") {
           this.#startupError = new TtsError(event.code, event.reason);
           this.#fail(this.#startupError);
         }
@@ -99,10 +103,54 @@ export class FishWorker {
   #fail(error) {
     for (const pending of this.#pending.values()) pending.reject(error);
     this.#pending.clear();
+    this.#rejectReady(error);
   }
 
-  call(op, payload = {}, timeoutMs = this.timeoutMs) {
+  #settleReady(event) {
+    const waiters = this.#readyWaiters;
+    this.#readyWaiters = [];
+    for (const waiter of waiters) waiter.resolve(event);
+  }
+
+  #rejectReady(error) {
+    const waiters = this.#readyWaiters;
+    this.#readyWaiters = [];
+    for (const waiter of waiters) waiter.reject(error);
+  }
+
+  /**
+   * A request must not be written before the worker announced readiness: WSL has been
+   * observed to drop stdin bytes written during the relay's startup window, which left
+   * the worker blocked on pipe_read while the caller waited forever.
+   */
+  #awaitReady(timeoutMs) {
+    if (this.#ready) return Promise.resolve(this.#ready);
+    if (this.#startupError) return Promise.reject(this.#startupError);
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      const waiter = {
+        resolve: (event) => {
+          if (timer) clearTimeout(timer);
+          resolve(event);
+        },
+        reject: (error) => {
+          if (timer) clearTimeout(timer);
+          reject(error);
+        },
+      };
+      this.#readyWaiters.push(waiter);
+      timer = setTimeout(() => {
+        const index = this.#readyWaiters.indexOf(waiter);
+        if (index >= 0) this.#readyWaiters.splice(index, 1);
+        reject(new TtsError("TTS_READY_TIMEOUT", `worker ready exceeded ${timeoutMs} ms`));
+      }, timeoutMs);
+      timer.unref?.();
+    });
+  }
+
+  async call(op, payload = {}, timeoutMs = this.timeoutMs) {
     const child = this.#start();
+    await this.#awaitReady(Math.min(timeoutMs, 120_000));
     const id = ++this.#id;
     return new Promise((resolveCall, reject) => {
       const timer = setTimeout(() => {
