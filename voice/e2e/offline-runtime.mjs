@@ -25,11 +25,9 @@ export async function createOfflineRuntime({ options, log, stamp, signal, onAcqu
   const notify = async (payload) => {
     const text = noticeText(payload);
     log.fail(`notice: ${payload.kind} ${payload.code} ${payload.message}`);
-    if (isGpuBlockedNotice(payload)) {
-      // The block exists so no model is loaded: announce with a written CPU tone only.
+    const cpuTone = async (extra = {}) => {
       const tonePath = noticePaths(stamp, 'tone.wav');
       writeFileSync(tonePath, createTestToneWavBuffer());
-      log.line('notice: gpu-blocked; cpu-only test tone (no tts)');
       return {
         text,
         played: false,
@@ -37,12 +35,33 @@ export async function createOfflineRuntime({ options, log, stamp, signal, onAcqu
         ...(await verifyClip(tonePath)),
         mode: 'offline-test-tone',
         reason: 'gpu-blocked-no-tts',
+        ...extra,
       };
+    };
+    if (isGpuBlockedNotice(payload)) {
+      // The block exists so no model is loaded: announce with a written CPU tone only.
+      log.line('notice: gpu-blocked; cpu-only test tone (no tts)');
+      return cpuTone();
+    }
+    const engine = stack.tts.getEngineInfo();
+    if (engine.usesGpu === true && stack.guard.getState?.().loaded !== true) {
+      // A failure can land before ensureGpu; gate the reload and keep the CPU tone on a block.
+      let verdict = null;
+      try {
+        verdict = await stack.guard.ensureCanLoad();
+      } catch (error) { // no-excuse-ok: catch - the notice still writes a CPU tone with the raw code.
+        log.line(`notice: gpu gate failed code=${codeOf(error)}; test tone written`);
+        return cpuTone({ blockedCode: codeOf(error) });
+      }
+      if (verdict?.allowed !== true) {
+        log.line(`notice: engine=${engine.engine} reload blocked code=${verdict?.code ?? 'GPU_BLOCKED'}; test tone written`);
+        return cpuTone({ blockedCode: verdict?.code ?? 'GPU_BLOCKED' });
+      }
     }
     const ttsPath = noticePaths(stamp);
     try {
       stack.touchTts();
-      await stack.tts.synthesizeFish(text, ttsPath);
+      await stack.tts.synthesize(text, ttsPath);
       return { text, played: false, wavPath: ttsPath, ...(await verifyClip(ttsPath)), mode: 'offline-tts' };
     } catch (error) { // no-excuse-ok: catch - the notice must survive a missing or unloadable voice model.
       const tonePath = noticePaths(stamp, 'tone.wav');
@@ -62,6 +81,7 @@ export async function createOfflineRuntime({ options, log, stamp, signal, onAcqu
   return {
     confirm: { channelId: options.confirmChannelId, metadata: null, verdict: null, isolation: 'static-only' },
     botId,
+    ttsEngine: stack.tts.getEngineInfo(),
     deps: {
       botId,
       captureInput: async () => recorded,
@@ -88,7 +108,7 @@ export async function createOfflineRuntime({ options, log, stamp, signal, onAcqu
       }),
       synthesizeReply: async ({ text, wavPath }) => {
         stack.touchTts();
-        return stack.tts.synthesizeFish(text, wavPath);
+        return stack.tts.synthesize(text, wavPath);
       },
       playReply: async ({ wavPath }) => ({ wavPath, ...(await verifyClip(wavPath)) }),
       notify,

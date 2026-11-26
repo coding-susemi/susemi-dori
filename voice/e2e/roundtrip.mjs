@@ -35,9 +35,10 @@ function compactBody(body) {
   };
 }
 
-function buildRecord({ context, result, timings }) {
+export function buildRecord({ context, result, timings }) {
   const { options, runtime, outPath, opsPath, startedAtMs } = context;
   const injected = options.injectUnknownError;
+  const engineInfo = runtime?.ttsEngine ?? null;
   const confirmIsolation = runtime?.confirm ?? {
     channelId: options.confirmChannelId,
     metadata: result.confirmDetail?.metadata ?? null,
@@ -64,6 +65,8 @@ function buildRecord({ context, result, timings }) {
       gameProcessNames: options.gameProcessNames,
       confirmTimeoutMs: options.confirmTimeoutMs,
       silenceMs: options.silenceMs,
+      ttsEngine: options.ttsEngine ?? null,
+      ttsVoiceStyle: options.ttsVoiceStyle ?? null,
     },
     confirm: {
       channelId: options.confirmChannelId,
@@ -81,6 +84,11 @@ function buildRecord({ context, result, timings }) {
     },
     receive: result.receive,
     gpu: result.gpu,
+    ttsEngine: {
+      engine: engineInfo?.engine ?? null,
+      voiceStyle: engineInfo?.voiceStyle ?? null,
+      usesGpu: engineInfo?.usesGpu ?? null,
+    },
     transcript: result.transcript,
     forwardedText: result.forwardedText,
     bodySessionNewRequests: result.bodySessionNewRequests,
@@ -126,6 +134,8 @@ export async function main(argv) {
       timings,
     });
     writeEvidenceJson(outPath, record);
+    const engineInfo = runtime?.ttsEngine ?? null;
+    log.line(`tts: engine=${engineInfo?.engine ?? 'unknown'} voiceStyle=${engineInfo?.voiceStyle ?? 'none'} usesGpu=${engineInfo?.usesGpu ?? 'unknown'}`);
     log.line(`roundtrip: status=${result.status} code=${result.code ?? 'none'} out=${outPath}`);
     log.line(`timings: ownerConfirmWaitMs=${timings.ownerConfirmWaitMs} totalExcludingOwnerConfirmMs=${timings.totalElapsedExcludingOwnerConfirmMs} reloadAndRoundtripMs=${timings.reloadAndRoundtripMs ?? 'n/a'}`);
     return result.status === 'OK' || result.status === 'OWNER_CANCELLED' ? 0 : 1;

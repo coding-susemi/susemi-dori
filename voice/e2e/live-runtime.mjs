@@ -129,21 +129,39 @@ export async function createLiveRuntime({ options, log, stamp, signal, onAcquire
   const notify = async (payload) => {
     const text = noticeText(payload);
     log.fail(`notice: ${payload.kind} ${payload.code} ${payload.message}`);
+    const cpuTone = async (extra = {}) => ({
+      text,
+      played: true,
+      ...(await playClip(createTestToneWavBuffer())),
+      mode: 'discord-test-tone',
+      reason: 'gpu-blocked-no-tts',
+      ...extra,
+    });
     if (isGpuBlockedNotice(payload)) {
       // The block exists so no model is loaded: announce with a generated CPU tone only.
       log.line('notice: gpu-blocked; cpu-only test tone (no tts)');
-      return {
-        text,
-        played: true,
-        ...(await playClip(createTestToneWavBuffer())),
-        mode: 'discord-test-tone',
-        reason: 'gpu-blocked-no-tts',
-      };
+      return cpuTone();
+    }
+    const engine = stack.tts.getEngineInfo();
+    if (engine.usesGpu === true && stack.guard.getState?.().loaded !== true) {
+      // A failure can land before ensureGpu (e.g. a DAVE decrypt block). Ask the guard before
+      // touching the GPU engine; a blocked reload means a CPU tone, never a model load.
+      let verdict = null;
+      try {
+        verdict = await stack.guard.ensureCanLoad();
+      } catch (error) { // no-excuse-ok: catch - the notice still plays a CPU tone with the raw code.
+        log.line(`notice: gpu gate failed code=${codeOf(error)}; cpu-only test tone (no tts)`);
+        return cpuTone({ blockedCode: codeOf(error) });
+      }
+      if (verdict?.allowed !== true) {
+        log.line(`notice: engine=${engine.engine} reload blocked code=${verdict?.code ?? 'GPU_BLOCKED'}; cpu-only test tone (no tts)`);
+        return cpuTone({ blockedCode: verdict?.code ?? 'GPU_BLOCKED' });
+      }
     }
     const ttsPath = noticePaths(stamp);
     try {
       stack.touchTts();
-      await stack.tts.synthesizeFish(text, ttsPath);
+      await stack.tts.synthesize(text, ttsPath);
       return { text, played: true, wavPath: ttsPath, ...(await playClip(readFileSync(ttsPath))), mode: 'discord-tts' };
     } catch (error) { // no-excuse-ok: catch - a missing voice model must not silence the failure notice.
       const tone = createTestToneWavBuffer();
@@ -161,6 +179,7 @@ export async function createLiveRuntime({ options, log, stamp, signal, onAcquire
   return {
     confirm: { channelId: options.confirmChannelId, metadata: confirm.metadata, verdict: confirm.verdict, isolation: 'verified' },
     botId,
+    ttsEngine: stack.tts.getEngineInfo(),
     deps: {
       botId,
       captureInput: async () => {
@@ -215,7 +234,7 @@ export async function createLiveRuntime({ options, log, stamp, signal, onAcquire
       }),
       synthesizeReply: async ({ text, wavPath }) => {
         stack.touchTts();
-        return stack.tts.synthesizeFish(text, wavPath);
+        return stack.tts.synthesize(text, wavPath);
       },
       playReply: async ({ wavPath }) => ({
         mode: 'discord',

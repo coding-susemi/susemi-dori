@@ -81,11 +81,23 @@ export function createFakeClient() {
 }
 
 /** A recording STT/TTS/GPU stack; every call is counted so a test can prove a path was skipped. */
-export function createFakeStack() {
-  const calls = { touchStt: 0, touchTts: 0, transcribe: 0, synthesize: 0, close: 0 };
+export function createFakeStack({
+  engine = 'cosyvoice3',
+  usesGpu = engine !== 'supertonic3',
+  voiceStyle = engine === 'supertonic3' ? 'F1' : null,
+  guardLoaded = true,
+} = {}) {
+  const calls = { touchStt: 0, touchTts: 0, transcribe: 0, synthesize: 0, close: 0, ensureCanLoad: 0 };
   return {
     calls,
-    guard: { ensureCanLoad: async () => ({ allowed: true, reloaded: false, event: 'gpu_ready' }), markActivity: () => {} },
+    guard: {
+      ensureCanLoad: async () => {
+        calls.ensureCanLoad += 1;
+        return { allowed: true, reloaded: false, event: 'gpu_ready' };
+      },
+      getState: () => ({ loaded: guardLoaded, gameActive: false, baselineVramMb: 5_000 }),
+      markActivity: () => {},
+    },
     stt: {
       transcribeWav: async () => {
         calls.transcribe += 1;
@@ -93,10 +105,11 @@ export function createFakeStack() {
       },
     },
     tts: {
-      synthesizeFish: async (text, wavPath) => {
+      synthesize: async (text, wavPath) => {
         calls.synthesize += 1;
-        return { wavPath, durationMs: 1, text };
+        return { wavPath, durationMs: 1, text, engine, voiceStyle };
       },
+      getEngineInfo: () => ({ engine, usesGpu, voiceStyle }),
     },
     touchStt: () => { calls.touchStt += 1; },
     touchTts: () => { calls.touchTts += 1; },

@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 
 import { HOME_CHANNEL_ID } from './confirm-gate.mjs';
+import { parseRoundtripArgs } from './cli-args.mjs';
+import { buildRecord } from './roundtrip.mjs';
 import { installSignalHandlers } from './signals.mjs';
 import { runWithRuntime } from './startup.mjs';
 
@@ -211,5 +213,58 @@ describe('CLI startup refusals', () => {
     ]);
     assert.equal(run.status, 2);
     assert.match(run.stderr, /QA_AUTO_CONFIRM_REQUIRES_INPUT_WAV/u);
+  });
+
+  it('rejects an unknown --tts-engine with USAGE_INVALID_VALUE before runtime creation', (t) => {
+    const dir = tempDir(t);
+    const run = runCli([
+      '--tts-engine', 'invalid',
+      '--body-session', 'body-1',
+      '--ops-log', join(dir, 'ops.log'),
+      '--out', join(dir, 'out.json'),
+    ]);
+    assert.equal(run.status, 2);
+    assert.match(run.stderr, /USAGE_INVALID_VALUE/u);
+    assert.match(run.stderr, /--tts-engine must be one of/u);
+  });
+
+  it('rejects an unknown --tts-voice-style with USAGE_INVALID_VALUE', (t) => {
+    const dir = tempDir(t);
+    const run = runCli([
+      '--tts-voice-style', 'Z9',
+      '--body-session', 'body-1',
+      '--ops-log', join(dir, 'ops.log'),
+      '--out', join(dir, 'out.json'),
+    ]);
+    assert.equal(run.status, 2);
+    assert.match(run.stderr, /USAGE_INVALID_VALUE/u);
+    assert.match(run.stderr, /--tts-voice-style must be one of/u);
+  });
+});
+
+describe('TTS engine evidence', () => {
+  it('accepts an allowlisted engine and Supertonic 3 style', () => {
+    const { options, errors } = parseRoundtripArgs(['--tts-engine', 'supertonic3', '--tts-voice-style', 'F1']);
+    assert.deepEqual(errors, []);
+    assert.equal(options.ttsEngine, 'supertonic3');
+    assert.equal(options.ttsVoiceStyle, 'F1');
+  });
+
+  it('records the resolved engine, not the requested flag', () => {
+    const { options } = parseRoundtripArgs(['--tts-engine', 'cosyvoice3']);
+    assert.deepEqual(options.errors ?? [], []);
+    const record = buildRecord({
+      context: {
+        options,
+        runtime: { ttsEngine: { engine: 'supertonic3', voiceStyle: 'F2', usesGpu: false } },
+        outPath: 'C:/fixtures/out.json',
+        opsPath: 'C:/fixtures/ops.log',
+        startedAtMs: Date.now(),
+      },
+      result: { status: 'OK', prompt: null, confirmation: null, bodySessionNewRequests: 0 },
+      timings: { stages: [], totalMs: 0, ownerConfirmWaitMs: 0, totalElapsedExcludingOwnerConfirmMs: 0 },
+    });
+    assert.deepEqual(record.ttsEngine, { engine: 'supertonic3', voiceStyle: 'F2', usesGpu: false });
+    assert.equal(record.options.ttsEngine, 'cosyvoice3');
   });
 });

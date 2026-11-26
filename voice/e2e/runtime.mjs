@@ -49,7 +49,12 @@ export async function verifyClipDecodable(wavPath, { timeoutMs = 30_000 } = {}) 
 /** Own the lazy STT/TTS workers and the GPU guard; the guard unloads only engines actually touched. */
 export function createModelStack({ options, log }) {
   const stt = createSttClient();
-  const tts = createTtsClient({ outDir: OUT_DIR });
+  const tts = createTtsClient({
+    // Only a set flag outranks VOICE_TTS_ENGINE / tts-default-engine.json; an absent flag keeps priority.
+    ...(options.ttsEngine ? { engine: options.ttsEngine } : {}),
+    ...(options.ttsVoiceStyle ? { voiceStyle: options.ttsVoiceStyle } : {}),
+    outDir: OUT_DIR,
+  });
   let sttTouched = false;
   let ttsTouched = false;
   let closed = false;
@@ -62,8 +67,14 @@ export function createModelStack({ options, log }) {
       parts.push('stt');
     }
     if (ttsTouched) {
-      await tts.unload();
-      parts.push('tts');
+      const info = tts.getEngineInfo();
+      if (info.usesGpu === true) {
+        await tts.unload();
+        parts.push('tts');
+      } else {
+        // The CPU engine holds no GPU memory: a guard unload must not stop it, only stack.close().
+        log.line(`models: tts unload skipped engine=${info.engine} usesGpu=false`);
+      }
     }
     log.line(`models: unloaded reason=${reason} parts=${parts.join(',') || 'none'}`);
   };

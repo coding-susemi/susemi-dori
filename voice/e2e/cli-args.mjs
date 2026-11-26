@@ -1,6 +1,7 @@
 // Strict CLI surface for the roundtrip harness. Parsing performs no I/O and loads no Discord
 // module: the startup refusal paths must be runnable before anything touches the gateway.
 import { DEFAULT_IDLE_TIMEOUT_MS } from '../resources/gpu-guard.mjs';
+import { TTS_ENGINES, TTS_VOICE_STYLES } from '../tts/engine-config.mjs';
 import { DEFAULT_CONFIRM_CHANNEL_ID } from './confirm-gate.mjs';
 import { E2E_CODES } from './errors.mjs';
 
@@ -23,6 +24,9 @@ export const USAGE = `usage: node voice/e2e/roundtrip.mjs [options]
   --capture-timeout-ms <ms>   Live utterance capture budget (default: 120000)
   --body-timeout-ms <ms>      PiOMO body turn completion budget (default: 240000)
   --silence-ms <ms>           VAD silence that ends an utterance (default: 1000)
+  --tts-engine <name>         cosyvoice3 | supertonic3 | fish | xtts (default: VOICE_TTS_ENGINE,
+                              then voice/models/tts-default-engine.json, then unconfirmed cosyvoice3)
+  --tts-voice-style <style>   Supertonic 3 preset voice: F1 | F2 | F3 | F4 | F5
   --owner-heard-summary <s>   What the owner reports hearing (required for an interactive pass)
   --owner-heard-matches <b>   true | false; whether that report matches the body final answer
   --out <json>                Evidence JSON (default: voice/e2e/out/roundtrip-<ts>.json)
@@ -42,6 +46,8 @@ const VALUE_FLAGS = Object.freeze({
   '--capture-timeout-ms': 'captureTimeoutMs',
   '--body-timeout-ms': 'bodyTimeoutMs',
   '--silence-ms': 'silenceMs',
+  '--tts-engine': 'ttsEngine',
+  '--tts-voice-style': 'ttsVoiceStyle',
   '--owner-heard-summary': 'ownerHeardSummary',
   '--owner-heard-matches': 'ownerHeardMatches',
   '--out': 'outPath',
@@ -66,6 +72,8 @@ function baseOptions() {
     captureTimeoutMs: 120_000,
     bodyTimeoutMs: 240_000,
     silenceMs: 1_000,
+    ttsEngine: null,
+    ttsVoiceStyle: null,
     ownerHeardSummary: null,
     ownerHeardMatches: null,
     outPath: null,
@@ -129,6 +137,19 @@ export function parseRoundtripArgs(argv) {
     errors.push({
       code: E2E_CODES.QA_AUTO_CONFIRM_REQUIRES_INPUT_WAV,
       message: '--confirm-mode qa-auto-confirm is only allowed with an explicit --input-wav recording',
+    });
+  }
+  // Engine allowlists are checked here, before any runtime opens a worker or a GPU guard.
+  if (options.ttsEngine !== null && !TTS_ENGINES.includes(options.ttsEngine)) {
+    errors.push({
+      code: E2E_CODES.USAGE_INVALID_VALUE,
+      message: `--tts-engine must be one of ${TTS_ENGINES.join('|')}, got ${options.ttsEngine}`,
+    });
+  }
+  if (options.ttsVoiceStyle !== null && !TTS_VOICE_STYLES.includes(options.ttsVoiceStyle)) {
+    errors.push({
+      code: E2E_CODES.USAGE_INVALID_VALUE,
+      message: `--tts-voice-style must be one of ${TTS_VOICE_STYLES.join('|')}, got ${options.ttsVoiceStyle}`,
     });
   }
   const heardSummary = typeof options.ownerHeardSummary === 'string' ? options.ownerHeardSummary.trim() : '';

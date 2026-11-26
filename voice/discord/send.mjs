@@ -10,8 +10,9 @@
  * step (ffmpeg: ok, FFMPEG_NOT_FOUND, playback: finished, ...) with send-<ts>.log in
  * $VOICE_SEND_LOG_DIR (default voice/e2e/out).
  *
- * Exports for Todo 7 / shared-connection runners:
- *   verifyFfmpegBinary, createTestToneWavBuffer, playAudioOnConnection, sendVoiceClip.
+ * Exports for Todo 6 / shared-connection runners:
+ *   resolveClipTimeoutMs, openVoiceSendSession, verifyFfmpegBinary, createTestToneWavBuffer,
+ *   playAudioOnConnection, sendVoiceClip.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,6 +22,7 @@ import { Client, GatewayIntentBits } from 'discord.js';
 import { PCM_FORMAT, VoiceSendError, createPcmPlayback, playAudioOnConnection, verifyFfmpegBinary } from './audio-out.mjs';
 import { CREDENTIAL_BOT_NAME, CREDENTIALS_PATH, CREDENTIALS_UNREADABLE, TOKEN_ENV, readDiscordCredentials } from './credentials.mjs';
 import { createTestToneWavBuffer } from './test-tone.mjs';
+import { wavDurationMs } from '../e2e/input-wav.mjs';
 
 export { playAudioOnConnection, verifyFfmpegBinary, createTestToneWavBuffer };
 export { VoiceSendError };
@@ -32,9 +34,19 @@ const DEFAULT_CHANNEL_ID = '1471365370723176550';
 const LOGIN_TIMEOUT_MS = 30_000;
 const JOIN_TIMEOUT_MS = 20_000;
 const OFFLINE_PACKET_TIMEOUT_MS = 10_000;
+const MIN_CLIP_TIMEOUT_MS = 120_000;
+const CLIP_TIMEOUT_MARGIN_MS = 30_000;
 const USAGE = [
   'usage: node voice/discord/send.mjs [--offline-check] [--wav <path>] [--ffmpeg-path <path>] [--ops-log <path>] [--credentials <path>]',
 ].join('\n');
+
+/**
+ * Playback budget for one clip. The fixed 60 s player deadline truncated every 60-75 s
+ * comparison clip, so the deadline now scales with the clip's own WAV duration.
+ */
+export function resolveClipTimeoutMs(audio) {
+  return Math.max(MIN_CLIP_TIMEOUT_MS, wavDurationMs(audio) + CLIP_TIMEOUT_MARGIN_MS);
+}
 
 function timestampName(date = new Date()) {
   return date.toISOString().replace(/[:.]/g, '-');
@@ -98,32 +110,72 @@ function awaitClientReady(client, token) {
     };
     client.once('clientReady', () => settle(resolve, undefined));
     client.once('error', (error) => settle(reject, new VoiceSendError('DISCORD_LOGIN_FAILED', error.message)));
-    client.login(token).catch((error) => settle(reject, new VoiceSendError('DISCORD_LOGIN_FAILED', error instanceof Error ? error.message : String(error))));
+    try {
+      Promise.resolve(client.login(token)).catch((error) => settle(reject,
+        new VoiceSendError('DISCORD_LOGIN_FAILED', error instanceof Error ? error.message : String(error))));
+    } catch (error) {
+      settle(reject, new VoiceSendError('DISCORD_LOGIN_FAILED', error instanceof Error ? error.message : String(error)));
+    }
   });
 }
 
 /**
- * Join one voice channel, play the clip, wait for completion, and disconnect.
- * The bot user is the only state touched; the token never reaches a log or an error message.
+ * One Discord login + voice join, reused for several clips. Todo 6 plays every comparison
+ * WAV over this single session: one login, sequential playback, one disconnect. `close()`
+ * is idempotent, so a signal teardown and the caller's finally can both call it.
  */
-export async function sendVoiceClip(options) {
-  const { token, guildId = DEFAULT_GUILD_ID, channelId = DEFAULT_CHANNEL_ID, clip = null, ffmpegPath = null, log = null } = options;
+export async function openVoiceSendSession({
+  token,
+  guildId = DEFAULT_GUILD_ID,
+  channelId = DEFAULT_CHANNEL_ID,
+  ffmpegPath = null,
+  log = null,
+  hooks = {},
+} = {}) {
+  const {
+    ClientClass = Client,
+    joinVoice = joinVoiceChannel,
+    entersReady = entersState,
+    playAudio = playAudioOnConnection,
+  } = hooks;
   if (typeof token !== 'string' || token.length === 0) {
-    throw new VoiceSendError('TOKEN_MISSING', 'sendVoiceClip requires a bot token');
+    throw new VoiceSendError('TOKEN_MISSING', 'openVoiceSendSession requires a bot token');
   }
   const verified = verifyFfmpegBinary(ffmpegPath);
   if (!verified.ok) throw new VoiceSendError(verified.code, `${verified.path ?? '(unset)'} (${verified.reason})`);
   log?.line(`ffmpeg: ok path=${verified.path}`);
-  const audio = clip ?? createTestToneWavBuffer();
-  const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
+
+  const client = new ClientClass({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
   let connection = null;
+  let closed = null;
+  const close = () => {
+    closed ??= Promise.resolve().then(() => {
+      // Every teardown runs even if an earlier one throws; cleanup failures are logged, never
+      // allowed to replace the playback error that brought us here.
+      const cleanupErrors = [];
+      try {
+        connection?.destroy();
+      } catch (error) { // no-excuse-ok: catch - the client must still be destroyed.
+        cleanupErrors.push(error);
+      }
+      return Promise.resolve()
+        .then(() => client.destroy())
+        .catch((error) => { cleanupErrors.push(error); }) // no-excuse-ok: catch - teardown continues.
+        .then(() => {
+          if (connection) log?.line('voice: disconnected');
+          for (const error of cleanupErrors) log?.fail(`cleanup: ${describeError(error)}`);
+        });
+    });
+    return closed;
+  };
+
   try {
     await awaitClientReady(client, token);
     log?.line(`discord: logged-in bot=${client.user?.username ?? 'unknown'}`);
     const guild = client.guilds.cache.get(guildId);
     if (!guild) throw new VoiceSendError('GUILD_NOT_FOUND', `guild ${guildId} is not visible to this bot`);
     try {
-      connection = joinVoiceChannel({
+      connection = joinVoice({
         channelId,
         guildId,
         adapterCreator: guild.voiceAdapterCreator,
@@ -131,31 +183,46 @@ export async function sendVoiceClip(options) {
         // Stay receive-capable: the roundtrip reuses one connection, and a deafened client stops receiving.
         selfDeaf: false,
       });
-      await entersState(connection, VoiceConnectionStatus.Ready, JOIN_TIMEOUT_MS);
+      await entersReady(connection, VoiceConnectionStatus.Ready, JOIN_TIMEOUT_MS);
     } catch (error) {
       if (error instanceof VoiceSendError) throw error;
       throw new VoiceSendError('VOICE_JOIN_FAILED', error instanceof Error ? error.message : String(error));
     }
     log?.line(`voice: joined guild=${guildId} channel=${channelId}`);
-    const result = await playAudioOnConnection(connection, audio, { ffmpegPath: verified.path, log });
-    log?.line(`playback: finished durationMs=${result.playbackDurationMs} elapsedMs=${result.elapsedMs}`);
-    return result;
+  } catch (error) {
+    await close();
+    throw error;
+  }
+
+  return {
+    async play(clip, { timeoutMs = resolveClipTimeoutMs(clip) } = {}) {
+      log?.line(`playback: start timeoutMs=${timeoutMs}`);
+      const result = await playAudio(connection, clip, { ffmpegPath: verified.path, log, timeoutMs });
+      log?.line(`playback: finished durationMs=${result.playbackDurationMs} elapsedMs=${result.elapsedMs}`);
+      return result;
+    },
+    close,
+  };
+}
+
+/**
+ * Join one voice channel, play the clip, wait for completion, and disconnect.
+ * The playback deadline scales with the clip duration so 60-75 s answer clips are not cut.
+ */
+export async function sendVoiceClip(options) {
+  const { token, clip = null, ffmpegPath = null, log = null, guildId, channelId } = options;
+  const audio = clip ?? createTestToneWavBuffer();
+  const session = await openVoiceSendSession({
+    token,
+    ffmpegPath,
+    log,
+    ...(guildId === undefined ? {} : { guildId }),
+    ...(channelId === undefined ? {} : { channelId }),
+  });
+  try {
+    return await session.play(audio, { timeoutMs: resolveClipTimeoutMs(audio) });
   } finally {
-    // Every teardown runs even if an earlier one throws; cleanup failures are logged, never
-    // allowed to replace the playback error that brought us here.
-    const cleanupErrors = [];
-    try {
-      connection?.destroy();
-    } catch (error) { // no-excuse-ok: catch - the client must still be destroyed.
-      cleanupErrors.push(error);
-    }
-    try {
-      await client.destroy();
-    } catch (error) { // no-excuse-ok: catch - the process must not die in a finally block.
-      cleanupErrors.push(error);
-    }
-    if (connection) log?.line('voice: disconnected');
-    for (const error of cleanupErrors) log?.fail(`cleanup: ${describeError(error)}`);
+    await session.close();
   }
 }
 
