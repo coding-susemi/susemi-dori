@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -17,20 +18,59 @@ const SHUTDOWN_TIMEOUT_MS = 5_000;
 const KILL_GRACE_MS = 5_000;
 const MAX_STDERR = 8192;
 
+const INSTANCE_ID_RE = /^[A-Za-z0-9_-]+$/u;
+
 /**
- * Terminate the Linux worker by pid instead of SIGTERM-ing the wsl.exe relay.
- * Killing the relay directly has been observed to wedge the WSL service; the
- * relay exits on its own once its Linux child dies.
+ * Terminate the Linux worker by its exact pid (from ready) or, if ready has not
+ * arrived yet, by its unique per-instance `--instance <uuid>` argv marker.
+ * Never runs an unscoped `pkill -f cosyvoice3_worker.py` pattern; if neither
+ * pid nor instance marker is present, fails closed without killing anything.
  */
-function killWorkerInWsl(distro, pid) {
-  const args = pid
-    ? ["-d", distro, "--", "kill", "-TERM", String(pid)]
-    : ["-d", distro, "--", "pkill", "-f", "cosyvoice3_worker.py"];
+export function killWorkerInWsl(distro, { pid = null, instanceId = null, runSync = spawnSync } = {}) {
+  const validPid = Number.isInteger(pid) && pid > 0 ? pid : null;
+  const validInstance = typeof instanceId === "string" && INSTANCE_ID_RE.test(instanceId)
+    ? instanceId
+    : null;
+
+  let args;
+  let method;
+  if (validPid !== null) {
+    method = "pid";
+    args = ["-d", distro, "--", "kill", "-TERM", String(validPid)];
+  } else if (validInstance !== null) {
+    method = "instance_marker";
+    args = ["-d", distro, "--", "pkill", "-TERM", "-f", `(^| )--instance ${validInstance}( |$)`];
+  } else {
+    return {
+      ok: false,
+      killed: false,
+      method: "fail_closed",
+      code: "TTS_TERMINATION_UNSCOPED",
+      reason: "Refused to terminate CosyVoice3 worker without a Linux pid or unique instance marker",
+      pid: null,
+      instanceId: null,
+    };
+  }
+
   try {
-    const result = spawnSync("wsl.exe", args, { windowsHide: true, timeout: 5_000 });
-    return result.status === 0;
-  } catch {
-    return false;
+    const result = runSync("wsl.exe", args, { windowsHide: true, timeout: 5_000 });
+    return {
+      ok: result.status === 0,
+      killed: result.status === 0,
+      method,
+      pid: validPid,
+      instanceId: validInstance,
+      status: result.status,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      killed: false,
+      method,
+      pid: validPid,
+      instanceId: validInstance,
+      reason: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
@@ -114,8 +154,22 @@ class CosyVoice3Worker {
   #stderr = "";
   #ready = null;
   #startupError = null;
+  #activeInstanceId = null;
+  #lastTermination = null;
 
-  constructor({ pythonPath, distro, modelDir, referenceWav, device, launch, timeoutMs }) {
+  constructor({
+    pythonPath,
+    distro,
+    modelDir,
+    referenceWav,
+    device,
+    launch,
+    timeoutMs,
+    instanceId,
+    runSync = spawnSync,
+    shutdownTimeoutMs = SHUTDOWN_TIMEOUT_MS,
+    killGraceMs = KILL_GRACE_MS,
+  }) {
     this.pythonPath = pythonPath;
     this.distro = distro;
     this.modelDir = modelDir;
@@ -123,6 +177,15 @@ class CosyVoice3Worker {
     this.device = device;
     this.launch = launch;
     this.timeoutMs = timeoutMs;
+    if (instanceId !== undefined && instanceId !== null && instanceId !== "") {
+      if (typeof instanceId !== "string" || !INSTANCE_ID_RE.test(instanceId)) {
+        throw new TypeError("Invalid CosyVoice3 instanceId");
+      }
+    }
+    this.configuredInstanceId = instanceId;
+    this.runSync = runSync;
+    this.shutdownTimeoutMs = shutdownTimeoutMs;
+    this.killGraceMs = killGraceMs;
   }
 
   get running() {
@@ -133,18 +196,37 @@ class CosyVoice3Worker {
     return this.#ready;
   }
 
+  get instanceId() {
+    return this.#activeInstanceId;
+  }
+
+  get lastTermination() {
+    return this.#lastTermination;
+  }
+
+  #resolveInstanceId() {
+    if (this.configuredInstanceId === null || this.configuredInstanceId === "") return null;
+    if (typeof this.configuredInstanceId === "string") return this.configuredInstanceId;
+    return randomUUID();
+  }
+
   #start() {
     if (this.#child) return this.#child;
+    const instanceId = this.#resolveInstanceId();
     const args = ["-d", this.distro, "--", this.pythonPath, "-B", toWslPath(COSYVOICE3_WORKER),
       "--model-dir", toWslPath(this.modelDir), "--device", this.device];
     if (this.referenceWav && existsSync(this.referenceWav)) {
       args.push("--reference", toWslPath(this.referenceWav));
+    }
+    if (instanceId !== null) {
+      args.push("--instance", instanceId);
     }
     const child = this.launch("wsl.exe", args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     this.#child = child;
     this.#stderr = "";
     this.#ready = null;
     this.#startupError = null;
+    this.#activeInstanceId = instanceId;
     child.stderr.on("data", (data) => {
       this.#stderr = (this.#stderr + data).slice(-MAX_STDERR);
     });
@@ -154,6 +236,7 @@ class CosyVoice3Worker {
     child.once("exit", (code) => {
       if (this.#child !== child) return;
       this.#child = null;
+      this.#activeInstanceId = null;
       lines.close();
       this.#fail(this.#startupError ?? new TtsError("TTS_WORKER_EXITED",
         `CosyVoice3 worker exited ${code}: ${this.#stderr.trim().slice(-2000)}`));
@@ -215,42 +298,75 @@ class CosyVoice3Worker {
   stop() {
     const child = this.#child;
     const pid = this.#ready?.pid ?? null;
+    const instanceId = this.#activeInstanceId ?? null;
     this.#child = null;
     this.#ready = null;
     this.#startupError = null;
+    this.#activeInstanceId = null;
     this.#fail(new TtsError("TTS_WORKER_STOPPED", "The CosyVoice3 worker was stopped"));
-    if (!child) return;
+    if (!child) return this.#lastTermination;
     try {
       child.stdin.end();
     } catch {
       // The pipe may already be gone; the Linux-side kill below still applies.
     }
-    killWorkerInWsl(this.distro, pid);
-    const timer = setTimeout(() => child.kill(), KILL_GRACE_MS);
-    timer.unref?.();
-    child.once("exit", () => clearTimeout(timer));
+    const termination = killWorkerInWsl(this.distro, { pid, instanceId, runSync: this.runSync });
+    this.#lastTermination = termination;
+    if (termination.method !== "fail_closed") {
+      const timer = setTimeout(() => child.kill(), this.killGraceMs);
+      timer.unref?.();
+      child.once("exit", () => clearTimeout(timer));
+    }
+    return termination;
   }
 
   async close() {
     const child = this.#child;
-    if (!child) return;
+    if (!child) return this.#lastTermination;
     if (child.exitCode !== null) {
       this.#child = null;
-      return;
+      this.#activeInstanceId = null;
+      return this.#lastTermination;
     }
     const pid = this.#ready?.pid ?? null;
-    const exited = new Promise((resolveExit) => child.once("close", resolveExit));
-    child.stdin.write('{"op":"shutdown"}\n', () => {});
-    const timer = setTimeout(() => {
-      killWorkerInWsl(this.distro, pid);
-      child.kill();
-    }, SHUTDOWN_TIMEOUT_MS);
-    timer.unref?.();
+    const instanceId = this.#activeInstanceId ?? null;
+    let forcedTermination = null;
+    let timer = null;
+    const exited = new Promise((resolveExit) => {
+      child.once("close", () => resolveExit("exited"));
+      timer = setTimeout(() => {
+        forcedTermination = killWorkerInWsl(this.distro, {
+          pid,
+          instanceId,
+          runSync: this.runSync,
+        });
+        if (forcedTermination.method === "fail_closed") {
+          resolveExit("fail_closed");
+          return;
+        }
+        child.kill();
+      }, this.shutdownTimeoutMs);
+      timer.unref?.();
+    });
+    try {
+      child.stdin.write('{"op":"shutdown"}\n', () => {});
+    } catch {
+      // Fall through to the shutdown timer.
+    }
     await exited;
     clearTimeout(timer);
     this.#child = null;
     this.#ready = null;
+    this.#activeInstanceId = null;
+    this.#lastTermination = forcedTermination ?? {
+      ok: true,
+      killed: false,
+      method: "shutdown",
+      pid,
+      instanceId,
+    };
     this.#fail(new TtsError("TTS_WORKER_STOPPED", "The CosyVoice3 worker was closed"));
+    return this.#lastTermination;
   }
 }
 
@@ -270,6 +386,10 @@ export function createCosyVoice3Adapter({
   pythonPath = COSYVOICE3_PYTHON,
   device = "cuda",
   launch = spawn,
+  runSync = spawnSync,
+  instanceId,
+  shutdownTimeoutMs = SHUTDOWN_TIMEOUT_MS,
+  killGraceMs = KILL_GRACE_MS,
   timeoutMs = 300_000,
   readVram = readGpuVram,
   vramToleranceMb = COSYVOICE3_VRAM_TOLERANCE_MB,
@@ -282,7 +402,17 @@ export function createCosyVoice3Adapter({
   }
   const modelRoot = modelDir ?? resolve(voiceDir, "models", "cosyvoice", "3-0.5b");
   const worker = new CosyVoice3Worker({
-    pythonPath, distro, modelDir: modelRoot, referenceWav, device, launch, timeoutMs,
+    pythonPath,
+    distro,
+    modelDir: modelRoot,
+    referenceWav,
+    device,
+    launch,
+    runSync,
+    instanceId,
+    shutdownTimeoutMs,
+    killGraceMs,
+    timeoutMs,
   });
   let closed = false;
   let baselineVramMb = null;
@@ -416,13 +546,14 @@ export function createCosyVoice3Adapter({
     let vramAfterMb = immediateVramMb;
     let recovered = limitMb === null || vramAfterMb === null ? null : vramAfterMb < limitMb;
     let terminated = false;
+    let termination = null;
     let settled = recovered;
     let waitedMs = 0;
     if (wasRunning && recovered !== true) {
       // Unconfirmed release: terminate the process so CUDA and ONNX Runtime return
       // every byte, then wait until nvidia-smi can actually see it.
       terminated = true;
-      await worker.close();
+      termination = await worker.close();
       if (limitMb !== null) {
         const waited = await waitForVramBelow(limitMb);
         vramAfterMb = waited.vramMb ?? vramAfterMb;
@@ -449,6 +580,7 @@ export function createCosyVoice3Adapter({
       recovered,
       settled,
       terminated,
+      termination,
       waitedMs,
     };
   }
@@ -462,13 +594,19 @@ export function createCosyVoice3Adapter({
     get running() {
       return worker.running;
     },
+    get instanceId() {
+      return worker.instanceId;
+    },
+    get lastTermination() {
+      return worker.lastTermination;
+    },
     get baselineVramMb() {
       return baselineVramMb;
     },
     async close() {
-      if (closed) return;
+      if (closed) return worker.lastTermination;
       closed = true;
-      await worker.close();
+      return worker.close();
     },
   };
 }

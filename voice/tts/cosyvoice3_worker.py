@@ -425,6 +425,7 @@ def serve(args):
     engine = CosyVoice3Engine(location, args.device)
     emit(None, "ready", modelDir=str(location.source), loadDir=str(location.load),
          device=args.device, offline=True, usesGpu=True, pid=os.getpid(),
+         instance=args.instance,
          referenceWav=str(pinned) if pinned else None,
          blockedEvents=list(BLOCKED_EVENTS))
     for line in sys.stdin:
@@ -455,6 +456,7 @@ def main(argv=None):
     parser.add_argument("--model-dir", required=True)
     parser.add_argument("--reference", default=None)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--instance", default=None)
     args = parser.parse_args(argv)
     try:
         return serve(args)

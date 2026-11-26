@@ -354,6 +354,31 @@ class MainBoundaryTests(unittest.TestCase):
             self.assertEqual(payload["code"], "MODEL_PATH_MISSING")
             self.assertIn("llm.pt", payload["reason"])
 
+    def test_main_emits_instance_marker_in_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = stub_model_tree(root / "model")
+            approved = write_wav(root / "models" / "fish-speech" / "reference-owner.wav")
+            captured = io.StringIO()
+            stdin_lines = io.StringIO('{"id": 1, "op": "ping"}\n{"id": 2, "op": "shutdown"}\n')
+            with mock.patch.object(cosyvoice3_worker, "APPROVED_REFERENCE", approved), \
+                    mock.patch.object(cosyvoice3_worker, "APPROVED_REFERENCE_SHA256",
+                                      sha256_of(approved)), \
+                    mock.patch.object(cosyvoice3_worker, "OUTPUT", captured), \
+                    mock.patch.object(sys, "stdin", stdin_lines):
+                code = cosyvoice3_worker.main([
+                    "--model-dir", str(model_dir),
+                    "--reference", str(approved),
+                    "--instance", "inst-abc-123",
+                ])
+            self.assertEqual(code, 0)
+            events = [json.loads(line) for line in captured.getvalue().strip().splitlines()]
+            self.assertEqual(events[0]["type"], "ready")
+            self.assertEqual(events[0]["instance"], "inst-abc-123")
+            self.assertEqual(events[0]["pid"], os.getpid())
+            self.assertEqual(events[1]["result"]["pong"], True)
+            self.assertEqual(events[2]["result"]["shutdown"], True)
+
 
 if __name__ == "__main__":
     unittest.main()
