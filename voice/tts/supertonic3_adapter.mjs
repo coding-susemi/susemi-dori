@@ -17,6 +17,7 @@ const SUPERTONIC3_WORKER = fileURLToPath(new URL("./supertonic3_worker.py", impo
 const SHUTDOWN_TIMEOUT_MS = 5_000;
 const KILL_GRACE_MS = 5_000;
 const MAX_STDERR = 8192;
+const READY_HANDSHAKE_MS = 120_000;
 
 /** The preset contract: only F1..F5 exist, and anything else is a caller bug. */
 export function assertSupertonicVoiceStyle(value) {
@@ -51,15 +52,17 @@ class Supertonic3Worker {
   #id = 0;
   #stderr = "";
   #ready = null;
+  #readyWaiters = [];
   #startupError = null;
 
-  constructor({ pythonPath, distro, modelDir, voiceStyle, launch, timeoutMs }) {
+  constructor({ pythonPath, distro, modelDir, voiceStyle, launch, timeoutMs, killGraceMs }) {
     this.pythonPath = pythonPath;
     this.distro = distro;
     this.modelDir = modelDir;
     this.voiceStyle = voiceStyle;
     this.launch = launch;
     this.timeoutMs = timeoutMs;
+    this.killGraceMs = killGraceMs;
   }
 
   get running() {
@@ -78,13 +81,23 @@ class Supertonic3Worker {
     this.#child = child;
     this.#stderr = "";
     this.#ready = null;
+    this.#readyWaiters = [];
     this.#startupError = null;
     child.stderr.on("data", (data) => {
       this.#stderr = (this.#stderr + data).slice(-MAX_STDERR);
     });
-    child.stdin.on("error", (error) => this.#fail(new TtsError("TTS_WORKER_IO", error.message)));
-    child.once("error", (error) => this.#fail(new TtsError("TTS_WORKER_LAUNCH", error.message)));
     const lines = createInterface({ input: child.stdout });
+    child.stdin.on("error", (error) => this.#fail(new TtsError("TTS_WORKER_IO", error.message)));
+    child.once("error", (error) => {
+      if (this.#child !== child) return;
+      // A spawn error is followed by `close`, never `exit`, and the stdio pipes are
+      // destroyed, so this worker can never serve a request: forget it instead of
+      // poisoning every later call with the dead child.
+      this.#child = null;
+      this.#ready = null;
+      lines.close();
+      this.#fail(new TtsError("TTS_WORKER_LAUNCH", error.message));
+    });
     child.once("exit", (code) => {
       if (this.#child !== child) return;
       this.#child = null;
@@ -102,8 +115,10 @@ class Supertonic3Worker {
         return;
       }
       if (event.id === null) {
-        if (event.type === "ready") this.#ready = event;
-        else if (event.type === "error") {
+        if (event.type === "ready") {
+          this.#ready = event;
+          this.#settleReady(event);
+        } else if (event.type === "error") {
           this.#startupError = new TtsError(event.code, event.reason);
           this.#fail(this.#startupError);
         }
@@ -121,10 +136,58 @@ class Supertonic3Worker {
   #fail(error) {
     for (const pending of this.#pending.values()) pending.reject(error);
     this.#pending.clear();
+    this.#rejectReady(error);
   }
 
-  call(op, payload = {}, timeoutMs = this.timeoutMs) {
+  #settleReady(event) {
+    const waiters = this.#readyWaiters;
+    this.#readyWaiters = [];
+    for (const waiter of waiters) waiter.resolve(event);
+  }
+
+  #rejectReady(error) {
+    const waiters = this.#readyWaiters;
+    this.#readyWaiters = [];
+    for (const waiter of waiters) waiter.reject(error);
+  }
+
+  /**
+   * A request must not be written before the worker announced readiness: WSL has been
+   * observed to drop stdin bytes written during the relay's startup window, which left
+   * the worker blocked on pipe_read while the caller waited the full request timeout.
+   * A worker that never becomes ready is reaped through its own relay (stdin EOF plus a
+   * delayed relay kill); the worker script has no `--instance` marker, so there is no
+   * broader handle to target and none is ever used.
+   */
+  #awaitReady(timeoutMs) {
+    if (this.#ready) return Promise.resolve(this.#ready);
+    if (this.#startupError) return Promise.reject(this.#startupError);
+    return new Promise((resolveReady, rejectReady) => {
+      let timer = null;
+      const waiter = {
+        resolve: (event) => {
+          if (timer) clearTimeout(timer);
+          resolveReady(event);
+        },
+        reject: (error) => {
+          if (timer) clearTimeout(timer);
+          rejectReady(error);
+        },
+      };
+      this.#readyWaiters.push(waiter);
+      timer = setTimeout(() => {
+        const index = this.#readyWaiters.indexOf(waiter);
+        if (index >= 0) this.#readyWaiters.splice(index, 1);
+        this.stop();
+        rejectReady(new TtsError("TTS_READY_TIMEOUT", `worker ready exceeded ${timeoutMs} ms`));
+      }, timeoutMs);
+      timer.unref?.();
+    });
+  }
+
+  async call(op, payload = {}, timeoutMs = this.timeoutMs) {
     const child = this.#start();
+    await this.#awaitReady(Math.min(timeoutMs, READY_HANDSHAKE_MS));
     const id = ++this.#id;
     return new Promise((resolveCall, reject) => {
       const timer = setTimeout(() => {
@@ -160,7 +223,7 @@ class Supertonic3Worker {
       // The pipe may already be gone; the Linux-side kill below still applies.
     }
     killWorkerInWsl(this.distro, pid);
-    const timer = setTimeout(() => child.kill(), KILL_GRACE_MS);
+    const timer = setTimeout(() => child.kill(), this.killGraceMs);
     timer.unref?.();
     child.once("exit", () => clearTimeout(timer));
   }
@@ -204,6 +267,7 @@ export function createSupertonic3Adapter({
   pythonPath = SUPERTONIC3_PYTHON,
   launch = spawn,
   timeoutMs = 300_000,
+  killGraceMs = KILL_GRACE_MS,
 } = {}) {
   if (typeof voiceDir !== "string" || !voiceDir) {
     throw new TypeError("A Supertonic 3 voice dir is required");
@@ -211,7 +275,7 @@ export function createSupertonic3Adapter({
   const modelRoot = modelDir ?? resolve(voiceDir, "models", "supertonic", "3");
   const defaultStyle = assertSupertonicVoiceStyle(voiceStyle);
   const worker = new Supertonic3Worker({
-    pythonPath, distro, modelDir: modelRoot, voiceStyle: defaultStyle, launch, timeoutMs,
+    pythonPath, distro, modelDir: modelRoot, voiceStyle: defaultStyle, launch, timeoutMs, killGraceMs,
   });
   let closed = false;
 

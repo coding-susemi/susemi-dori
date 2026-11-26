@@ -17,6 +17,7 @@ const COSYVOICE3_WORKER = fileURLToPath(new URL("./cosyvoice3_worker.py", import
 const SHUTDOWN_TIMEOUT_MS = 5_000;
 const KILL_GRACE_MS = 5_000;
 const MAX_STDERR = 8192;
+const READY_HANDSHAKE_MS = 120_000;
 
 const INSTANCE_ID_RE = /^[A-Za-z0-9_-]+$/u;
 
@@ -153,6 +154,7 @@ class CosyVoice3Worker {
   #id = 0;
   #stderr = "";
   #ready = null;
+  #readyWaiters = [];
   #startupError = null;
   #activeInstanceId = null;
   #lastTermination = null;
@@ -225,14 +227,25 @@ class CosyVoice3Worker {
     this.#child = child;
     this.#stderr = "";
     this.#ready = null;
+    this.#readyWaiters = [];
     this.#startupError = null;
     this.#activeInstanceId = instanceId;
     child.stderr.on("data", (data) => {
       this.#stderr = (this.#stderr + data).slice(-MAX_STDERR);
     });
-    child.stdin.on("error", (error) => this.#fail(new TtsError("TTS_WORKER_IO", error.message)));
-    child.once("error", (error) => this.#fail(new TtsError("TTS_WORKER_LAUNCH", error.message)));
     const lines = createInterface({ input: child.stdout });
+    child.stdin.on("error", (error) => this.#fail(new TtsError("TTS_WORKER_IO", error.message)));
+    child.once("error", (error) => {
+      if (this.#child !== child) return;
+      // A spawn error is followed by `close`, never `exit`, and the stdio pipes are
+      // destroyed, so this worker can never serve a request: forget it instead of
+      // poisoning every later call with the dead child.
+      this.#child = null;
+      this.#ready = null;
+      this.#activeInstanceId = null;
+      lines.close();
+      this.#fail(new TtsError("TTS_WORKER_LAUNCH", error.message));
+    });
     child.once("exit", (code) => {
       if (this.#child !== child) return;
       this.#child = null;
@@ -251,8 +264,10 @@ class CosyVoice3Worker {
         return;
       }
       if (event.id === null) {
-        if (event.type === "ready") this.#ready = event;
-        else if (event.type === "error") {
+        if (event.type === "ready") {
+          this.#ready = event;
+          this.#settleReady(event);
+        } else if (event.type === "error") {
           this.#startupError = new TtsError(event.code, event.reason);
           this.#fail(this.#startupError);
         }
@@ -270,10 +285,57 @@ class CosyVoice3Worker {
   #fail(error) {
     for (const pending of this.#pending.values()) pending.reject(error);
     this.#pending.clear();
+    this.#rejectReady(error);
   }
 
-  call(op, payload = {}, timeoutMs = this.timeoutMs) {
+  #settleReady(event) {
+    const waiters = this.#readyWaiters;
+    this.#readyWaiters = [];
+    for (const waiter of waiters) waiter.resolve(event);
+  }
+
+  #rejectReady(error) {
+    const waiters = this.#readyWaiters;
+    this.#readyWaiters = [];
+    for (const waiter of waiters) waiter.reject(error);
+  }
+
+  /**
+   * A request must not be written before the worker announced readiness: WSL has been
+   * observed to drop stdin bytes written during the relay's startup window, which left
+   * the worker blocked on pipe_read while the caller waited the full request timeout.
+   * A worker that never becomes ready is reaped here, scoped to its own pid or its
+   * unique `--instance` marker, so a failed handshake cannot leak a CUDA process.
+   */
+  #awaitReady(timeoutMs) {
+    if (this.#ready) return Promise.resolve(this.#ready);
+    if (this.#startupError) return Promise.reject(this.#startupError);
+    return new Promise((resolveReady, rejectReady) => {
+      let timer = null;
+      const waiter = {
+        resolve: (event) => {
+          if (timer) clearTimeout(timer);
+          resolveReady(event);
+        },
+        reject: (error) => {
+          if (timer) clearTimeout(timer);
+          rejectReady(error);
+        },
+      };
+      this.#readyWaiters.push(waiter);
+      timer = setTimeout(() => {
+        const index = this.#readyWaiters.indexOf(waiter);
+        if (index >= 0) this.#readyWaiters.splice(index, 1);
+        this.stop();
+        rejectReady(new TtsError("TTS_READY_TIMEOUT", `worker ready exceeded ${timeoutMs} ms`));
+      }, timeoutMs);
+      timer.unref?.();
+    });
+  }
+
+  async call(op, payload = {}, timeoutMs = this.timeoutMs) {
     const child = this.#start();
+    await this.#awaitReady(Math.min(timeoutMs, READY_HANDSHAKE_MS));
     const id = ++this.#id;
     return new Promise((resolveCall, reject) => {
       const timer = setTimeout(() => {

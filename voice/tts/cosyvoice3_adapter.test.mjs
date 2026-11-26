@@ -289,7 +289,7 @@ test("adapter passes a unique --instance marker and uses it on pre-ready timeout
       readVram: async () => 1000,
     });
 
-    await assert.rejects(adapter.check(), (err) => err.code === "TTS_TIMEOUT");
+    await assert.rejects(adapter.check(), (err) => err.code === "TTS_READY_TIMEOUT");
     const markerIdx = launchArgs[0].indexOf("--instance");
     assert.notEqual(markerIdx, -1);
     const marker = launchArgs[0][markerIdx + 1];
@@ -409,7 +409,7 @@ test(
         readVram: async () => 1000,
       });
 
-      await assert.rejects(adapterA.check(), (err) => err.code === "TTS_TIMEOUT");
+      await assert.rejects(adapterA.check(), (err) => err.code === "TTS_READY_TIMEOUT");
       assert.equal(adapterA.lastTermination.method, "instance_marker");
       assert.equal(adapterA.lastTermination.ok, true);
       await adapterA.close();
@@ -484,3 +484,161 @@ test(
     }
   },
 );
+
+/**
+ * A worker stub that records whether a request arrived before it announced
+ * `ready`, so the WSL stdin-drop race is observable without WSL.
+ */
+function createHandshakeStub({
+  readyDelayMs = 0,
+  readyPid = 4242,
+  silent = false,
+  spawnError = null,
+  answerCheck = true,
+  events = [],
+} = {}) {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.exitCode = null;
+  child.killed = false;
+  child.kill = () => {
+    child.killed = true;
+    if (child.exitCode === null) {
+      child.exitCode = 0;
+      child.emit("exit", 0);
+      child.emit("close", 0);
+    }
+    return true;
+  };
+  if (spawnError) {
+    queueMicrotask(() => child.emit("error", spawnError));
+  } else if (!silent) {
+    const announce = () => {
+      events.push("ready");
+      child.stdout.write(`${JSON.stringify({ id: null, type: "ready", pid: readyPid })}\n`);
+    };
+    if (readyDelayMs > 0) setTimeout(announce, readyDelayMs);
+    else queueMicrotask(announce);
+  }
+  const lines = createInterface({ input: child.stdin });
+  lines.on("line", (line) => {
+    let request;
+    try {
+      request = JSON.parse(line);
+    } catch {
+      return;
+    }
+    events.push(`request:${request.op}`);
+    if (request.op === "check" && answerCheck) {
+      child.stdout.write(`${JSON.stringify({
+        id: request.id,
+        type: "done",
+        result: { usesGpu: true, offline: true, pid: readyPid },
+      })}\n`);
+    }
+  });
+  return child;
+}
+
+async function createRefSandbox(prefix) {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  const ref = join(dir, "models", "fish-speech", "reference-owner.wav");
+  await mkdir(join(ref, ".."), { recursive: true });
+  await writeFile(ref, "stub-ref");
+  return {
+    dir,
+    ref,
+    async cleanup() {
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("adapter writes no request before the worker ready event (WSL stdin-drop race)", async () => {
+  const sandbox = await createRefSandbox("cosy-pre-ready-");
+  const events = [];
+  const child = createHandshakeStub({ readyDelayMs: 20, events });
+  try {
+    const adapter = createCosyVoice3Adapter({
+      voiceDir: sandbox.dir,
+      referenceWav: sandbox.ref,
+      timeoutMs: 1_000,
+      launch: () => child,
+      runSync: () => ({ status: 0 }),
+      readVram: async () => 1000,
+    });
+    const status = await adapter.check();
+    assert.equal(status.usesGpu, true);
+    assert.deepEqual(events, ["ready", "request:check"]);
+    child.kill();
+    await adapter.close();
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test("adapter reaps its own worker and rejects TTS_READY_TIMEOUT when ready never arrives", async () => {
+  const sandbox = await createRefSandbox("cosy-no-ready-");
+  const events = [];
+  const child = createHandshakeStub({ silent: true, events });
+  const syncCalls = [];
+  try {
+    const adapter = createCosyVoice3Adapter({
+      voiceDir: sandbox.dir,
+      referenceWav: sandbox.ref,
+      timeoutMs: 40,
+      killGraceMs: 5,
+      launch: () => child,
+      runSync: (_cmd, args) => {
+        syncCalls.push(args);
+        return { status: 0 };
+      },
+      readVram: async () => 1000,
+    });
+    await assert.rejects(adapter.check(), (error) => error.code === "TTS_READY_TIMEOUT");
+    assert.equal(adapter.running, false);
+    assert.equal(adapter.lastTermination.method, "instance_marker");
+    assert.equal(syncCalls.length, 1);
+    assert.deepEqual(events, [], "no request may be written before ready");
+    await adapter.close();
+  } finally {
+    await sandbox.cleanup();
+  }
+});
+
+test("adapter recovers from a spawn error so the next call launches a fresh worker", async () => {
+  const sandbox = await createRefSandbox("cosy-spawn-error-");
+  const events = [];
+  const spawnError = Object.assign(new Error("spawn wsl.exe ENOENT"), { code: "ENOENT" });
+  const launched = [];
+  const good = createHandshakeStub({ events });
+  try {
+    const adapter = createCosyVoice3Adapter({
+      voiceDir: sandbox.dir,
+      referenceWav: sandbox.ref,
+      timeoutMs: 1_000,
+      launch: () => {
+        if (launched.length === 0) {
+          launched.push("bad");
+          return createHandshakeStub({ spawnError, events });
+        }
+        launched.push("good");
+        return good;
+      },
+      runSync: () => ({ status: 0 }),
+      readVram: async () => 1000,
+    });
+    await assert.rejects(adapter.check(), (error) => error.code === "TTS_WORKER_LAUNCH");
+    assert.equal(adapter.running, false);
+    const status = await adapter.check();
+    assert.equal(status.usesGpu, true);
+    assert.equal(launched.length, 2);
+    assert.deepEqual(events, ["ready", "request:check"]);
+    good.kill();
+    await adapter.close();
+  } finally {
+    await sandbox.cleanup();
+  }
+});

@@ -62,9 +62,18 @@ export class FishWorker {
     child.stderr.on("data", (data) => {
       this.#stderr = (this.#stderr + data).slice(-8192);
     });
-    child.stdin.on("error", (error) => this.#fail(new TtsError("TTS_WORKER_IO", error.message)));
-    child.once("error", (error) => this.#fail(new TtsError("TTS_WORKER_LAUNCH", error.message)));
     const lines = createInterface({ input: child.stdout });
+    child.stdin.on("error", (error) => this.#fail(new TtsError("TTS_WORKER_IO", error.message)));
+    child.once("error", (error) => {
+      if (this.#child !== child) return;
+      // A spawn error is followed by `close`, never `exit`, and the stdio pipes are
+      // destroyed, so this worker can never serve a request: forget it instead of
+      // poisoning every later call with the dead child.
+      this.#child = null;
+      this.#ready = null;
+      lines.close();
+      this.#fail(new TtsError("TTS_WORKER_LAUNCH", error.message));
+    });
     child.once("exit", (code) => {
       if (this.#child !== child) return;
       this.#child = null;
@@ -142,6 +151,9 @@ export class FishWorker {
       timer = setTimeout(() => {
         const index = this.#readyWaiters.indexOf(waiter);
         if (index >= 0) this.#readyWaiters.splice(index, 1);
+        // A worker that never announced readiness is not reusable; reap it so a failed
+        // handshake cannot leak a half-started model process.
+        this.stop();
         reject(new TtsError("TTS_READY_TIMEOUT", `worker ready exceeded ${timeoutMs} ms`));
       }, timeoutMs);
       timer.unref?.();
