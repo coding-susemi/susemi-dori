@@ -373,15 +373,18 @@ function withControlledTimers(run) {
   const originalClearInterval = globalThis.clearInterval;
   const registered = [];
   const cleared = [];
+  const order = [];
   const waiters = [];
   globalThis.setInterval = (callback, ms) => {
     const token = { callback, ms, unref() {} };
     registered.push(token);
+    order.push({ event: "register", token });
     while (waiters.length > 0) waiters.shift()(token);
     return token;
   };
   globalThis.clearInterval = (token) => {
     cleared.push(token);
+    order.push({ event: "clear", token });
   };
   const nextRegistration = (timeoutMs) => new Promise((resolve, reject) => {
     if (registered.length > 0) {
@@ -397,7 +400,7 @@ function withControlledTimers(run) {
     });
   });
   return Promise.resolve()
-    .then(() => run({ registered, cleared, nextRegistration }))
+    .then(() => run({ registered, cleared, order, nextRegistration }))
     .finally(() => {
       globalThis.setInterval = originalSetInterval;
       globalThis.clearInterval = originalClearInterval;
@@ -604,8 +607,8 @@ describe("Korean realtime call lifecycle", () => {
     assert.ok(!stageNames.includes("peer"));
   });
 
-  it("polls rtc.stats on a 400 ms timer while mediaReady waits and clears it on open", async () => {
-    await withControlledTimers(async ({ cleared, nextRegistration }) => {
+  it("polls rtc.stats on a 400 ms timer while mediaReady waits and clears that handle on open", async () => {
+    await withControlledTimers(async ({ registered, cleared, order, nextRegistration }) => {
       let resolveConnected;
       const connected = new Promise((resolve) => {
         resolveConnected = resolve;
@@ -622,18 +625,23 @@ describe("Korean realtime call lifecycle", () => {
       const startPromise = h.call.start();
       const timer = await nextRegistration(2_000);
       assert.equal(timer.ms, 400);
+      assert.deepEqual(registered, [timer], "exactly one 400 ms poller is registered");
       for (let i = 0; i < 3; i += 1) timer.callback();
       await Promise.resolve();
       assert.equal(h.rtc.calls.stats, 3, "the registered poller did not reach rtc.stats");
+      assert.equal(cleared.length, 0, "the poller was cleared before the channel opened");
       resolveConnected({ state: "connected", channel: "open" });
       const summary = await startPromise;
       assert.equal(summary.state, "LIVE");
-      assert.deepEqual(cleared, [timer], "the stats poller was not cleared when the channel opened");
+      assert.equal(cleared.length, 1, "the stats poller was not cleared when the channel opened");
+      assert.equal(cleared[0], timer, "a different handle was cleared than the one registered");
+      assert.deepEqual(order.map((row) => row.event), ["register", "clear"]);
+      assert.equal(order[1].token, timer);
     });
   });
 
-  it("clears the stats poller when waitForConnected fails", async () => {
-    await withControlledTimers(async ({ cleared }) => {
+  it("clears the registered stats poller handle when waitForConnected fails", async () => {
+    await withControlledTimers(async ({ registered, cleared }) => {
       const h = harness({
         rtcWaitForConnected: async () => {
           throw new LiveError("RTC_PEER_CLOSED", "sidecar closed while waiting for the channel");
@@ -643,7 +651,10 @@ describe("Korean realtime call lifecycle", () => {
       assert.equal(summary.state, "CLOSED");
       assert.equal(summary.code, "CALL_LIVE_START_FAILED");
       assert.equal(h.rtc.calls.waitForConnected, 1);
+      assert.equal(registered.length, 1, "mediaReady registered no poller to clear");
+      assert.equal(registered[0].ms, 400);
       assert.equal(cleared.length, 1, "mediaReady did not clear its stats poller on failure");
+      assert.equal(cleared[0], registered[0], "a different handle was cleared than the one registered");
     });
   });
 
