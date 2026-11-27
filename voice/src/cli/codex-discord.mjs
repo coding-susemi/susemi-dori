@@ -13,6 +13,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_CONFIRM_CHANNEL_ID, channelMetadataOf } from "../../e2e/confirm-gate.mjs";
+import { CALL_STATES, DISPOSITIONS, TURN_STATUSES, safeCode as codeField, safeEnum as enumField, safeRef as refField } from "../core/log-safety.mjs";
 import { DEFAULT_IDLE_TIMEOUT_MS } from "../../resources/gpu-guard.mjs";
 import { TTS_ENGINES, TTS_VOICE_STYLES } from "../../tts/engine-config.mjs";
 import { createCodexDiscordCall } from "../front/codex-discord-call.mjs";
@@ -562,58 +563,8 @@ function clipEventText(value, max = 200) {
   return text.length > max ? `${text.slice(0, max)}...` : text;
 }
 
-const DISPOSITIONS = new Set([
-  "delivered", "duplicate_ignored", "ignored", "guard_refused", "error", "closed", "settling", "unknown",
-]);
-const TURN_STATUSES = new Set(["interrupted", "completed", "failed", "inProgress", "unknown"]);
-const CALL_STATES = new Set(["ADMIT", "LIVE_STARTING", "LIVE", "SWITCHING", "LOCAL", "CLOSED"]);
-// Exact membership, not a shape: only codes this voice lane can actually emit are logged.
-const LOGGABLE_CODES = new Set([
-  "ADMIT", "BODY_BUSY", "BODY_ENDPOINT_BAD_ARGUMENT", "BODY_ENDPOINT_BAD_RESPONSE",
-  "BODY_ENDPOINT_CLOSED", "BODY_ENDPOINT_COMMAND_REFUSED", "BODY_ENDPOINT_CONNECT",
-  "BODY_ENDPOINT_NOT_FOUND", "BODY_ENDPOINT_REFUSED", "BODY_ENDPOINT_TIMEOUT", "BODY_TURN_REQUIRED",
-  "BOT_TOKEN", "CALL_BAD_CONFIG", "CALL_CLOSED", "CALL_LIVE_START_FAILED", "CALL_LOCAL_FAILED",
-  "CALL_STATE", "CALL_TEARDOWN_UNVERIFIED", "CALL_TIMEOUT", "CLOSED", "CODEX_API_KEY",
-  "CODEX_AUTH_MISSING", "CODEX_CLI_MISSING", "CONFIRM_NOT_ELIGIBLE", "DAVE",
-  "DAVE_CONSECUTIVE_FAILURES_EXCEEDED", "DAVE_DECRYPT_BLOCKED", "DAVE_FAILURE_RUN_SUSTAINED",
-  "DAVE_NO_DECRYPTS", "DAVE_PASSTHROUGH_ENABLED", "DAVE_PASSTHROUGH_ONLY",
-  "DAVE_PROTOCOL_UNSUPPORTED", "DAVE_READINESS_CHECK_FAILED", "DAVE_SESSION_ABSENT",
-  "DAVE_SESSION_NOT_READY", "DAVE_STREAM_DECRYPT_FAILED", "DISCORD_TOKEN", "FAILED",
-  "GPU_BUSY_GAME_ACTIVE", "HANDOFF_BAD_ARGUMENT", "HANDOFF_CLOSED", "HANDOFF_DUPLICATE_CONFLICT",
-  "LIVE", "LIVE_SIN_QUOTA", "LIVE_STARTING", "LIVE_START_FAILED", "LIVE_TIMEOUT",
-  "LIVE_UNAVAILABLE", "LIVE_UNSAFE", "LIVE_UNSUPPORTED", "LOCAL", "MALFORMED_PACKET",
-  "OPENAI_API_KEY", "OPUS_DECODE_FAILED", "OWNER_ABSENT", "OWNER_IS_BOT",
-  "PRIVACY_GATE_VIOLATION", "ROOM_NOT_EXCLUSIVE", "RTC_BAD_ARGUMENT", "RTC_CONNECTION_FAILED",
-  "RTC_PEER_CLOSED", "RTC_PEER_CLOSE_UNCONFIRMED", "RTC_PEER_SPAWN_FAILED", "RTC_PROTOCOL_ERROR",
-  "RTC_TIMEOUT", "RTC_UNSUPPORTED_EVENT", "SIGKILL", "SSRC_ROLLOVER",
-  "SUSEMI_VOICE_DISCORD_TOKEN", "SUSEMI_VOICE_DISCORD_TOKEN_FILE", "SWITCHING", "WMI_QUERY_FAILED",
-]);
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
-function ident(value, fallback = "?") {
-  const text = String(value ?? "");
-  return /^[A-Za-z0-9_.:-]{1,64}$/u.test(text) ? text : fallback;
-}
 
-/** Enum fields are allowlisted; a value outside the allowlist never reaches the log verbatim. */
-function enumField(value, allowed, fallback = "unknown") {
-  const text = String(value ?? "");
-  return allowed.has(text) ? text : fallback;
-}
-
-/** Codes must be members of the lane's own code set; anything else is replaced. */
-function codeField(value, fallback = "none") {
-  const text = String(value ?? "");
-  return LOGGABLE_CODES.has(text) ? text : fallback;
-}
-
-/** Correlation IDs: a UUID is logged as-is, any other value becomes a short digest. */
-function refField(value) {
-  const text = String(value ?? "");
-  if (text === "") return "?";
-  if (UUID_PATTERN.test(text)) return text.toLowerCase();
-  return `sha256:${createHash("sha256").update(text).digest("hex").slice(0, 8)}`;
-}
 
 export function describeCallEvent(event, payload, { includeText = false } = {}) {
   switch (event) {

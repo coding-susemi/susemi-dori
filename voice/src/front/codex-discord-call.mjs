@@ -17,6 +17,7 @@ import { EventEmitter } from "node:events";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FRAME_BYTES, rms } from "../core/pcm.mjs";
+import { safeCode, safeEnum, safeText } from "../core/log-safety.mjs";
 import { resolveTtsConfig } from "../../tts/engine-config.mjs";
 import { buildRealtimeStart } from "./codex-live-prompts.mjs";
 
@@ -186,6 +187,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
 
   const line = typeof log?.line === "function" ? (message) => log.line(message) : () => {};
   const fail = typeof log?.fail === "function" ? (message) => log.fail(message) : () => {};
+  const failLine = (code, message) => fail(`${safeCode(code, "CALL_INTERNAL")}: ${safeText(message)}`);
   const logAdapter = { line, fail };
   const stageSnapshotsLogged = new WeakSet();
   let lastStageSnapshot = null;
@@ -246,7 +248,14 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
 
   function logStageFailure(context, code, message, detail) {
     if (detail === null) return;
-    fail(`realtime-stage-failure: ${JSON.stringify({ context, code, message, detail })}`);
+    const contexts = new Set(["onStage", "event", "start", "media", "start-failure"]);
+    const safe = {
+      context: safeEnum(context, contexts, "stage"),
+      code: safeCode(code),
+      message: safeText(message),
+      detail,
+    };
+    fail(`realtime-stage-failure: ${JSON.stringify(safe)}`);
   }
 
   const events = new EventEmitter();
@@ -372,7 +381,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     }
     const from = state;
     state = next;
-    line(`call: ${from} -> ${next}${detail.code ? ` code=${detail.code}` : ""}`);
+    line(`call: ${from} -> ${next}${detail.code ? ` code=${safeCode(detail.code)}` : ""}`);
     events.emit("state", { from, to: next, ...detail });
     settleWaiters(next);
     if (next === "CLOSED") settleWaiters(null);
@@ -418,7 +427,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     // Every event-driven terminal close goes through here: a rejected teardown is logged and
     // emitted as a typed close error instead of surfacing as an unhandled rejection.
     return closeInternal(input).catch((error) => {
-      fail(`${codeOf(error)}: ${messageOf(error)}`);
+      failLine(codeOf(error), messageOf(error));
       events.emit("close-error", { code: codeOf(error), message: messageOf(error) });
       return snapshot();
     });
@@ -892,12 +901,12 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         message: `local fallback refused: rtc=${rtcVerified} appServer=${appVerified}`,
         detail: { teardownErrors },
       };
-      fail(`${lastError.code}: ${lastError.message}`);
+      failLine(lastError.code, lastError.message);
       return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
     }
     if (typeof duplex?.detachMedia !== "function") {
       lastError = { code: "CALL_TEARDOWN_UNVERIFIED", message: "local fallback refused: Discord media was not detached" };
-      fail(`${lastError.code}: ${lastError.message}`);
+      failLine(lastError.code, lastError.message);
       return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
     }
     let detached = false;
@@ -905,12 +914,12 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       detached = duplex.detachMedia() === true;
     } catch (error) { // no-excuse-ok: catch - an unverified detach must not open the local models.
       lastError = { code: "CALL_TEARDOWN_UNVERIFIED", message: `local fallback refused: detach failed (${messageOf(error)})` };
-      fail(`${lastError.code}: ${lastError.message}`);
+      failLine(lastError.code, lastError.message);
       return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
     }
     if (!detached) {
       lastError = { code: "CALL_TEARDOWN_UNVERIFIED", message: "local fallback refused: Discord media was not detached" };
-      fail(`${lastError.code}: ${lastError.message}`);
+      failLine(lastError.code, lastError.message);
       return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
     }
     if (state === "CLOSED") return snapshot();
@@ -926,7 +935,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       });
     } catch (error) {
       lastError = { code: "CALL_LOCAL_FAILED", message: messageOf(error) };
-      fail(`${lastError.code}: ${lastError.message}`);
+      failLine(lastError.code, lastError.message);
       return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
     }
     localEngine = { engine: ttsConfig.engine, voiceStyle: ttsConfig.voiceStyle, usesGpu: ttsConfig.usesGpu, source: ttsConfig.source };
@@ -948,12 +957,12 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       });
     } catch (error) {
       lastError = { code: "CALL_LOCAL_FAILED", message: messageOf(error) };
-      fail(`${lastError.code}: ${lastError.message}`);
+      failLine(lastError.code, lastError.message);
       return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
     }
     if (typeof stack?.guard?.ensureCanLoad !== "function") {
       lastError = { code: "CALL_LOCAL_FAILED", message: "the local model stack has no GPU guard" };
-      fail(`${lastError.code}: ${lastError.message}`);
+      failLine(lastError.code, lastError.message);
       return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
     }
 
@@ -998,7 +1007,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         : buildDefaultLocalDeps({ stack, ttsConfig });
     } catch (error) {
       lastError = { code: "CALL_LOCAL_FAILED", message: messageOf(error) };
-      fail(`${lastError.code}: ${lastError.message}`);
+      failLine(lastError.code, lastError.message);
       return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
     }
     const replyWavPath = typeof adapters.replyWavPath === "string" && adapters.replyWavPath !== ""
@@ -1034,7 +1043,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     } catch (error) {
       lastError = { code: codeOf(error), message: messageOf(error) };
       fallbackResult = { status: "FAILED", code: codeOf(error), message: messageOf(error), audioDurationMs: 0 };
-      fail(`${lastError.code}: ${lastError.message}`);
+      failLine(lastError.code, lastError.message);
     }
     if (state === "CLOSED") return snapshot();
     transition("LOCAL", {

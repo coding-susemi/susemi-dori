@@ -1,0 +1,60 @@
+// Log-safety helpers shared by the voice CLI and the call controller. Routine log lines carry
+// only values from a closed set, a typed code the lane can emit, a UUID, or a digest - never
+// free-form upstream text (speech transcripts are metadata-only; fault text is opt-in).
+import { createHash } from "node:crypto";
+
+export const DISPOSITIONS = new Set([
+  "delivered", "duplicate_ignored", "ignored", "guard_refused", "error", "closed", "settling", "unknown",
+]);
+
+export const TURN_STATUSES = new Set(["interrupted", "completed", "failed", "inProgress", "unknown"]);
+
+export const CALL_STATES = new Set(["ADMIT", "LIVE_STARTING", "LIVE", "SWITCHING", "LOCAL", "CLOSED"]);
+
+export const LOGGABLE_CODES = new Set([
+  "ADMIT", "BODY_BUSY", "BODY_ENDPOINT_BAD_ARGUMENT", "BODY_ENDPOINT_BAD_RESPONSE",
+  "BODY_ENDPOINT_CLOSED", "BODY_ENDPOINT_COMMAND_REFUSED", "BODY_ENDPOINT_CONNECT",
+  "BODY_ENDPOINT_NOT_FOUND", "BODY_ENDPOINT_REFUSED", "BODY_ENDPOINT_TIMEOUT", "BODY_TURN_REQUIRED",
+  "BOT_TOKEN", "CALL_BAD_CONFIG", "CALL_CLOSED", "CALL_LIVE_START_FAILED", "CALL_LOCAL_FAILED",
+  "CALL_STATE", "CALL_TEARDOWN_UNVERIFIED", "CALL_TIMEOUT", "CLOSED", "CODEX_API_KEY",
+  "CODEX_AUTH_MISSING", "CODEX_CLI_MISSING", "CONFIRM_NOT_ELIGIBLE", "DAVE",
+  "DAVE_CONSECUTIVE_FAILURES_EXCEEDED", "DAVE_DECRYPT_BLOCKED", "DAVE_FAILURE_RUN_SUSTAINED",
+  "DAVE_NO_DECRYPTS", "DAVE_PASSTHROUGH_ENABLED", "DAVE_PASSTHROUGH_ONLY",
+  "DAVE_PROTOCOL_UNSUPPORTED", "DAVE_READINESS_CHECK_FAILED", "DAVE_SESSION_ABSENT",
+  "DAVE_SESSION_NOT_READY", "DAVE_STREAM_DECRYPT_FAILED", "DISCORD_TOKEN", "FAILED",
+  "GPU_BUSY_GAME_ACTIVE", "HANDOFF_BAD_ARGUMENT", "HANDOFF_CLOSED", "HANDOFF_DUPLICATE_CONFLICT",
+  "LIVE", "LIVE_SIN_QUOTA", "LIVE_STARTING", "LIVE_START_FAILED", "LIVE_TIMEOUT",
+  "LIVE_UNAVAILABLE", "LIVE_UNSAFE", "LIVE_UNSUPPORTED", "LOCAL", "MALFORMED_PACKET",
+  "OPENAI_API_KEY", "OPUS_DECODE_FAILED", "OWNER_ABSENT", "OWNER_IS_BOT",
+  "PRIVACY_GATE_VIOLATION", "ROOM_NOT_EXCLUSIVE", "RTC_BAD_ARGUMENT", "RTC_CONNECTION_FAILED",
+  "RTC_PEER_CLOSED", "RTC_PEER_CLOSE_UNCONFIRMED", "RTC_PEER_SPAWN_FAILED", "RTC_PROTOCOL_ERROR",
+  "RTC_TIMEOUT", "RTC_UNSUPPORTED_EVENT", "SIGKILL", "SSRC_ROLLOVER",
+  "SUSEMI_VOICE_DISCORD_TOKEN", "SUSEMI_VOICE_DISCORD_TOKEN_FILE", "SWITCHING", "WMI_QUERY_FAILED",
+]);
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+export function safeCode(value, fallback = "none") {
+  const text = String(value ?? "");
+  return LOGGABLE_CODES.has(text) ? text : fallback;
+}
+
+export function safeEnum(value, allowed, fallback = "unknown") {
+  const text = String(value ?? "");
+  return allowed.has(text) ? text : fallback;
+}
+
+/** Correlation IDs: a UUID is logged as-is, any other value becomes a short digest. */
+export function safeRef(value) {
+  const text = String(value ?? "");
+  if (text === "") return "?";
+  if (UUID_PATTERN.test(text)) return text.toLowerCase();
+  return `sha256:${createHash("sha256").update(text).digest("hex").slice(0, 8)}`;
+}
+
+/** Free-form text is opt-in; the default is its length only. */
+export function safeText(value, { includeText = false, max = 200 } = {}) {
+  const text = String(value ?? "").replace(/\s+/gu, " ").trim();
+  if (!includeText) return `length=${text.length}`;
+  return text.length > max ? `${text.slice(0, max)}...` : text;
+}

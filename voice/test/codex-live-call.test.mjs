@@ -971,6 +971,21 @@ describe("Korean realtime call lifecycle", () => {
     assert.equal(h.app.calls.confirmBackingGuard, 2);
   });
 
+  it("keeps an unknown RTC failure code and text out of the captured ops log", async () => {
+    const h = harness();
+    await h.call.start();
+    const closed = h.call.waitForState("CLOSED");
+    const token = "Zx9Qm2Lp7Vt4Rw8Ns1Kd6Hf3Gb5Jc0Ya";
+    const error = Object.assign(new Error(`createOffer failed with ${token}`), { code: "ZZZ_UNKNOWN_CODE_1" });
+    h.app.emit("realtime-error", { error });
+    const summary = await closed;
+    assert.equal(summary.state, "CLOSED");
+    const everything = [...h.log.lines, ...h.log.fails].join("\n");
+    assert.doesNotMatch(everything, /ZZZ_UNKNOWN_CODE_1/u, `unknown code reached the log:\n${everything}`);
+    assert.doesNotMatch(everything, /Zx9Qm2Lp/u, `failure text reached the log:\n${everything}`);
+    assert.match(everything, /code=(?:CALL_INTERNAL|none)/u, "the failure line keeps a typed code");
+  });
+
   it("records the delegated error code in the snapshot", async () => {
     const h = harness({
       handoff: {
