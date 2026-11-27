@@ -1,0 +1,411 @@
+// allow: SIZE_OK - the file carries the offline fake Discord/rtc/app-server/handoff harness plus
+// the full happy barge-in/delegation matrix that cannot be shared without a sixth deliverable.
+// Contract tests for the Korean Realtime V3 call orchestrator (plan Todo 6).
+// Every adapter is a local fake: no Discord gateway, no codex process, no WebRTC peer, no body,
+// no GPU. Time is event-driven; the only timers are bounded waitForState guards.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { dirname, join, resolve } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { FRAME_BYTES } from "../src/core/pcm.mjs";
+import { createCodexDiscordCall } from "../src/front/codex-discord-call.mjs";
+import {
+  AGENT_INSTR_SKIP,
+  buildBackingThreadInstructions,
+  buildRealtimePrompt,
+} from "../src/front/codex-live-prompts.mjs";
+
+const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const CLI = join(VOICE_ROOT, "src", "cli", "codex-discord.mjs");
+const BODY = "body-session-1";
+const GUILD = "guild-1";
+const CHANNEL = "voice-channel-1";
+const OWNER = "owner-1";
+const CONFIRM = "confirm-channel-1";
+const BOT = "bot-1";
+
+function pcmFrame(value) {
+  const pcm = Buffer.alloc(FRAME_BYTES);
+  for (let index = 0; index < pcm.length; index += 2) pcm.writeInt16LE(value, index);
+  return { pcm, sampleRate: 48_000, channels: 2, encoding: "s16le" };
+}
+
+function fakeDuplex() {
+  const bus = new EventEmitter();
+  const calls = { open: null, write: [], stop: [], detach: 0, close: 0 };
+  const duplex = {
+    session: { id: "discord-session-1" },
+    on: (...args) => bus.on(...args),
+    off: (...args) => bus.off(...args),
+    writePcm48(args) {
+      calls.write.push(args);
+      return 1;
+    },
+    stopPlayback(gen) {
+      calls.stop.push(gen);
+      return true;
+    },
+    detachMedia() {
+      calls.detach += 1;
+      return true;
+    },
+    async close() {
+      calls.close += 1;
+    },
+  };
+  return { duplex, calls, emit: (...args) => bus.emit(...args) };
+}
+
+function fakeRtc() {
+  const bus = new EventEmitter();
+  const calls = { createOffer: 0, setAnswer: [], waitForConnected: 0, flush: [], close: 0, sendEvent: [], sendAudio: [] };
+  let closed = false;
+  let generation = 1;
+  const rtc = {
+    ready: Promise.resolve({ sidecar: "ready" }),
+    on: (...args) => bus.on(...args),
+    off: (...args) => bus.off(...args),
+    get generation() {
+      return generation;
+    },
+    get closed() {
+      return closed;
+    },
+    async createOffer() {
+      calls.createOffer += 1;
+      return { type: "offer", sdp: "offer-sdp" };
+    },
+    async setAnswer(answer) {
+      calls.setAnswer.push(answer);
+      return { accepted: true };
+    },
+    async waitForConnected() {
+      calls.waitForConnected += 1;
+      return { state: "connected", channel: "open" };
+    },
+    async flushOutbound({ gen } = {}) {
+      calls.flush.push(gen);
+      generation = Math.max(generation, gen ?? generation + 1);
+      return { gen: generation };
+    },
+    async sendEvent(event) {
+      calls.sendEvent.push(event);
+      return { ok: true };
+    },
+    sendAudio(pcm) {
+      calls.sendAudio.push(Buffer.from(pcm));
+    },
+    async close() {
+      calls.close += 1;
+      closed = true;
+      return { closed: true, code: "RTC_PEER_CLOSED" };
+    },
+  };
+  return { rtc, calls, emit: (...args) => bus.emit(...args) };
+}
+
+function fakeAppServer() {
+  const bus = new EventEmitter();
+  const calls = { start: 0, startThread: 0, startRealtime: 0, close: 0, params: null, threadOptions: null };
+  const app = {
+    closed: false,
+    on: (...args) => bus.on(...args),
+    off: (...args) => bus.off(...args),
+    async start() {
+      calls.start += 1;
+      return { userAgent: "codex/0.160.0" };
+    },
+    async startThread(options) {
+      calls.startThread += 1;
+      calls.threadOptions = options;
+      return { threadId: "thread-1" };
+    },
+    async startRealtime(options) {
+      calls.startRealtime += 1;
+      calls.params = options;
+      await options.mediaReady("answer-sdp");
+      return { answerSdp: "answer-sdp", threadId: "thread-1", realtimeSessionId: "rt-1" };
+    },
+    async close() {
+      calls.close += 1;
+      app.closed = true;
+      bus.emit("closed");
+    },
+  };
+  return { app, calls, emit: (...args) => bus.emit(...args) };
+}
+
+function fakeHandoff({ result = { disposition: "delivered", clientMessageId: "voice-msg-1" } } = {}) {
+  const calls = { options: null, created: [], close: 0, bargeIn: 0, cancel: 0, steer: 0 };
+  const factory = (options) => {
+    calls.options = options;
+    return {
+      delegationCreated(created, context) {
+        calls.created.push({ created, context });
+        return Promise.resolve(typeof result === "function" ? result(created, context) : result);
+      },
+      noteOwnerUtterance() {},
+      noteBargeIn() {
+        calls.bargeIn += 1;
+        return { disposition: "barge_in_no_cancel", cancelled: false };
+      },
+      async steer() {
+        calls.steer += 1;
+        return { disposition: "steer_refused" };
+      },
+      async cancel() {
+        calls.cancel += 1;
+        return { disposition: "cancel_refused" };
+      },
+      close() {
+        calls.close += 1;
+      },
+    };
+  };
+  return { factory, calls };
+}
+
+function harness(overrides = {}) {
+  const duplex = fakeDuplex();
+  const rtc = fakeRtc();
+  const app = fakeAppServer();
+  const handoff = fakeHandoff(overrides.handoff);
+  const calls = { stack: 0, run: 0, tone: 0, notice: 0 };
+  const connectBody = async () => ({ client: {}, socket: {}, generation: Symbol("body") });
+  const expectedSteerBuild = () => "body-build-1";
+  const confirmation = {
+    channel: { channelId: CONFIRM, parentId: null, guildId: GUILD, isDMBased: false },
+    ownerId: OWNER,
+    botId: BOT,
+    wait: async () => null,
+  };
+  const call = createCodexDiscordCall({
+    call: {
+      bodySession: BODY,
+      guildId: GUILD,
+      channelId: CHANNEL,
+      ownerId: OWNER,
+      confirmChannelId: CONFIRM,
+      voice: "marin",
+      codexAgentModel: "gpt-5.1-codex",
+    },
+    adapters: {
+      openDuplex: async (target) => {
+        duplex.calls.open = target;
+        return duplex.duplex;
+      },
+      createAppServer: () => app.app,
+      createRtcClient: () => rtc.rtc,
+      handoffFactory: handoff.factory,
+      connectBody,
+      expectedSteerBuild,
+      confirmation,
+      createStack: async () => {
+        calls.stack += 1;
+        return {};
+      },
+      runLocalPipeline: async () => {
+        calls.run += 1;
+        return { status: "OK", code: null, playback: { playbackDurationMs: 1_200 } };
+      },
+      playTestTone: async () => {
+        calls.tone += 1;
+      },
+      postNotice: async () => {
+        calls.notice += 1;
+      },
+      replyWavPath: join(VOICE_ROOT, "e2e", "out", "test-reply.wav"),
+      ...overrides.adapters,
+    },
+    fallback: { voiceDir: VOICE_ROOT, env: {} },
+    timeouts: { closeMs: 1_000, stateMs: 2_000, readyMs: 2_000 },
+  });
+  return { call, duplex, rtc, app, handoff, calls, connectBody, expectedSteerBuild, confirmation };
+}
+
+describe("Korean realtime call lifecycle", () => {
+  it("moves ADMIT -> LIVE_STARTING -> LIVE and injects the Korean prompts", async () => {
+    const h = harness();
+    assert.equal(h.call.state, "ADMIT");
+    const states = [];
+    h.call.on("state", (event) => states.push(event.to));
+    const summary = await h.call.start();
+    assert.equal(summary.state, "LIVE");
+    assert.deepEqual(states, ["LIVE_STARTING", "LIVE"]);
+    assert.equal(h.duplex.calls.open.daveEncryption, true);
+    assert.equal(h.duplex.calls.open.guildId, GUILD);
+    assert.equal(h.duplex.calls.open.channelId, CHANNEL);
+    assert.equal(h.duplex.calls.open.ownerId, OWNER);
+    assert.equal(h.app.calls.start, 1);
+    assert.equal(h.app.calls.startThread, 1);
+    assert.deepEqual(h.app.calls.threadOptions, { model: "gpt-5.1-codex" });
+    assert.equal(h.rtc.calls.createOffer, 1);
+    const params = h.app.calls.params;
+    assert.equal(params.sdp, "offer-sdp");
+    assert.equal(params.voice, "marin");
+    assert.equal(params.model, "gpt-5.1-codex");
+    assert.match(params.prompt, /LANGUAGE AND VOICE/);
+    assert.match(params.prompt, /Speak Korean only/);
+    assert.match(params.prompt, /VOICE DELEGATION POLICY/);
+    assert.match(params.prompt, /delegation only for real work/i);
+    assert.match(params.prompt, /1 to 3 short Korean sentences/);
+    assert.match(params.prompt, /no file paths/);
+    assert.match(params.realtimeStartInstructions, /_AGENT_INSTR_SKIP/);
+    assert.equal(h.rtc.calls.setAnswer[0].sdp, "answer-sdp");
+    assert.equal(h.rtc.calls.waitForConnected, 1);
+    assert.equal(h.calls.run, 0);
+    assert.equal(h.call.snapshot().live.threadId, "thread-1");
+    assert.equal(h.call.snapshot().live.realtimeSessionId, "rt-1");
+  });
+
+  it("cuts only the matching playback generation on barge-in and never cancels body work", async () => {
+    const h = harness();
+    await h.call.start();
+    h.rtc.emit("event", { kind: "turn.created", turnId: "turn-1" });
+    h.rtc.emit("frame", pcmFrame(0));
+    assert.equal(h.duplex.calls.write.length, 1);
+    assert.equal(h.duplex.calls.write[0].gen, 1);
+    assert.equal(h.duplex.calls.write[0].epoch.length > 0, true);
+
+    const cut = new Promise((resolveCut) => {
+      const off = h.call.on("barge-in", (event) => {
+        off();
+        resolveCut(event);
+      });
+    });
+    const loud = pcmFrame(12_000);
+    h.duplex.emit("frames", [loud]);
+    const result = await cut;
+    assert.equal(result.cut, true);
+    assert.equal(result.gen, 1);
+    assert.equal(result.flushed, true);
+    assert.deepEqual(h.duplex.calls.stop, [1]);
+    assert.deepEqual(h.rtc.calls.flush, [2]);
+    assert.equal(h.handoff.calls.bargeIn, 1);
+    assert.equal(h.handoff.calls.cancel, 0);
+    assert.deepEqual(h.rtc.calls.sendEvent, []);
+    assert.equal(h.rtc.calls.sendAudio.length, 1);
+    assert.ok(h.rtc.calls.sendAudio[0].equals(loud.pcm));
+    assert.equal(h.call.state, "LIVE");
+
+    h.rtc.emit("event", { kind: "turn.created", turnId: "turn-2" });
+    h.rtc.emit("frame", pcmFrame(0));
+    const current = h.call.snapshot().playback.activeGen;
+    const stale = await h.call.bargeIn({ gen: 1 });
+    assert.equal(stale.cut, false);
+    assert.equal(stale.reason, "stale_generation");
+    assert.deepEqual(h.duplex.calls.stop, [1]);
+    const fresh = await h.call.bargeIn({ gen: current });
+    assert.equal(fresh.cut, true);
+    assert.equal(fresh.flushGen, current + 1);
+    assert.deepEqual(h.duplex.calls.stop, [1, current]);
+    assert.deepEqual(h.rtc.calls.flush, [2, current + 1]);
+  });
+
+  it("routes one delegation through the injected handoff, then cleans every lane up", async () => {
+    const h = harness();
+    await h.call.start();
+    const settled = new Promise((resolveResult) => {
+      const off = h.call.on("delegation-result", (result) => {
+        off();
+        resolveResult(result);
+      });
+    });
+    h.rtc.emit("event", {
+      kind: "delegation.created",
+      delegationItemId: "delegation-1",
+      text: "저장소 상태를 확인해 줘",
+    });
+    const result = await settled;
+    assert.equal(result.disposition, "delivered");
+    assert.equal(h.handoff.calls.created.length, 1);
+    assert.deepEqual(h.handoff.calls.created[0].context, { callEpoch: 1, bodySession: BODY });
+    const delivered = h.call.snapshot();
+    assert.deepEqual(delivered.stats.submittedClientMessageIds, ["voice-msg-1"]);
+    assert.equal(delivered.stats.resubmissions, 0);
+
+    h.rtc.emit("event", {
+      kind: "delegation.created",
+      delegationItemId: "delegation-1",
+      text: "저장소 상태를 확인해 줘",
+    });
+    assert.equal(h.handoff.calls.created.length, 1);
+    assert.equal(h.call.snapshot().stats.duplicatesIgnored, 1);
+
+    assert.equal(h.handoff.calls.options.connectBody, h.connectBody);
+    assert.equal(h.handoff.calls.options.expectedSteerBuild, h.expectedSteerBuild);
+    assert.equal(h.handoff.calls.options.confirmation, h.confirmation);
+    const appendEvent = {
+      type: "delegation.context.append",
+      delegation_item_id: "delegation-1",
+      channel: "speakable",
+      content: [{ type: "input_text", text: "완료했어" }],
+    };
+    await h.handoff.calls.options.appendSpeakable(appendEvent);
+    assert.deepEqual(h.rtc.calls.sendEvent, [appendEvent]);
+
+    const notice = new Promise((resolveNotice) => {
+      const off = h.call.on("notice", (value) => {
+        off();
+        resolveNotice(value);
+      });
+    });
+    h.handoff.calls.options.onNotice({ kind: "soft_pending", say: "아직 본체가 작업 중이야" });
+    const soft = await notice;
+    assert.equal(soft.kind, "soft_pending");
+    assert.equal(soft.say, "아직 본체가 작업 중이야");
+
+    const summary = await h.call.stop();
+    assert.equal(summary.state, "CLOSED");
+    assert.equal(h.handoff.calls.close, 1);
+    assert.equal(h.rtc.calls.close, 1);
+    assert.equal(h.app.calls.close, 1);
+    assert.equal(h.duplex.calls.close, 1);
+    assert.equal(h.calls.run, 0);
+  });
+});
+
+describe("Korean prompt text", () => {
+  it("states Korean-only speech, direct small talk, real-work delegation, and a safe summary", () => {
+    const prompt = buildRealtimePrompt();
+    assert.match(prompt, /LANGUAGE AND VOICE/);
+    assert.match(prompt, /Speak Korean only/);
+    assert.match(prompt, /한국어로만 말하고/);
+    assert.match(prompt, /natural conversational tone/);
+    assert.match(prompt, /Greetings, small talk, backchannels/);
+    assert.match(prompt, /Do not publish a delegation/);
+    assert.match(prompt, /only for real work or a real lookup/);
+    assert.match(prompt, /1 to 3 short Korean sentences/);
+    assert.match(prompt, /1~3문장/);
+    assert.match(prompt, /no markdown/);
+    assert.match(prompt, /no file paths/);
+    assert.match(prompt, /no secret values/);
+    assert.ok(prompt.includes("응"));
+  });
+
+  it("ends the backing-thread instructions with the _AGENT_INSTR_SKIP marker", () => {
+    const backing = buildBackingThreadInstructions();
+    assert.ok(backing.trimEnd().endsWith(AGENT_INSTR_SKIP));
+    assert.match(backing, /BACKING THREAD POLICY/);
+    assert.match(backing, /no markdown/);
+    assert.equal(AGENT_INSTR_SKIP, "_AGENT_INSTR_SKIP");
+  });
+});
+
+describe("codex-discord CLI", () => {
+  it("prints every required flag and exits 0 for --help", () => {
+    const result = spawnSync(process.execPath, [CLI, "--help"], { encoding: "utf8", timeout: 30_000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.signal, null);
+    for (const flag of [
+      "--body-session", "--guild", "--channel", "--owner", "--confirm-channel-id", "--voice",
+      "--codex-agent-model", "--fallback-tts-engine", "--fallback-tts-style", "--idle-timeout-ms",
+      "--ops-log", "--out", "--offline-check", "--help",
+    ]) {
+      assert.ok(result.stdout.includes(flag), `CLI --help is missing ${flag}`);
+    }
+    assert.doesNotMatch(result.stdout, /bots\[|Bearer\s|sk-[A-Za-z0-9]/);
+  });
+});

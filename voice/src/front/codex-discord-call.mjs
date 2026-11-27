@@ -1,0 +1,967 @@
+// allow: SIZE_OK - one Discord call lifecycle: admission, the LIVE start/open gate, generation-
+// matched barge-in, verified teardown, and the single sticky local switch share one generation
+// counter and one state machine; splitting them would duplicate ownership of that state.
+//
+// Korean Realtime V3 orchestrator (plan Todo 6). The call moves
+// ADMIT -> LIVE_STARTING -> LIVE -> SWITCHING -> LOCAL, and any privacy/DAVE fault or LIVE_UNSAFE
+// closes it immediately with no local fallback. A barge-in cuts only the matching playback
+// generation (discordDuplex.stopPlayback(gen) + rtcClient.flushOutbound()); it never cancels body
+// work and never sends the V3-unsupported remote truncate. LIVE_SIN_QUOTA and LIVE_UNAVAILABLE
+// may switch to the local Korean pipeline exactly once, and only after rtcClient.close() and
+// appServer.close() are both verified: no local model is created before that proof, and a failed
+// teardown closes the call instead of falling back. Submitted/uncertain clientMessageIds are never
+// resubmitted. Every adapter is injected so the offline tests never touch Discord, OpenAI, a body,
+// or a GPU.
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { FRAME_BYTES, rms } from "../core/pcm.mjs";
+import { resolveTtsConfig } from "../../tts/engine-config.mjs";
+import { buildRealtimeStart } from "./codex-live-prompts.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const VOICE_ROOT = resolve(HERE, "../..");
+
+export const CALL_STATES = Object.freeze(["ADMIT", "LIVE_STARTING", "LIVE", "SWITCHING", "LOCAL", "CLOSED"]);
+export const CALL_CODES = Object.freeze([
+  "CALL_BAD_CONFIG",
+  "CALL_STATE",
+  "CALL_TIMEOUT",
+  "CALL_LIVE_START_FAILED",
+  "CALL_TEARDOWN_UNVERIFIED",
+  "CALL_LOCAL_FAILED",
+  "CALL_CLOSED",
+  "LIVE_SIN_QUOTA",
+  "LIVE_UNAVAILABLE",
+  "LIVE_UNSAFE",
+  "PRIVACY_GATE_VIOLATION",
+  "DAVE_DECRYPT_BLOCKED",
+  "GPU_BUSY_GAME_ACTIVE",
+  "WMI_QUERY_FAILED",
+]);
+/** Only a trusted Live quota or a lost Live lane may switch to the local pipeline. */
+export const FALLBACK_TRIGGER_CODES = Object.freeze(["LIVE_SIN_QUOTA", "LIVE_UNAVAILABLE"]);
+/** Privacy, DAVE, and backing-thread safety faults end the call; they never fall back. */
+export const TERMINAL_FAULT_CODES = Object.freeze(["LIVE_UNSAFE", "PRIVACY_GATE_VIOLATION", "DAVE_DECRYPT_BLOCKED"]);
+export const BARGE_IN_RMS = 0.04;
+const DEFAULT_CLOSE_TIMEOUT_MS = 8_000;
+const DEFAULT_READY_TIMEOUT_MS = 20_000;
+const LOCAL_USAGE_UNKNOWN = null;
+
+const ALLOWED_TRANSITIONS = Object.freeze({
+  ADMIT: Object.freeze(["LIVE_STARTING", "CLOSED"]),
+  LIVE_STARTING: Object.freeze(["LIVE", "SWITCHING", "CLOSED"]),
+  LIVE: Object.freeze(["SWITCHING", "CLOSED"]),
+  SWITCHING: Object.freeze(["LOCAL", "CLOSED"]),
+  LOCAL: Object.freeze(["CLOSED"]),
+  CLOSED: Object.freeze([]),
+});
+
+export class CallError extends Error {
+  constructor(code, message, detail = {}, cause = undefined) {
+    super(`${code}: ${message}`, cause === undefined ? undefined : { cause });
+    this.name = "CallError";
+    this.code = code;
+    this.detail = detail;
+  }
+
+  toJSON() {
+    return { name: this.name, code: this.code, message: this.message, detail: this.detail };
+  }
+}
+
+function codeOf(error) {
+  return typeof error?.code === "string" && error.code !== "" ? error.code : "CALL_LIVE_START_FAILED";
+}
+
+function messageOf(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function requireText(value, name) {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new CallError("CALL_BAD_CONFIG", `${name} must be a non-empty string`);
+  }
+  return value.trim();
+}
+
+function optionalFunction(value, name) {
+  if (value !== undefined && typeof value !== "function") {
+    throw new CallError("CALL_BAD_CONFIG", `${name} must be a function when provided`);
+  }
+  return value;
+}
+
+function requireFunction(value, name) {
+  if (typeof value !== "function") throw new CallError("CALL_BAD_CONFIG", `${name} must be a function`);
+  return value;
+}
+
+function withTimeout(promise, timeoutMs, message) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const timer = setTimeout(() => rejectPromise(new CallError("CALL_TIMEOUT", message)), timeoutMs);
+    Promise.resolve(promise).then(
+      (value) => {
+        clearTimeout(timer);
+        resolvePromise(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        rejectPromise(error);
+      },
+    );
+  });
+}
+
+function verifyRtcClosed(rtc, result) {
+  if (rtc === null) return true;
+  if (result?.closed === true || result?.code === "RTC_PEER_CLOSED") return true;
+  return rtc?.closed === true;
+}
+
+function verifyAppServerClosed(appServer) {
+  return appServer === null || appServer?.closed === true;
+}
+
+function summarizeLocalResult(result) {
+  if (result === null || typeof result !== "object") return { status: LOCAL_USAGE_UNKNOWN, code: null };
+  const playback = result.playback ?? {};
+  const audioDurationMs = Number.isFinite(playback.playbackDurationMs)
+    ? playback.playbackDurationMs
+    : Number.isFinite(result.reply?.playbackDurationMs) ? result.reply.playbackDurationMs : 0;
+  return {
+    status: typeof result.status === "string" ? result.status : LOCAL_USAGE_UNKNOWN,
+    code: typeof result.code === "string" ? result.code : null,
+    message: typeof result.message === "string" ? result.message : null,
+    audioDurationMs,
+  };
+}
+
+/**
+ * Build one Korean Realtime V3 Discord call. `call` is the owner configuration, `adapters` the
+ * injected media/broker/body/pipeline seams, and `fallback` the local TTS selection.
+ */
+export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log = null, timeouts = {} } = {}) {
+  if (call === null || typeof call !== "object") throw new CallError("CALL_BAD_CONFIG", "call config is required");
+  const config = Object.freeze({
+    bodySession: requireText(call.bodySession, "bodySession"),
+    guildId: requireText(call.guildId, "guildId"),
+    channelId: requireText(call.channelId, "channelId"),
+    ownerId: requireText(call.ownerId, "ownerId"),
+    confirmChannelId: typeof call.confirmChannelId === "string" ? call.confirmChannelId.trim() : "",
+    voice: typeof call.voice === "string" && call.voice.trim() !== "" ? call.voice.trim() : null,
+    codexAgentModel: typeof call.codexAgentModel === "string" && call.codexAgentModel.trim() !== ""
+      ? call.codexAgentModel.trim()
+      : null,
+    agentInstructions: typeof call.agentInstructions === "string" ? call.agentInstructions : null,
+    idleTimeoutMs: Number.isInteger(call.idleTimeoutMs) && call.idleTimeoutMs > 0 ? call.idleTimeoutMs : null,
+  });
+  const fallbackConfig = Object.freeze({
+    voiceDir: typeof fallback.voiceDir === "string" && fallback.voiceDir !== "" ? fallback.voiceDir : VOICE_ROOT,
+    engine: typeof fallback.engine === "string" && fallback.engine !== "" ? fallback.engine : null,
+    style: typeof fallback.style === "string" && fallback.style !== "" ? fallback.style : null,
+    configPath: typeof fallback.configPath === "string" ? fallback.configPath : null,
+    env: fallback.env ?? process.env,
+  });
+  const timing = Object.freeze({
+    closeMs: Number.isFinite(timeouts.closeMs) && timeouts.closeMs > 0 ? timeouts.closeMs : DEFAULT_CLOSE_TIMEOUT_MS,
+    readyMs: Number.isFinite(timeouts.readyMs) && timeouts.readyMs > 0 ? timeouts.readyMs : DEFAULT_READY_TIMEOUT_MS,
+    stateMs: Number.isFinite(timeouts.stateMs) && timeouts.stateMs > 0 ? timeouts.stateMs : DEFAULT_READY_TIMEOUT_MS,
+  });
+
+  const openDuplex = requireFunction(adapters.openDuplex, "adapters.openDuplex");
+  const createAppServer = requireFunction(adapters.createAppServer, "adapters.createAppServer");
+  const createRtcClient = requireFunction(adapters.createRtcClient, "adapters.createRtcClient");
+  const connectBody = requireFunction(adapters.connectBody, "adapters.connectBody");
+  const handoffFactory = optionalFunction(adapters.handoffFactory, "adapters.handoffFactory");
+  const createStack = optionalFunction(adapters.createStack, "adapters.createStack");
+  const runLocalPipeline = optionalFunction(adapters.runLocalPipeline, "adapters.runLocalPipeline");
+  const buildLocalDeps = optionalFunction(adapters.buildLocalDeps, "adapters.buildLocalDeps");
+  const playTestTone = optionalFunction(adapters.playTestTone, "adapters.playTestTone");
+  const postNotice = optionalFunction(adapters.postNotice, "adapters.postNotice");
+  const speakNotice = optionalFunction(adapters.speakNotice, "adapters.speakNotice");
+  const localIo = adapters.localIo ?? null;
+  if (localIo !== null && typeof localIo !== "object") throw new CallError("CALL_BAD_CONFIG", "adapters.localIo must be an object");
+
+  const line = typeof log?.line === "function" ? (message) => log.line(message) : () => {};
+  const fail = typeof log?.fail === "function" ? (message) => log.fail(message) : () => {};
+  const logAdapter = { line, fail };
+  const events = new EventEmitter();
+  const listeners = [];
+  const epoch = randomUUID();
+  const stats = {
+    delegations: 0,
+    deliveries: 0,
+    duplicatesIgnored: 0,
+    bargeIns: 0,
+    resubmissions: 0,
+    localModelLoads: 0,
+    testTones: 0,
+    notices: 0,
+  };
+  const delegated = new Map();
+  const submittedClientMessageIds = new Set();
+  const waits = new Set();
+
+  let state = "ADMIT";
+  let started = false;
+  let closing = false;
+  let closePromise = null;
+  let duplex = null;
+  let appServer = null;
+  let rtc = null;
+  let handoff = null;
+  let stack = null;
+  let threadInfo = null;
+  let realtimeInfo = null;
+  let stopReason = null;
+  let lastError = null;
+  let liveEpoch = 0;
+  let liveToken = 0;
+  let playbackGen = 0;
+  let responseGen = 0;
+  let activeGen = null;
+  let playbackActive = false;
+  let acceptOutbound = false;
+  let bargeInInFlight = false;
+  let fallbackLatched = false;
+  let fallbackPromise = null;
+  let fallbackResult = null;
+  let localDegraded = null;
+  let localRunCount = 0;
+  let localEngine = null;
+
+  function on(emitter, event, handler) {
+    if (typeof emitter?.on !== "function") return;
+    emitter.on(event, handler);
+    listeners.push([emitter, event, handler]);
+  }
+
+  function detachListeners() {
+    for (const [emitter, event, handler] of listeners.splice(0)) emitter.off?.(event, handler);
+  }
+
+  function settleWaiters(next) {
+    for (const waiter of [...waits]) {
+      if (next === null) {
+        clears(waiter);
+        waits.delete(waiter);
+        waiter.reject(new CallError("CALL_STATE", `call closed before reaching ${waiter.target}`, { state }));
+        continue;
+      }
+      if (waiter.target !== next) continue;
+      clears(waiter);
+      waits.delete(waiter);
+      waiter.resolve(snapshot());
+    }
+  }
+
+  function clears(waiter) {
+    if (waiter.timer !== null) clearTimeout(waiter.timer);
+    waiter.timer = null;
+  }
+
+  function snapshot() {
+    return {
+      state,
+      code: lastError?.code ?? null,
+      reason: lastError?.message ?? null,
+      started,
+      fallbackLatched,
+      localRunCount,
+      engine: localEngine,
+      degraded: localDegraded,
+      fallback: fallbackResult,
+      live: {
+        epoch: liveEpoch,
+        threadId: threadInfo?.threadId ?? null,
+        realtimeSessionId: realtimeInfo?.realtimeSessionId ?? null,
+      },
+      playback: { gen: playbackGen, active: playbackActive, activeGen },
+      stats: {
+        ...stats,
+        submittedClientMessageIds: [...submittedClientMessageIds],
+      },
+      delegated: [...delegated.entries()].map(([key, record]) => ({
+        key,
+        disposition: record.disposition,
+        clientMessageId: record.clientMessageId,
+      })),
+      stopReason: stopReason === null ? null : { code: stopReason.code, reason: stopReason.reason },
+    };
+  }
+
+  function transition(next, detail = {}) {
+    if (state === next) return;
+    const allowed = ALLOWED_TRANSITIONS[state] ?? [];
+    if (!allowed.includes(next)) {
+      throw new CallError("CALL_STATE", `illegal transition ${state} -> ${next}`, { from: state, to: next });
+    }
+    const from = state;
+    state = next;
+    line(`call: ${from} -> ${next}${detail.code ? ` code=${detail.code}` : ""}`);
+    events.emit("state", { from, to: next, ...detail });
+    settleWaiters(next);
+    if (next === "CLOSED") settleWaiters(null);
+  }
+
+  function waitForState(target, { timeoutMs = timing.stateMs } = {}) {
+    if (!CALL_STATES.includes(target)) {
+      return Promise.reject(new CallError("CALL_BAD_CONFIG", `unknown call state ${String(target)}`));
+    }
+    if (state === target) return Promise.resolve(snapshot());
+    if (state === "CLOSED") {
+      return Promise.reject(new CallError("CALL_STATE", `call is already closed, not ${target}`, { state }));
+    }
+    return new Promise((resolveWait, rejectWait) => {
+      const waiter = { target, resolve: resolveWait, reject: rejectWait, timer: null };
+      waiter.timer = setTimeout(() => {
+        clears(waiter);
+        waits.delete(waiter);
+        rejectWait(new CallError("CALL_TIMEOUT", `call did not reach ${target} within ${timeoutMs}ms`, { state }));
+      }, timeoutMs);
+      waits.add(waiter);
+    });
+  }
+
+  function attachDuplex(instance) {
+    on(instance, "fault", (fault) => {
+      void handleDuplexFault(fault).catch((error) => {
+        events.emit("fault-handler-error", { code: codeOf(error), message: messageOf(error) });
+      });
+    });
+    on(instance, "frames", (frames) => handleOwnerFrames(frames));
+    on(instance, "playbackDrained", () => {
+      playbackActive = false;
+      activeGen = null;
+    });
+  }
+
+  function attachAppServer(instance) {
+    on(instance, "realtime-error", (payload) => {
+      void handleLiveError(payload?.error ?? payload).catch((error) => {
+        void closeInternal({ code: codeOf(error), reason: messageOf(error), terminal: true });
+      });
+    });
+    on(instance, "realtime-closed", (payload) => {
+      if (state !== "LIVE" || closing) return;
+      triggerFallback({ code: "LIVE_UNAVAILABLE", message: `realtime closed: ${String(payload?.reason ?? "")}` });
+    });
+    on(instance, "unsafe", (error) => {
+      if (state !== "LIVE" && state !== "LIVE_STARTING") return;
+      void closeInternal({ code: codeOf(error), reason: messageOf(error), terminal: true }).catch((closeError) => {
+        events.emit("close-error", { code: codeOf(closeError), message: messageOf(closeError) });
+      });
+    });
+    on(instance, "exit", (payload) => {
+      // During LIVE_STARTING the pending startRealtime promise carries the typed failure; an
+      // exit event there must not race a generic 429 into a local fallback.
+      if (state !== "LIVE" || closing) return;
+      triggerFallback({ code: "LIVE_UNAVAILABLE", message: messageOf(payload?.error ?? "codex app-server exited") });
+    });
+  }
+
+  function attachRtc(instance) {
+    on(instance, "event", (event) => handleRtcEvent(event));
+    on(instance, "frame", (frame) => handleRtcFrame(frame));
+    on(instance, "closed", () => {
+      // Startup failures are typed by the pending rtc/start promises; only a lost LIVE lane
+      // is a fallback trigger here.
+      if (state !== "LIVE" || closing) return;
+      triggerFallback({ code: "LIVE_UNAVAILABLE", message: "rtc peer closed unexpectedly" });
+    });
+  }
+
+  async function handleDuplexFault(fault) {
+    if (state === "CLOSED" || closing) return snapshot();
+    return closeInternal({
+      code: typeof fault?.code === "string" ? fault.code : "PRIVACY_GATE_VIOLATION",
+      reason: typeof fault?.reason === "string" ? fault.reason : "duplex fault",
+      terminal: true,
+    });
+  }
+
+  function handleOwnerFrames(frames) {
+    if (state !== "LIVE" || closing) return;
+    for (const frame of Array.isArray(frames) ? frames : [frames]) {
+      if (!(frame?.pcm instanceof Uint8Array) || frame.pcm.byteLength !== FRAME_BYTES) continue;
+      // The owner's Discord audio is the Realtime model's only input; forward every frame.
+      try {
+        rtc?.sendAudio?.(frame.pcm);
+      } catch (error) { // no-excuse-ok: catch - a closed lane is reported, not fatal to the call.
+        events.emit("audio-send-error", { code: codeOf(error), message: messageOf(error) });
+        continue;
+      }
+      if (playbackActive && activeGen !== null && rms(frame) > BARGE_IN_RMS) {
+        void bargeIn({ gen: activeGen }).catch((error) => {
+          events.emit("barge-in-error", { code: codeOf(error), message: messageOf(error) });
+        });
+        return;
+      }
+    }
+  }
+
+  function handleRtcFrame(frame) {
+    if (state !== "LIVE" || closing || !acceptOutbound || playbackGen < 1) return;
+    if (!(frame?.pcm instanceof Uint8Array) || frame.pcm.byteLength !== FRAME_BYTES) return;
+    let wrote = 0;
+    try {
+      wrote = duplex?.writePcm48?.({ epoch, gen: playbackGen, pcm: frame.pcm }) ?? 0;
+    } catch (error) { // no-excuse-ok: catch - playback write failures are reported, not fatal.
+      events.emit("playback-error", { code: codeOf(error), message: messageOf(error) });
+      return;
+    }
+    if (wrote > 0 && !playbackActive) {
+      playbackActive = true;
+      activeGen = playbackGen;
+      events.emit("playback-started", { gen: playbackGen });
+    }
+  }
+
+  function handleRtcEvent(event) {
+    if (state !== "LIVE" || closing) return;
+    switch (event?.kind) {
+      case "delegation.created":
+        void handleDelegation(event);
+        break;
+      case "turn.created":
+        responseGen += 1;
+        playbackGen = Math.max(playbackGen + 1, responseGen);
+        acceptOutbound = true;
+        events.emit("turn", { gen: playbackGen });
+        break;
+      case "turn.done":
+        acceptOutbound = false;
+        break;
+      case "input_transcript.added":
+        handoff?.noteOwnerUtterance?.({ text: String(event.text ?? ""), callEpoch: liveEpoch, at: Date.now() });
+        events.emit("owner-transcript", { text: String(event.text ?? "") });
+        break;
+      case "output_transcript.added":
+        events.emit("output-transcript", { text: String(event.text ?? "") });
+        break;
+      default:
+        events.emit("rtc-event", event);
+        break;
+    }
+  }
+
+  function handleDelegation(created) {
+    if (state !== "LIVE" || closing || handoff === null) {
+      return Promise.resolve({ disposition: "ignored", reason: "not_live" });
+    }
+    if (typeof created?.delegationItemId !== "string" || created.delegationItemId === "") {
+      return Promise.resolve({ disposition: "ignored", reason: "missing_delegation_id" });
+    }
+    const key = `${liveEpoch}:${created.delegationItemId}`;
+    if (delegated.has(key)) {
+      stats.duplicatesIgnored += 1;
+      return Promise.resolve({ disposition: "duplicate_ignored", key });
+    }
+    const record = { key, disposition: "pending", clientMessageId: null, promise: null };
+    delegated.set(key, record);
+    stats.delegations += 1;
+    record.promise = Promise.resolve()
+      .then(() => handoff.delegationCreated(created, { callEpoch: liveEpoch, bodySession: config.bodySession }))
+      .then((result) => {
+        record.disposition = typeof result?.disposition === "string" ? result.disposition : "unknown";
+        if (typeof result?.clientMessageId === "string" && result.clientMessageId !== "") {
+          record.clientMessageId = result.clientMessageId;
+          submittedClientMessageIds.add(result.clientMessageId);
+        }
+        if (record.disposition === "delivered") stats.deliveries += 1;
+        events.emit("delegation-result", { ...result, callEpoch: liveEpoch });
+        return result;
+      })
+      .catch((error) => {
+        record.disposition = "error";
+        const result = { disposition: "error", code: codeOf(error), message: messageOf(error), callEpoch: liveEpoch };
+        events.emit("delegation-result", result);
+        return result;
+      });
+    return record.promise;
+  }
+
+  async function bargeIn({ gen } = {}) {
+    if (state !== "LIVE" || closing) return { cut: false, reason: "not_live" };
+    if (bargeInInFlight) return { cut: false, reason: "in_flight" };
+    const target = activeGen ?? (playbackActive ? playbackGen : null);
+    if (target === null) return { cut: false, reason: "not_playing" };
+    if (gen !== undefined && gen !== target) {
+      return { cut: false, reason: "stale_generation", expected: target, received: gen };
+    }
+    bargeInInFlight = true;
+    playbackActive = false;
+    acceptOutbound = false;
+    activeGen = null;
+    const flushGen = target + 1;
+    playbackGen = Math.max(playbackGen, flushGen);
+    let stopped = false;
+    try {
+      stopped = duplex?.stopPlayback?.(target) === true;
+    } catch (error) { // no-excuse-ok: catch - a failed cut must still flush the outbound lane.
+      lastError = { code: codeOf(error), message: messageOf(error) };
+    }
+    let flushed = false;
+    try {
+      flushed = (await rtc?.flushOutbound?.({ gen: flushGen })) !== undefined;
+    } catch (error) { // no-excuse-ok: catch - report the flush failure without cancelling body work.
+      lastError = { code: codeOf(error), message: messageOf(error) };
+      events.emit("barge-in-error", { code: codeOf(error), message: messageOf(error) });
+    }
+    // Audit only. Barge-in must never cancel the backing turn; V3 has no remote truncate.
+    handoff?.noteBargeIn?.({ callEpoch: liveEpoch });
+    stats.bargeIns += 1;
+    const result = { cut: true, gen: target, stopped, flushGen, flushed };
+    events.emit("barge-in", result);
+    bargeInInFlight = false;
+    return result;
+  }
+
+  async function createHandoff() {
+    const factory = handoffFactory
+      ?? (async (options) => {
+        const module = await import("../../bridge/live-handoff.mjs");
+        return module.createLiveHandoff(options);
+      });
+    return factory({
+      connectBody,
+      appendSpeakable: (event) => {
+        if (rtc === null) throw new CallError("CALL_STATE", "appendSpeakable arrived before the rtc lane opened");
+        return rtc.sendEvent(event);
+      },
+      ...(adapters.expectedSteerBuild ? { expectedSteerBuild: adapters.expectedSteerBuild } : {}),
+      ...(adapters.confirmation ? { confirmation: adapters.confirmation } : {}),
+      onNotice: (notice) => {
+        events.emit("notice", notice);
+        if (speakNotice !== undefined) {
+          void Promise.resolve(speakNotice(notice)).catch((error) => {
+            events.emit("notice-error", { code: codeOf(error), message: messageOf(error) });
+          });
+        }
+      },
+      onAudit: (row) => events.emit("audit", row),
+      ...(adapters.clock ? { clock: adapters.clock } : {}),
+    });
+  }
+
+  async function handleStartFailure(error) {
+    lastError = { code: codeOf(error), message: messageOf(error) };
+    if (TERMINAL_FAULT_CODES.includes(lastError.code)) {
+      return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
+    }
+    if (FALLBACK_TRIGGER_CODES.includes(lastError.code) && (state === "LIVE_STARTING" || state === "LIVE")) {
+      return triggerFallback({ code: lastError.code, message: lastError.message });
+    }
+    return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
+  }
+
+  async function start() {
+    if (started) throw new CallError("CALL_STATE", "start() may run only once");
+    started = true;
+    try {
+      duplex = await openDuplex({
+        guildId: config.guildId,
+        channelId: config.channelId,
+        ownerId: config.ownerId,
+        daveEncryption: true,
+      });
+      attachDuplex(duplex);
+      if (duplex?.fault) {
+        await handleDuplexFault(duplex.fault);
+        return snapshot();
+      }
+      transition("LIVE_STARTING");
+      liveEpoch += 1;
+      liveToken += 1;
+      const token = liveToken;
+      handoff = await createHandoff();
+      appServer = await createAppServer();
+      attachAppServer(appServer);
+      await appServer.start();
+      threadInfo = await appServer.startThread(config.codexAgentModel ? { model: config.codexAgentModel } : {});
+      rtc = await createRtcClient();
+      attachRtc(rtc);
+      if (rtc?.ready !== undefined) {
+        await withTimeout(Promise.resolve(rtc.ready), timing.readyMs, "rtc sidecar did not become ready");
+      }
+      const offer = await rtc.createOffer({ timeoutMs: timing.readyMs });
+      const startInfo = buildRealtimeStart({
+        voice: config.voice,
+        model: config.codexAgentModel,
+        agentInstructions: config.agentInstructions,
+      });
+      const opened = await appServer.startRealtime({
+        sdp: offer.sdp,
+        voice: startInfo.voice,
+        model: startInfo.model,
+        prompt: startInfo.prompt,
+        realtimeStartInstructions: startInfo.realtimeStartInstructions,
+        mediaReady: async (answerSdp) => {
+          if (token !== liveToken || state !== "LIVE_STARTING") return false;
+          await rtc.setAnswer({ sdp: answerSdp, type: "answer" });
+          const connected = await rtc.waitForConnected({ timeoutMs: timing.readyMs });
+          return connected?.state === "connected" && connected?.channel === "open";
+        },
+      });
+      // A quota or close may have won the race while the SDP answer was in flight; a late
+      // realtime-open must never resurrect the invalidated Live generation.
+      if (token !== liveToken || state !== "LIVE_STARTING") return snapshot();
+      realtimeInfo = opened;
+      transition("LIVE", { threadId: opened?.threadId ?? threadInfo?.threadId ?? null });
+    } catch (error) {
+      // A fallback may already have invalidated this Live attempt; a late start rejection
+      // must never close or reconfigure the local call that replaced it.
+      if (!closing && state === "LIVE_STARTING") await handleStartFailure(error);
+    }
+    if (fallbackPromise !== null) await fallbackPromise.catch(() => {});
+    return snapshot();
+  }
+
+  function triggerFallback(trigger) {
+    if (fallbackLatched) return fallbackPromise ?? Promise.resolve({ switched: false, reason: "sticky" });
+    if (state !== "LIVE" && state !== "LIVE_STARTING") {
+      return Promise.resolve({ switched: false, reason: `state:${state}` });
+    }
+    fallbackLatched = true;
+    fallbackPromise = switchToLocal(trigger).catch(async (error) => {
+      lastError = { code: codeOf(error), message: messageOf(error) };
+      return closeInternal({ code: codeOf(error), reason: messageOf(error), terminal: true });
+    });
+    return fallbackPromise;
+  }
+
+  async function switchToLocal(trigger) {
+    transition("SWITCHING", { code: trigger?.code ?? "LIVE_UNAVAILABLE" });
+    // Invalidate the Live generation first, then fence playback. Any late SDP/audio/delegation
+    // is now stale because both the token and the state changed.
+    liveToken += 1;
+    const closingGen = activeGen ?? (playbackGen > 0 ? playbackGen : null);
+    playbackActive = false;
+    acceptOutbound = false;
+    activeGen = null;
+    if (closingGen !== null) {
+      try {
+        duplex?.stopPlayback?.(closingGen);
+      } catch {
+        /* the player may already be gone */ // no-excuse-ok: catch
+      }
+    }
+    playbackGen = Math.max(playbackGen + 1, responseGen + 1);
+    try {
+      handoff?.close?.();
+    } catch {
+      /* handoff close is idempotent; its settled results are observed below */ // no-excuse-ok: catch
+    }
+
+    const teardownErrors = [];
+    let rtcVerified = false;
+    let appVerified = false;
+    try {
+      const info = await withTimeout(
+        Promise.resolve().then(() => rtc?.close?.()),
+        timing.closeMs,
+        "rtcClient.close() did not settle",
+      );
+      rtcVerified = verifyRtcClosed(rtc, info);
+    } catch (error) {
+      teardownErrors.push({ target: "rtc", code: codeOf(error), message: messageOf(error) });
+    }
+    try {
+      await withTimeout(
+        Promise.resolve().then(() => appServer?.close?.()),
+        timing.closeMs,
+        "appServer.close() did not settle",
+      );
+      appVerified = verifyAppServerClosed(appServer);
+    } catch (error) {
+      teardownErrors.push({ target: "appServer", code: codeOf(error), message: messageOf(error) });
+    }
+    if (state === "CLOSED") return snapshot();
+    if (!rtcVerified || !appVerified) {
+      lastError = {
+        code: "CALL_TEARDOWN_UNVERIFIED",
+        message: `local fallback refused: rtc=${rtcVerified} appServer=${appVerified}`,
+        detail: { teardownErrors },
+      };
+      fail(`${lastError.code}: ${lastError.message}`);
+      return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
+    }
+    if (typeof duplex?.detachMedia !== "function") {
+      lastError = { code: "CALL_TEARDOWN_UNVERIFIED", message: "local fallback refused: Discord media was not detached" };
+      fail(`${lastError.code}: ${lastError.message}`);
+      return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
+    }
+    let detached = false;
+    try {
+      detached = duplex.detachMedia() === true;
+    } catch (error) { // no-excuse-ok: catch - an unverified detach must not open the local models.
+      lastError = { code: "CALL_TEARDOWN_UNVERIFIED", message: `local fallback refused: detach failed (${messageOf(error)})` };
+      fail(`${lastError.code}: ${lastError.message}`);
+      return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
+    }
+    if (!detached) {
+      lastError = { code: "CALL_TEARDOWN_UNVERIFIED", message: "local fallback refused: Discord media was not detached" };
+      fail(`${lastError.code}: ${lastError.message}`);
+      return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
+    }
+    if (state === "CLOSED") return snapshot();
+
+    let ttsConfig;
+    try {
+      ttsConfig = resolveTtsConfig({
+        voiceDir: fallbackConfig.voiceDir,
+        engine: fallbackConfig.engine,
+        voiceStyle: fallbackConfig.style,
+        env: fallbackConfig.env,
+        configPath: fallbackConfig.configPath,
+      });
+    } catch (error) {
+      lastError = { code: "CALL_LOCAL_FAILED", message: messageOf(error) };
+      fail(`${lastError.code}: ${lastError.message}`);
+      return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
+    }
+    localEngine = { engine: ttsConfig.engine, voiceStyle: ttsConfig.voiceStyle, usesGpu: ttsConfig.usesGpu, source: ttsConfig.source };
+    line(`fallback: engine=${ttsConfig.engine} style=${ttsConfig.voiceStyle} source=${ttsConfig.source}`);
+
+    try {
+      const factory = createStack
+        ?? (async ({ options: stackOptions, log: stackLog }) => {
+          const module = await import("../../e2e/runtime.mjs");
+          return module.createModelStack({ options: stackOptions, log: stackLog });
+        });
+      stack = await factory({
+        options: {
+          ttsEngine: ttsConfig.engine,
+          ttsVoiceStyle: ttsConfig.voiceStyle,
+          ...(config.idleTimeoutMs === null ? {} : { idleTimeoutMs: config.idleTimeoutMs }),
+        },
+        log: logAdapter,
+      });
+    } catch (error) {
+      lastError = { code: "CALL_LOCAL_FAILED", message: messageOf(error) };
+      fail(`${lastError.code}: ${lastError.message}`);
+      return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
+    }
+    if (typeof stack?.guard?.ensureCanLoad !== "function") {
+      lastError = { code: "CALL_LOCAL_FAILED", message: "the local model stack has no GPU guard" };
+      fail(`${lastError.code}: ${lastError.message}`);
+      return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
+    }
+
+    let verdict;
+    try {
+      verdict = await stack.guard.ensureCanLoad();
+    } catch (error) {
+      verdict = { allowed: false, code: codeOf(error), notice: messageOf(error) };
+    }
+    if (state === "CLOSED") return snapshot();
+    if (verdict?.allowed !== true) {
+      // No STT/TTS model may load while the guard blocks. Announce with a CPU test tone and an
+      // isolated text notice only; supertonic3 being CPU-only does not exempt the STT stack.
+      const code = typeof verdict?.code === "string" && verdict.code !== "" ? verdict.code : "GPU_BUSY_GAME_ACTIVE";
+      const notice = typeof verdict?.notice === "string" && verdict.notice !== "" ? verdict.notice : "게임 실행 중이라 로컬 음성 모델을 불러오지 않습니다.";
+      localDegraded = { code, notice };
+      if (playTestTone !== undefined) {
+        try {
+          await playTestTone({ code, notice, engine: ttsConfig.engine });
+          stats.testTones += 1;
+        } catch (error) { // no-excuse-ok: catch - an announcement failure must not load a model.
+          events.emit("test-tone-error", { code: codeOf(error), message: messageOf(error) });
+        }
+      }
+      if (postNotice !== undefined) {
+        try {
+          await postNotice({ code, notice, channelId: config.confirmChannelId });
+          stats.notices += 1;
+        } catch (error) { // no-excuse-ok: catch - the GPU block still stands without the text notice.
+          events.emit("notice-error", { code: codeOf(error), message: messageOf(error) });
+        }
+      }
+      transition("LOCAL", { degraded: true, code, engine: ttsConfig.engine });
+      events.emit("fallback", snapshot());
+      return snapshot();
+    }
+
+    let deps;
+    try {
+      deps = buildLocalDeps
+        ? await buildLocalDeps({ stack, duplex, ttsConfig, call: config })
+        : buildDefaultLocalDeps({ stack, ttsConfig });
+    } catch (error) {
+      lastError = { code: "CALL_LOCAL_FAILED", message: messageOf(error) };
+      fail(`${lastError.code}: ${lastError.message}`);
+      return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
+    }
+    const replyWavPath = typeof adapters.replyWavPath === "string" && adapters.replyWavPath !== ""
+      ? adapters.replyWavPath
+      : resolve(VOICE_ROOT, "e2e", "out", `codex-local-reply-${Date.now()}.wav`);
+    const localOptions = {
+      confirmMode: "interactive",
+      confirmChannelId: config.confirmChannelId,
+      bodySession: config.bodySession,
+      ttsEngine: ttsConfig.engine,
+      ttsVoiceStyle: ttsConfig.voiceStyle,
+      ...(config.idleTimeoutMs === null ? {} : { idleTimeoutMs: config.idleTimeoutMs }),
+      replyWavPath,
+    };
+    try {
+      const runner = runLocalPipeline
+        ?? (async ({ options: pipelineOptions, deps: pipelineDeps, timeline }) => {
+          const module = await import("../../e2e/pipeline.mjs");
+          return module.runRoundtrip({
+            options: pipelineOptions,
+            deps: pipelineDeps,
+            timeline: timeline ?? { measure: async (_name, fn) => fn() },
+          });
+        });
+      const result = await runner({
+        options: localOptions,
+        deps,
+        timeline: adapters.timeline,
+        stack,
+      });
+      localRunCount += 1;
+      fallbackResult = summarizeLocalResult(result);
+    } catch (error) {
+      lastError = { code: codeOf(error), message: messageOf(error) };
+      fallbackResult = { status: "FAILED", code: codeOf(error), message: messageOf(error), audioDurationMs: 0 };
+      fail(`${lastError.code}: ${lastError.message}`);
+    }
+    if (state === "CLOSED") return snapshot();
+    transition("LOCAL", {
+      degraded: false,
+      status: fallbackResult?.status ?? null,
+      code: fallbackResult?.code ?? null,
+      engine: ttsConfig.engine,
+    });
+    events.emit("fallback", snapshot());
+    return snapshot();
+  }
+
+  function buildDefaultLocalDeps({ stack: modelStack, ttsConfig }) {
+    if (localIo === null) throw new CallError("CALL_LOCAL_FAILED", "adapters.localIo is required for the local pipeline");
+    for (const name of ["captureInput", "postPrompt", "awaitConfirmation", "sendToBody", "playReply"]) {
+      if (typeof localIo[name] !== "function") {
+        throw new CallError("CALL_LOCAL_FAILED", `adapters.localIo.${name} must be a function`);
+      }
+    }
+    return {
+      botId: typeof localIo.botId === "string" ? localIo.botId : "",
+      captureInput: localIo.captureInput,
+      ensureGpu: () => modelStack.guard.ensureCanLoad(),
+      activity: () => modelStack.guard.markActivity?.(),
+      transcribe: async ({ wavPath }) => {
+        stats.localModelLoads += 1;
+        modelStack.touchStt?.();
+        return modelStack.stt.transcribeWav(wavPath);
+      },
+      postPrompt: localIo.postPrompt,
+      awaitConfirmation: localIo.awaitConfirmation,
+      sendToBody: localIo.sendToBody,
+      synthesizeReply: async ({ text, wavPath }) => {
+        stats.localModelLoads += 1;
+        modelStack.touchTts?.();
+        return modelStack.tts.synthesize(text, wavPath);
+      },
+      playReply: localIo.playReply,
+      ...(typeof localIo.verifyComprehension === "function" ? { verifyComprehension: localIo.verifyComprehension } : {}),
+      notify: typeof localIo.notify === "function" ? localIo.notify : async () => ({ played: false }),
+      ttsConfig,
+    };
+  }
+
+  async function handleLiveError(error) {
+    if (state !== "LIVE" && state !== "LIVE_STARTING") return;
+    if (closing) return;
+    const code = codeOf(error);
+    lastError = { code, message: messageOf(error) };
+    if (TERMINAL_FAULT_CODES.includes(code)) {
+      await closeInternal({ code, reason: lastError.message, terminal: true });
+      return;
+    }
+    if (FALLBACK_TRIGGER_CODES.includes(code)) {
+      triggerFallback({ code, message: lastError.message });
+      return;
+    }
+    // Generic failures (an ordinary HTTP 429, a start/protocol failure) never switch engines.
+    await closeInternal({ code, reason: lastError.message, terminal: true });
+  }
+
+  function closeInternal({ code, reason, terminal }) {
+    if (closePromise !== null) return closePromise;
+    closing = true;
+    liveToken += 1;
+    const closingGen = activeGen ?? (playbackGen > 0 ? playbackGen : null);
+    playbackActive = false;
+    acceptOutbound = false;
+    activeGen = null;
+    stopReason = { code, reason };
+    lastError = { code, message: reason };
+    closePromise = (async () => {
+      if (closingGen !== null) {
+        try {
+          duplex?.stopPlayback?.(closingGen);
+        } catch {
+          /* player already stopped */ // no-excuse-ok: catch
+        }
+      }
+      try {
+        handoff?.close?.();
+      } catch {
+        /* handoff close is idempotent */ // no-excuse-ok: catch
+      }
+      for (const [label, thunk] of [
+        ["rtc", () => rtc?.close?.()],
+        ["appServer", () => appServer?.close?.()],
+        ["duplex", () => duplex?.close?.()],
+        ["stack", () => stack?.close?.()],
+      ]) {
+        try {
+          await withTimeout(Promise.resolve().then(thunk), timing.closeMs, `${label} close did not settle`);
+        } catch (error) { // no-excuse-ok: catch - teardown continues; the first cause is preserved.
+          events.emit("teardown-error", { target: label, code: codeOf(error), message: messageOf(error) });
+        }
+      }
+      detachListeners();
+      closing = false;
+      if (state !== "CLOSED") {
+        try {
+          transition("CLOSED", { code, reason, terminal: Boolean(terminal) });
+        } catch {
+          state = "CLOSED";
+        }
+      }
+      events.emit("closed", snapshot());
+      return snapshot();
+    })();
+    return closePromise;
+  }
+
+  async function stop({ reason = "owner_stop" } = {}) {
+    if (state === "CLOSED") return snapshot();
+    return closeInternal({ code: "CALL_CLOSED", reason, terminal: true });
+  }
+
+  return {
+    on(event, handler) {
+      events.on(event, handler);
+      return () => events.off(event, handler);
+    },
+    off(event, handler) {
+      events.off(event, handler);
+    },
+    start,
+    bargeIn,
+    stop,
+    waitForState,
+    snapshot,
+    get state() {
+      return state;
+    },
+    get fallbackLatched() {
+      return fallbackLatched;
+    },
+  };
+}

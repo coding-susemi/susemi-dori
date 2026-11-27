@@ -1,0 +1,57 @@
+// Korean-only voice instructions for the Codex Realtime V3 lane (plan Todo 6).
+//
+// Two instruction surfaces are built here and never mixed:
+//   - the Realtime voice prompt: Korean-only language/voice rules plus the delegation policy
+//     the voice model applies before it publishes a `delegation`;
+//   - the backing-thread instructions: the policy the restricted Codex thread receives, ending
+//     in the `_AGENT_INSTR_SKIP` marker so the voice lane never inherits host agent instructions.
+// The strings are deterministic; no environment, token, or path is ever interpolated.
+
+export const AGENT_INSTR_SKIP = "_AGENT_INSTR_SKIP";
+
+export const LANGUAGE_AND_VOICE = `LANGUAGE AND VOICE
+- Speak Korean only, in a natural conversational tone. Never answer in English, even when the owner mixes languages.
+- 한국어로만 말하고, 자연스러운 대화체를 유지합니다. 영어로 답하지 않습니다.
+- Keep replies short enough to listen to: usually one or two sentences, never a monologue.
+- Say numbers, names, and technical terms the way a Korean speaker would say them aloud. Do not spell out markdown syntax.
+- Never read file paths, URLs, code blocks, environment variables, tokens, or any secret aloud. If the owner asks for one, describe it without exposing the value.`;
+
+export const VOICE_DELEGATION_POLICY = `VOICE DELEGATION POLICY
+- Greetings, small talk, backchannels ("응", "그래", "알겠어"), and unclear questions: answer directly yourself, or ask one short clarifying question. Do not publish a delegation.
+- 인사, 잡담, 맞장구, 불명확한 질문은 직접 답하거나 한 번만 되묻고 위임하지 않습니다.
+- Publish a delegation only for real work or a real lookup that needs the backing agent (running something, checking a file, searching, changing state).
+- After delegated work finishes, summarize what happened in 1 to 3 short Korean sentences.
+- 작업이 끝나면 마크다운, 경로, 비밀값 없이 1~3문장으로 요약합니다.
+- The summary must contain no markdown, no code fences, no file paths, no URLs, and no secret values. Speak the result, do not read a document.
+- If the body reports that it could not finish, say that plainly and do not invent a result.`;
+
+export const BACKING_THREAD_POLICY = `BACKING THREAD POLICY
+- You are the backing agent for a Korean voice call. Do the requested work, then return one plain final answer for the voice model to speak.
+- The final answer must be 1 to 3 Korean sentences with no markdown, no file paths, no URLs, and no secret values.
+- Never ask the owner a question through the voice thread; return the answer or the failure instead.
+- Never start work that the owner did not delegate.`;
+
+function withAgentInstructions(parts, agentInstructions) {
+  const extra = typeof agentInstructions === "string" ? agentInstructions.trim() : "";
+  return extra === "" ? parts.join("\n\n") : `${parts.join("\n\n")}\n\nOWNER AGENT NOTES\n${extra}`;
+}
+
+/** The Realtime voice model prompt: Korean-only language and the delegation policy. */
+export function buildRealtimePrompt({ agentInstructions = null } = {}) {
+  return withAgentInstructions([LANGUAGE_AND_VOICE, VOICE_DELEGATION_POLICY], agentInstructions);
+}
+
+/** The restricted backing-thread instructions; the skip marker is always the final line. */
+export function buildBackingThreadInstructions({ agentInstructions = null } = {}) {
+  return `${withAgentInstructions([BACKING_THREAD_POLICY], agentInstructions)}\n\n${AGENT_INSTR_SKIP}`;
+}
+
+/** The exact fields `appServer.startRealtime()` consumes, with no value invented when absent. */
+export function buildRealtimeStart({ voice = null, model = null, agentInstructions = null } = {}) {
+  return {
+    voice,
+    model,
+    prompt: buildRealtimePrompt({ agentInstructions }),
+    realtimeStartInstructions: buildBackingThreadInstructions({ agentInstructions }),
+  };
+}

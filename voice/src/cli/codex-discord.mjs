@@ -1,0 +1,510 @@
+// allow: SIZE_OK - one CLI entrypoint: strict flag parsing, the offline preflight path, and the
+// production adapter wiring for one call; splitting the wiring would scatter one lifecycle's
+// secrets policy (never print a token) across files.
+//
+// Korean Codex Realtime V3 Discord call CLI (plan Todo 6). `--offline-check` proves the Codex
+// app-server, Realtime V3 schema, and isolated aiortc venv without touching Discord. The live path
+// joins one guild voice channel, starts the Realtime call, and keeps the same Discord session for
+// the sticky local cosyvoice3/supertonic3 fallback. The Discord token is read by the committed
+// auth helper and is never printed, logged, or written to --out.
+import { appendFileSync, closeSync, mkdirSync, openSync, writeFileSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DEFAULT_CONFIRM_CHANNEL_ID, channelMetadataOf } from "../../e2e/confirm-gate.mjs";
+import { DEFAULT_IDLE_TIMEOUT_MS } from "../../resources/gpu-guard.mjs";
+import { TTS_ENGINES, TTS_VOICE_STYLES } from "../../tts/engine-config.mjs";
+import { createCodexDiscordCall } from "../front/codex-discord-call.mjs";
+
+const VOICE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+
+export const CLI_USAGE = `usage: node voice/src/cli/codex-discord.mjs [options]
+
+  --body-session <id>          PiOMO body session that receives delegated work
+  --guild <id>                 Discord guild id (required for a live call)
+  --channel <id>               Discord voice channel id (required for a live call)
+  --owner <id>                 Owner user id allowed in the voice room (required)
+  --confirm-channel-id <id>    Isolated non-home text channel for 확인/수정/취소
+                               (default: ${DEFAULT_CONFIRM_CHANNEL_ID})
+  --voice <name>               Realtime V3 voice; omitted keeps the server default
+  --codex-agent-model <model>  Backing Codex model; omitted keeps the app-server default
+  --fallback-tts-engine <name> cosyvoice3 | supertonic3 | fish | xtts
+                               (omitted preserves the owner-confirmed default)
+  --fallback-tts-style <style> Supertonic 3 preset F1 | F2 | F3 | F4 | F5
+  --idle-timeout-ms <ms>       GPU idle grace before models unload (default: ${DEFAULT_IDLE_TIMEOUT_MS})
+  --ops-log <path>             Append-only operational log (never contains auth material)
+  --out <json>                 Evidence JSON summary, written without auth material
+  --offline-check              Run the Codex/Realtime/aiortc preflight; never contacts Discord
+  --help                       Show this message`;
+
+const VALUE_FLAGS = Object.freeze({
+  "--body-session": "bodySession",
+  "--guild": "guildId",
+  "--channel": "channelId",
+  "--owner": "ownerId",
+  "--confirm-channel-id": "confirmChannelId",
+  "--voice": "voice",
+  "--codex-agent-model": "codexAgentModel",
+  "--fallback-tts-engine": "fallbackTtsEngine",
+  "--fallback-tts-style": "fallbackTtsStyle",
+  "--idle-timeout-ms": "idleTimeoutMs",
+  "--ops-log": "opsLogPath",
+  "--out": "outPath",
+});
+
+function baseOptions() {
+  return {
+    bodySession: null,
+    guildId: null,
+    channelId: null,
+    ownerId: null,
+    confirmChannelId: DEFAULT_CONFIRM_CHANNEL_ID,
+    voice: null,
+    codexAgentModel: null,
+    fallbackTtsEngine: null,
+    fallbackTtsStyle: null,
+    idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
+    opsLogPath: null,
+    outPath: null,
+    offlineCheck: false,
+    help: false,
+  };
+}
+
+/** Strict parse: no I/O, no token read, no Discord module load. */
+export function parseCodexDiscordArgs(argv) {
+  const options = baseOptions();
+  const errors = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const flag = argv[index];
+    if (flag === "--help" || flag === "-h") {
+      options.help = true;
+      continue;
+    }
+    if (flag === "--offline-check") {
+      options.offlineCheck = true;
+      continue;
+    }
+    const key = VALUE_FLAGS[flag];
+    if (key === undefined) {
+      errors.push({ code: "CLI_UNKNOWN_FLAG", message: `unknown argument: ${flag}` });
+      continue;
+    }
+    const value = argv[index + 1];
+    index += 1;
+    if (value === undefined || value.startsWith("--")) {
+      errors.push({ code: "CLI_MISSING_VALUE", message: `${flag} requires a value` });
+      continue;
+    }
+    if (flag === "--idle-timeout-ms") {
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        errors.push({ code: "CLI_INVALID_VALUE", message: `${flag} requires a positive integer, got ${value}` });
+      } else {
+        options.idleTimeoutMs = parsed;
+      }
+      continue;
+    }
+    if (value.trim() === "") {
+      errors.push({ code: "CLI_INVALID_VALUE", message: `${flag} requires a non-empty value` });
+      continue;
+    }
+    options[key] = value.trim();
+  }
+  if (options.fallbackTtsEngine !== null && !TTS_ENGINES.includes(options.fallbackTtsEngine)) {
+    errors.push({
+      code: "CLI_INVALID_VALUE",
+      message: `--fallback-tts-engine must be one of ${TTS_ENGINES.join("|")}, got ${options.fallbackTtsEngine}`,
+    });
+  }
+  if (options.fallbackTtsStyle !== null && !TTS_VOICE_STYLES.includes(options.fallbackTtsStyle)) {
+    errors.push({
+      code: "CLI_INVALID_VALUE",
+      message: `--fallback-tts-style must be one of ${TTS_VOICE_STYLES.join("|")}, got ${options.fallbackTtsStyle}`,
+    });
+  }
+  return { options, errors };
+}
+
+function stamp() {
+  return new Date().toISOString().replace(/[:.]/g, "-");
+}
+
+function createOpsLog(path, stderr) {
+  let fd = null;
+  if (typeof path === "string" && path !== "") {
+    mkdirSync(dirname(resolve(path)), { recursive: true });
+    fd = openSync(resolve(path), "a");
+  }
+  const write = (level, message) => {
+    const row = `${new Date().toISOString()} ${level} ${message}\n`;
+    if (fd === null) stderr.write(row);
+    else writeSync(fd, row);
+  };
+  return {
+    line: (message) => write("INFO", message),
+    fail: (message) => write("ERROR", message),
+    close: () => {
+      if (fd !== null) closeSync(fd);
+      fd = null;
+    },
+  };
+}
+
+function defaultAgentDir(env) {
+  const configured = typeof env.SUSEMI_VOICE_AGENT_DIR === "string" ? env.SUSEMI_VOICE_AGENT_DIR.trim() : "";
+  return configured === "" ? join(homedir(), ".omo-stable-500", "home", ".omo", "agent") : configured;
+}
+
+function safeErrorMessage(error, code) {
+  // Auth failures may name the credentials path; the CLI never echoes auth material.
+  if (/^(?:TOKEN_|CREDENTIALS_)/.test(code) || /auth\.json/i.test(String(error?.message ?? ""))) {
+    return "Discord auth is unavailable; see the local credentials file directly";
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+function writeEvidence(path, payload) {
+  if (typeof path !== "string" || path === "") return null;
+  const target = resolve(path);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, `${JSON.stringify(payload, null, 2)}\n`);
+  return target;
+}
+
+function appendLocalUsage({ voiceDir, engine, audioDurationMs, status, ranLocal }) {
+  if (ranLocal !== true) return null;
+  if (!Number.isFinite(audioDurationMs) || audioDurationMs < 0) return null;
+  const dir = join(voiceDir, "e2e", "out");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, "codex-discord-local-usage.jsonl");
+  appendFileSync(
+    path,
+    `${JSON.stringify({ at: new Date().toISOString(), engine, audio_duration_ms: audioDurationMs, status })}\n`,
+  );
+  return path;
+}
+
+async function runOfflineCheck(options, io) {
+  try {
+    const { runPreflight } = await import("../adapters/codex-live/preflight.mjs");
+    const report = await runPreflight(io.env);
+    if (report.tokensRedacted !== true) {
+      io.stderr.write("CODEX_PREFLIGHT_TOKEN_LEAK\n");
+      return 1;
+    }
+    io.stdout.write(
+      `codex ${report.codexVersion} auth=${report.authMode}/${report.planType} `
+      + `realtime-v3=${report.realtimeV3Supported} handoffs=${report.clientManagedHandoffsSupported} `
+      + `webrtc=${report.webrtcTransportSupported} aiortc=${report.webrtc.packages.aiortc} `
+      + `tokensRedacted=${report.tokensRedacted}\n`,
+    );
+    writeEvidence(options.outPath, report);
+    return 0;
+  } catch (error) {
+    const code = error?.code ?? "PREFLIGHT_INTERNAL";
+    io.stderr.write(`${code}: ${safeErrorMessage(error, code)}\n`);
+    return 1;
+  }
+}
+
+async function createAdapters({ options, io, controller, opsLog }) {
+  const { openDiscordDuplex } = await import("../adapters/codex-live/discord-duplex.mjs");
+  const { CodexAppServer } = await import("../adapters/codex-live/app-server.mjs");
+  const { spawnRtcPeer } = await import("../adapters/codex-live/rtc-client.mjs");
+  const { resolveDiscordAuth } = await import("../../discord/receive.mjs");
+  const auth = resolveDiscordAuth();
+  const outDir = join(VOICE_DIR, "e2e", "out");
+  mkdirSync(outDir, { recursive: true });
+  const runStamp = stamp();
+  const agentDir = defaultAgentDir(io.env);
+  let session = null;
+  let rtcRef = null;
+  let promptAtMs = 0;
+  let confirmMetadata = null;
+
+  async function fetchConfirmChannel() {
+    if (session === null) throw new Error("the Discord session is not open");
+    return session.client.channels.fetch(options.confirmChannelId);
+  }
+
+  async function connectBody({ bodySession }) {
+    const { discoverBodyEndpoint } = await import("../adapters/body-endpoint/discover.mjs");
+    const { connectEndpoint } = await import("../adapters/body-endpoint/connect.mjs");
+    let socket = null;
+    const discovered = await discoverBodyEndpoint({
+      bodySession,
+      agentDir,
+      connect: async (path) => {
+        socket = await connectEndpoint(path);
+        return socket;
+      },
+    });
+    return {
+      client: discovered.client,
+      socket,
+      generation: Symbol("voice-body-generation"),
+      close: () => socket?.destroy?.(),
+    };
+  }
+
+  async function playTestTone(payload) {
+    if (session === null) return { played: false, reason: "no_session" };
+    const { createTestToneWavBuffer } = await import("../../discord/test-tone.mjs");
+    const { playAudioOnConnection } = await import("../../discord/audio-out.mjs");
+    const result = await playAudioOnConnection(session.connection, createTestToneWavBuffer(), {
+      log: opsLog,
+      timeoutMs: 120_000,
+    });
+    opsLog.line(`fallback: cpu-test-tone code=${payload?.code ?? "GPU_BLOCKED"}`);
+    return { played: true, mode: "discord-test-tone", ...result };
+  }
+
+  async function postNotice(payload) {
+    if (session === null) return { posted: false, reason: "no_session" };
+    const channel = await fetchConfirmChannel();
+    const text = typeof payload?.notice === "string" && payload.notice !== ""
+      ? payload.notice
+      : `로컬 음성 모델을 불러오지 못했습니다. 코드: ${payload?.code ?? "GPU_BLOCKED"}`;
+    const sent = await channel.send({ content: text, allowedMentions: { parse: [] } });
+    opsLog.line(`fallback: isolated notice channel=${options.confirmChannelId} message=${sent.id}`);
+    return { posted: true, messageId: sent.id };
+  }
+
+  const adapters = {
+    async openDuplex(target) {
+      const duplex = await openDiscordDuplex({ ...target, token: auth.token });
+      try {
+        const channel = await duplex.session.client.channels.fetch(options.confirmChannelId);
+        confirmMetadata = channelMetadataOf(channel);
+      } catch (error) { // no-excuse-ok: catch - an unresolved confirm channel must not leak the voice join.
+        await duplex.close();
+        throw error;
+      }
+      session = duplex.session;
+      return duplex;
+    },
+    createAppServer: () => new CodexAppServer(),
+    createRtcClient: () => {
+      rtcRef = spawnRtcPeer();
+      return rtcRef;
+    },
+    connectBody,
+    appendSpeakable: (event) => {
+      if (rtcRef === null) throw new Error("the Realtime lane is not open");
+      return rtcRef.sendEvent(event);
+    },
+    ...(typeof io.env.SUSEMI_VOICE_BODY_BUILD === "string" && io.env.SUSEMI_VOICE_BODY_BUILD !== ""
+      ? { expectedSteerBuild: () => io.env.SUSEMI_VOICE_BODY_BUILD }
+      : {}),
+    get confirmation() {
+      if (session === null) return undefined;
+      const botId = session.client?.user?.id ?? "";
+      return {
+        channel: confirmMetadata ?? {
+          channelId: options.confirmChannelId,
+          parentId: null,
+          guildId: options.guildId,
+          isDMBased: false,
+        },
+        ownerId: options.ownerId,
+        botId,
+        wait: async ({ timeoutMs, sinceMs }) => {
+          const { waitForOwnerConfirmation } = await import("../../e2e/confirm-wait.mjs");
+          return waitForOwnerConfirmation({
+            client: session.client,
+            confirmChannelId: options.confirmChannelId,
+            ownerId: options.ownerId,
+            botId,
+            promptAtMs: () => sinceMs,
+            timeoutMs,
+            signal: controller.signal,
+            log: opsLog,
+          });
+        },
+      };
+    },
+    playTestTone,
+    postNotice,
+    localIo: {
+      get botId() {
+        return session?.client?.user?.id ?? "";
+      },
+      async captureInput() {
+        const { captureLiveInput } = await import("../../e2e/live-capture.mjs");
+        return captureLiveInput({
+          connection: session.connection,
+          userId: options.ownerId,
+          silenceMs: 1_000,
+          timeoutMs: 120_000,
+          wavPath: join(outDir, `codex-local-capture-${runStamp}.wav`),
+          log: opsLog,
+          minDurationSec: 1.2,
+          minRms: 120,
+        });
+      },
+      async postPrompt({ transcript }) {
+        const { confirmPromptText } = await import("../../e2e/confirm-gate.mjs");
+        const channel = await fetchConfirmChannel();
+        promptAtMs = Date.now();
+        const sent = await channel.send({ content: confirmPromptText(transcript), allowedMentions: { parse: [] } });
+        opsLog.line(`fallback: confirm prompt channel=${options.confirmChannelId} message=${sent.id}`);
+        return { posted: true, messageId: sent.id, promptAtMs, promptText: sent.content };
+      },
+      async awaitConfirmation() {
+        const { waitForOwnerConfirmation } = await import("../../e2e/confirm-wait.mjs");
+        return waitForOwnerConfirmation({
+          client: session.client,
+          confirmChannelId: options.confirmChannelId,
+          ownerId: options.ownerId,
+          botId: session.client?.user?.id ?? "",
+          promptAtMs: () => promptAtMs,
+          timeoutMs: 600_000,
+          signal: controller.signal,
+          log: opsLog,
+        });
+      },
+      async sendToBody({ text }) {
+        const { sendTranscriptToBody } = await import("../../bridge/index.mjs");
+        return sendTranscriptToBody({
+          transcript: text,
+          bodySession: options.bodySession,
+          agentDir,
+          timeoutMs: 240_000,
+        });
+      },
+      async playReply({ wavPath }) {
+        const { readFileSync } = await import("node:fs");
+        const { playAudioOnConnection } = await import("../../discord/audio-out.mjs");
+        return {
+          mode: "discord",
+          verified: true,
+          wavPath,
+          ...(await playAudioOnConnection(session.connection, readFileSync(wavPath), {
+            log: opsLog,
+            timeoutMs: 180_000,
+          })),
+        };
+      },
+      async notify(payload) {
+        const text = typeof payload?.notice === "string" && payload.notice !== ""
+          ? payload.notice
+          : `요청을 처리하지 못했습니다. 코드: ${payload?.code ?? "LOCAL_PIPELINE_FAILED"}`;
+        if (payload?.kind === "gpu-blocked" || String(payload?.code ?? "").startsWith("GPU_")) {
+          return { text, played: true, ...(await playTestTone(payload)) };
+        }
+        return { text, played: false };
+      },
+    },
+  };
+  return { adapters, authSource: auth.source ?? "unknown", outDir, runStamp };
+}
+
+async function runCall(options, io) {
+  const opsLog = createOpsLog(options.opsLogPath, io.stderr);
+  const controller = new AbortController();
+  let call = null;
+  const onSignal = () => {
+    opsLog.line("call: signal received; closing");
+    controller.abort();
+    if (call !== null) void call.stop({ reason: "signal" });
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  try {
+    const wired = await createAdapters({ options, io, controller, opsLog });
+    opsLog.line(`call: auth-source=${wired.authSource} guild=${options.guildId} channel=${options.channelId}`);
+    call = createCodexDiscordCall({
+      call: {
+        bodySession: options.bodySession,
+        guildId: options.guildId,
+        channelId: options.channelId,
+        ownerId: options.ownerId,
+        confirmChannelId: options.confirmChannelId,
+        voice: options.voice,
+        codexAgentModel: options.codexAgentModel,
+        idleTimeoutMs: options.idleTimeoutMs,
+      },
+      adapters: wired.adapters,
+      fallback: {
+        voiceDir: VOICE_DIR,
+        engine: options.fallbackTtsEngine,
+        style: options.fallbackTtsStyle,
+      },
+      log: opsLog,
+      timeouts: {},
+    });
+    if (controller.signal.aborted) {
+      const stopped = await call.stop({ reason: "signal before start" });
+      writeEvidence(options.outPath, { ...stopped, tokensRedacted: true });
+      opsLog.line("call: aborted before start");
+      return 0;
+    }
+    const summary = await call.start();
+    let final = summary;
+    if (summary.state !== "CLOSED") {
+      final = await call.waitForState("CLOSED");
+    }
+    const usagePath = appendLocalUsage({
+      voiceDir: VOICE_DIR,
+      engine: final.engine?.engine ?? null,
+      audioDurationMs: final.fallback?.audioDurationMs ?? 0,
+      status: final.fallback?.status ?? null,
+      ranLocal: final.state === "LOCAL" || (final.localRunCount ?? 0) > 0,
+    });
+    const evidence = { ...final, usagePath };
+    const outPath = writeEvidence(options.outPath, evidence);
+    if (outPath !== null) opsLog.line(`call: evidence ${outPath}`);
+    opsLog.line(`call: closed code=${final.code ?? "CALL_CLOSED"} state=${final.state}`);
+    if (final.code === null || final.code === "CALL_CLOSED") return 0;
+    return 1;
+  } catch (error) {
+    const code = error?.code ?? "CALL_INTERNAL";
+    const message = safeErrorMessage(error, code);
+    opsLog.fail(`${code}: ${message}`);
+    writeEvidence(options.outPath, {
+      state: call?.state ?? "CLOSED",
+      code,
+      reason: message,
+      tokensRedacted: true,
+    });
+    return 1;
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    opsLog.close();
+  }
+}
+
+export async function main(argv = process.argv.slice(2), io = { stdout: process.stdout, stderr: process.stderr, env: process.env }) {
+  const { options, errors } = parseCodexDiscordArgs(argv);
+  if (options.help) {
+    io.stdout.write(`${CLI_USAGE}\n`);
+    return 0;
+  }
+  if (errors.length > 0) {
+    for (const error of errors) io.stderr.write(`${error.code}: ${error.message}\n`);
+    return 2;
+  }
+  if (options.offlineCheck) return runOfflineCheck(options, io);
+  const missing = ["bodySession", "guildId", "channelId", "ownerId"].filter((key) => options[key] === null);
+  if (missing.length > 0) {
+    io.stderr.write(`CLI_MISSING_REQUIRED: ${missing.join(", ")}\n`);
+    return 2;
+  }
+  return runCall(options, io);
+}
+
+const invokedPath = process.argv[1] ? resolve(process.argv[1]).toLowerCase() : "";
+if (invokedPath === fileURLToPath(import.meta.url).toLowerCase()) {
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error) => {
+      const code = error?.code ?? "CALL_INTERNAL";
+      process.stderr.write(`${code}: ${safeErrorMessage(error, code)}\n`);
+      process.exitCode = 1;
+    },
+  );
+}
