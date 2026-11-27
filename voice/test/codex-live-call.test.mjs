@@ -43,6 +43,20 @@ function onceEvent(call, event, predicate = () => true) {
   });
 }
 
+function onceEventWithin(call, event, timeoutMs, label) {
+  return new Promise((resolveEvent, rejectEvent) => {
+    const timer = setTimeout(() => {
+      off();
+      rejectEvent(new Error(`${label} was not observed within ${timeoutMs}ms`));
+    }, timeoutMs);
+    const off = call.on(event, (value) => {
+      clearTimeout(timer);
+      off();
+      resolveEvent(value);
+    });
+  });
+}
+
 function fakeDuplex() {
   const bus = new EventEmitter();
   const calls = { open: null, write: [], stop: [], detach: 0, close: 0 };
@@ -440,6 +454,36 @@ describe("Korean realtime call lifecycle", () => {
     assert.equal(h.calls.run, 0);
     assert.equal(h.duplex.calls.detach, 0);
     assert.equal(h.call.snapshot().stats.backingGuardFailClosed, 1);
+  });
+
+  it("observes a rejected close on the realtime-error path and ends CLOSED with the typed error", async () => {
+    const h = harness();
+    await h.call.start();
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      h.call.on("closed", () => {
+        throw new Error("closed listener boom");
+      });
+      const closed = h.call.waitForState("CLOSED");
+      const closeError = onceEventWithin(h.call, "close-error", 1_000, "close-error");
+      h.app.emit("realtime-error", {
+        error: new LiveError("LIVE_UNSAFE", "backing thread requested commandExecution"),
+      });
+      const [summary, observed] = await Promise.all([closed, closeError]);
+      assert.equal(summary.state, "CLOSED");
+      assert.equal(summary.code, "LIVE_UNSAFE");
+      assert.match(observed.message, /closed listener boom/u);
+      assert.equal(observed.code, "CALL_LIVE_START_FAILED");
+      assert.equal(h.calls.stack, 0);
+      assert.equal(h.calls.run, 0);
+      await new Promise(setImmediate);
+      await new Promise(setImmediate);
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("releases exactly one body write only after the interrupted settlement resolves", async () => {

@@ -899,11 +899,9 @@ async def main():
     loop = asyncio.get_running_loop()
     pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     pc.addTrack(ToneTrack())
-    state = {"channel": None}
 
     @pc.on("datachannel")
     def on_datachannel(channel):
-        state["channel"] = channel
         def opened():
             emit({"type": "channel", "state": "open"})
             channel.send(json.dumps({"type": "output_transcript.added", "item": {"text": "루프백 확인"}}))
@@ -915,19 +913,28 @@ async def main():
     @pc.on("track")
     def on_track(track):
         async def consume():
+            first = True
             try:
                 while True:
                     frame = await track.recv()
                     array = frame.to_ndarray()
                     if array.ndim == 2 and array.shape[0] == 2:
                         array = array.T
-                    emit({"type": "frame", "bytes": int(array.size * array.itemsize), "samples": int(frame.samples), "rate": int(frame.sample_rate)})
+                    samples = array.astype(np.float64) / 32768.0
+                    rms = float(np.sqrt((samples ** 2).mean()))
+                    record = {"type": "frame", "bytes": int(array.size * array.itemsize), "samples": int(frame.samples), "rate": int(frame.sample_rate), "rms": round(rms, 4)}
+                    emit(record)
+                    if first:
+                        first = False
+                        emit({**record, "type": "media-ready"})
             except MediaStreamError:
                 return
+            except Exception as error:
+                emit({"type": "error", "message": type(error).__name__ + ": " + str(error)})
         asyncio.create_task(consume())
 
     pc.on("connectionstatechange", lambda: emit({"type": "state", "state": pc.connectionState}))
-    emit({"type": "ready"})
+    emit({"type": "process-ready"})
     commands = asyncio.Queue()
     def read_commands():
         while True:
@@ -971,70 +978,157 @@ asyncio.run(main())
     writeFileSync(answererPath, answererSource);
     const answerer = spawn(PYTHON, ["-u", answererPath], { shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     const answererLines = [];
+    const answererWaiters = new Set();
     let answererBuffer = "";
+    let answererError = null;
+    let answererExit = null;
+    const answererClosed = new Promise((resolveClose) => {
+      answerer.once("close", (code, signal) => {
+        answererExit = { code, signal };
+        resolveClose(answererExit);
+      });
+    });
+    const answererSpawned = new Promise((resolveSpawn, rejectSpawn) => {
+      answerer.once("spawn", resolveSpawn);
+      answerer.on("error", (error) => {
+        answererError = error;
+        rejectSpawn(new Error(`loopback answerer process error: ${error.code ?? error.message}`));
+      });
+    });
+    answererSpawned.catch(() => {}); // a late error must not become an unhandled rejection
+    const waitForAnswerer = (predicate, label, timeoutMs = 10_000) => {
+      if (predicate(answererLines)) return Promise.resolve(answererLines);
+      return new Promise((resolveLine, rejectLine) => {
+        const waiter = { predicate, resolve: resolveLine, reject: rejectLine, timer: null };
+        waiter.timer = setTimeout(() => {
+          answererWaiters.delete(waiter);
+          const tail = answererLines.slice(-14).map((line) => ({
+            type: line.type, state: line.state, rms: line.rms, bytes: line.bytes, samples: line.samples, rate: line.rate,
+          }));
+          rejectLine(new Error(`timed out waiting for ${label}; answerer tail: ${JSON.stringify(tail)}`));
+        }, timeoutMs);
+        waiter.timer.unref?.();
+        answererWaiters.add(waiter);
+      });
+    };
+    const boundedAnswererClose = (timeoutMs) => new Promise((resolveClose) => {
+      const timer = setTimeout(() => resolveClose(null), timeoutMs);
+      timer.unref?.();
+      answererClosed.then((info) => {
+        clearTimeout(timer);
+        resolveClose(info);
+      });
+    });
     answerer.stdout.setEncoding("utf8");
     answerer.stdout.on("data", (chunk) => {
       answererBuffer += chunk;
       for (let index = answererBuffer.indexOf("\n"); index >= 0; index = answererBuffer.indexOf("\n")) {
         const line = answererBuffer.slice(0, index).trim();
         answererBuffer = answererBuffer.slice(index + 1);
-        if (line !== "") answererLines.push(JSON.parse(line));
+        if (line === "") continue;
+        answererLines.push(JSON.parse(line));
+        for (const waiter of [...answererWaiters]) {
+          if (!waiter.predicate(answererLines)) continue;
+          answererWaiters.delete(waiter);
+          clearTimeout(waiter.timer);
+          waiter.resolve(answererLines);
+        }
       }
     });
-    let answererExit = null;
-    answerer.on("exit", (code, signal) => { answererExit = { code, signal }; });
+    answerer.once("exit", (code, signal) => { answererExit ??= { code, signal }; });
     CLEANUPS.push(async () => {
+      // The tempDir cleanup was registered before this hook, so it runs only after this close/exit join.
+      for (const waiter of answererWaiters) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(answererLines);
+      }
+      answererWaiters.clear();
       if (answererExit === null) {
-        answerer.stdin.end();
+        if (answerer.stdin.writable) answerer.stdin.end();
         answerer.kill();
       }
+      const closed = await boundedAnswererClose(2_000);
+      if (closed === null) {
+        answerer.kill("SIGKILL");
+        await boundedAnswererClose(2_000);
+      }
     });
+    await answererSpawned;
 
     const sidecar = spawnRtcPeer({ python: PYTHON });
     CLEANUPS.push(() => sidecar.close());
-    const inbound = [];
-    const events = [];
-    sidecar.on("frame", (frame) => inbound.push(frame));
-    sidecar.on("event", (event) => events.push(event));
+    const transcript = onceEvent(sidecar, "event", (event) => event.kind === "output_transcript.added");
+    const inboundFrames = [];
+    sidecar.on("frame", (frame) => inboundFrames.push(frame));
+    const waitForInbound = (predicate, label, timeoutMs = 15_000) => new Promise((resolveInbound, rejectInbound) => {
+      if (predicate()) {
+        resolveInbound();
+        return;
+      }
+      const handler = () => {
+        if (!predicate()) return;
+        sidecar.off("frame", handler);
+        clearTimeout(timer);
+        resolveInbound();
+      };
+      const timer = setTimeout(() => {
+        sidecar.off("frame", handler);
+        rejectInbound(new Error(`timed out waiting for ${label}; inbound frames ${inboundFrames.length}`));
+      }, timeoutMs);
+      timer.unref?.();
+      sidecar.on("frame", handler);
+    });
     await sidecar.ready;
+    await waitForAnswerer((lines) => lines.some((line) => line.type === "process-ready"), "the answerer process ready", 10_000);
     const offer = await sidecar.createOffer({ timeoutMs: 15_000 });
     answerer.stdin.write(`${JSON.stringify({ cmd: "offer", sdp: offer.sdp })}\n`);
-    await until(() => answererLines.some((line) => line.type === "answer" || line.type === "error"), "the loopback answer");
+    await waitForAnswerer((lines) => lines.some((line) => line.type === "answer" || line.type === "error"), "the loopback answer", 15_000);
     const answer = answererLines.find((line) => line.type === "answer");
     assert.ok(answer, `the loopback peer answered: ${JSON.stringify(answererLines.find((line) => line.type === "error"))}`);
     await sidecar.setAnswer({ sdp: answer.sdp, type: "answer" }, { timeoutMs: 15_000 });
     const connected = await sidecar.waitForConnected({ timeoutMs: 20_000 });
     assert.deepEqual(connected, { state: "connected", channel: "open" });
-    await until(() => answererLines.some((line) => line.type === "channel"), "the loopback data channel");
-    // On Windows loopback, aiortc's media senders stay parked until a DataChannel write lands
-    // after the association settles and ignore one sent at t=0; prime until both directions flow.
-    let primed = false;
-    for (let attempt = 0; attempt < 8 && !primed; attempt += 1) {
-      await sidecar.sendEvent({ type: "session.context.append", content: [] });
-      const deadline = Date.now() + 500;
-      while (Date.now() < deadline) {
-        const modelSide = answererLines.filter((line) => line.type === "frame").length >= 2;
-        if (modelSide && inbound.length >= 2) {
-          primed = true;
-          break;
-        }
-        await tick();
-      }
+    await waitForAnswerer((lines) => lines.some((line) => line.type === "channel" && line.state === "open"), "the answerer data channel", 15_000);
+    // Readiness handshake: up to eight media handshakes after the association settles. Each
+    // attempt sends one DataChannel frame and awaits real two-frame events in both directions
+    // with a 500 ms failure bound; there is no Date.now busy loop and no blind send burst.
+    let ready = false;
+    for (let attempt = 0; attempt < 8 && !ready; attempt += 1) {
+      await sidecar.sendEvent({ type: "session.context.append", content: [] }, { timeoutMs: 10_000 });
+      const modelReady = () => answererLines.filter((line) => line.type === "frame").length >= 2;
+      const inboundReady = () => inboundFrames.length >= 2;
+      const [modelOk, inboundOk] = await Promise.all([
+        modelReady() ? true : waitForAnswerer(modelReady, `model media ${attempt + 1}`, 500).then(() => true, () => false),
+        inboundReady() ? true : waitForInbound(inboundReady, `inbound media ${attempt + 1}`, 500).then(() => true, () => false),
+      ]);
+      ready = modelOk && inboundOk;
     }
-    assert.equal(primed, true, "loopback media started after the DataChannel prime");
+    assert.equal(ready, true, "the loopback media handshake reached two frames both ways");
+    const mediaReady = answererLines.find((line) => line.type === "media-ready");
+    assert.ok(mediaReady, "the answerer emitted its first media frame");
+    assert.equal(mediaReady.bytes, FRAME_BYTES);
+    assert.equal(mediaReady.samples, 960);
+    assert.equal(mediaReady.rate, 48_000);
+    const transcriptEvent = await guarded(transcript, 10_000, "the oai-events round trip");
+    assert.equal(transcriptEvent.text, "루프백 확인");
+    // The baseline excludes every readiness/priming frame; only frames after it and carrying
+    // the marker's RMS can satisfy the five-frame wait.
     const framesBefore = answererLines.filter((line) => line.type === "frame").length;
     for (let index = 0; index < 5; index += 1) sidecar.sendAudio(pcm48(), { gen: 1 });
-    await until(() => answererLines.filter((line) => line.type === "frame").length >= framesBefore + 5, "the loopback audio frames", 15_000);
-    const received = answererLines.filter((line) => line.type === "frame").slice(0, 5);
+    await waitForAnswerer(
+      (lines) => lines.slice(framesBefore).filter((line) => line.type === "frame" && line.rms > 0.05).length >= 5,
+      "the five post-baseline marker frames",
+      15_000,
+    );
+    const received = answererLines.slice(framesBefore).filter((line) => line.type === "frame" && line.rms > 0.05).slice(0, 5);
+    assert.equal(received.length, 5, "exactly five marker frames arrived after the baseline");
     for (const frame of received) {
       assert.equal(frame.bytes, FRAME_BYTES);
       assert.equal(frame.samples, 960);
       assert.equal(frame.rate, 48_000);
+      assert.ok(frame.rms > 0.05, `marker frame rms ${frame.rms} proves it is the new stimulus`);
     }
-    await until(() => events.some((event) => event.kind === "output_transcript.added"), "the oai-events round trip", 10_000);
-    assert.equal(events.find((event) => event.kind === "output_transcript.added").text, "루프백 확인");
-    await until(() => inbound.length > 0, "the model audio return path", 10_000);
-    assert.equal(inbound[0].pcm.byteLength, FRAME_BYTES);
+    assert.equal(answererError, null, "the answerer process stayed healthy");
     await sidecar.close();
     answerer.stdin.end();
   });

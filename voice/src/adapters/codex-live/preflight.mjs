@@ -165,27 +165,79 @@ function readLoginStatus(runner, env) {
   return "Logged in using ChatGPT";
 }
 
-function readAccount(runner, env) {
-  const child = spawn(runner.command, [...runner.args, "app-server", "--listen", "stdio://"], {
+export function readAccount(runner, env, options = {}) {
+  const spawnChild = options.spawn ?? spawn;
+  const timeoutMs = options.timeoutMs ?? APP_SERVER_TIMEOUT_MS;
+  const graceMs = options.termination?.graceMs ?? 1_000;
+  const hardMs = options.termination?.hardMs ?? 5_000;
+  const child = spawnChild(runner.command, [...runner.args, "app-server", "--listen", "stdio://"], {
     shell: false,
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
     env,
   });
   return new Promise((resolvePromise, rejectPromise) => {
-    let settled = false;
-    const finish = (error, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      child.kill();
-      if (error) rejectPromise(error);
-      else resolvePromise(value);
+    let outcome = null;
+    let stopping = false;
+    let exited = false;
+    let finished = false;
+    let timeoutTimer = null;
+    let graceTimer = null;
+    let hardTimer = null;
+
+    const settle = () => {
+      if (finished || !exited) return;
+      finished = true;
+      clearTimeout(timeoutTimer);
+      clearTimeout(graceTimer);
+      clearTimeout(hardTimer);
+      const final = outcome ?? { error: new PreflightError("CODEX_AUTH_MISSING", "app-server exited before account/read answered") };
+      if (final.error) rejectPromise(final.error);
+      else resolvePromise(final.value);
     };
-    const timer = setTimeout(() => finish(new PreflightError("CODEX_AUTH_MISSING", "account/read timed out")), APP_SERVER_TIMEOUT_MS);
+    const record = (error, value) => {
+      if (!outcome) outcome = error ? { error } : { value };
+    };
+    const markExited = (code) => {
+      if (exited) return;
+      exited = true;
+      if (!outcome) {
+        record(new PreflightError("CODEX_AUTH_MISSING", `app-server exited ${code ?? "unknown"} before account/read answered`));
+      }
+      settle();
+    };
+    const stop = () => {
+      if (stopping) return;
+      stopping = true;
+      clearTimeout(timeoutTimer);
+      if (exited) {
+        settle();
+        return;
+      }
+      child.kill();
+      graceTimer = setTimeout(() => {
+        if (!exited) child.kill("SIGKILL");
+      }, graceMs);
+      hardTimer = setTimeout(() => {
+        if (!exited) {
+          exited = true;
+          settle();
+        }
+      }, graceMs + hardMs);
+    };
+
+    child.on("error", (error) => {
+      record(new PreflightError("CODEX_CLI_MISSING", `app-server spawn failed (${error.code ?? error.message})`));
+      if (child.pid === undefined) {
+        exited = true;
+        settle();
+      } else {
+        stop();
+      }
+    });
+    child.on("exit", (code) => markExited(code));
+    child.on("close", (code) => markExited(code));
     child.stderr.resume();
-    child.on("error", (error) => finish(new PreflightError("CODEX_CLI_MISSING", `app-server spawn failed (${error.code ?? error.message})`)));
-    child.on("exit", (code) => finish(new PreflightError("CODEX_AUTH_MISSING", `app-server exited ${code} before account/read answered`)));
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     lines.on("line", (line) => {
       let message;
@@ -195,17 +247,22 @@ function readAccount(runner, env) {
         return;
       }
       if (message.id === 1 && message.error) {
-        finish(new PreflightError("CODEX_AUTH_MISSING", `initialize failed: ${firstLine(message.error.message)}`));
+        record(new PreflightError("CODEX_AUTH_MISSING", `initialize failed: ${firstLine(message.error.message)}`));
+        stop();
       } else if (message.id === 1 && message.result) {
         child.stdin.write(`${JSON.stringify({ id: 2, method: "account/read", params: {} })}\n`);
       } else if (message.id === 2) {
-        if (message.error) {
-          finish(new PreflightError("CODEX_AUTH_MISSING", `account/read failed: ${firstLine(message.error.message)}`));
-        } else {
-          finish(null, message.result ?? {});
-        }
+        record(
+          message.error ? new PreflightError("CODEX_AUTH_MISSING", `account/read failed: ${firstLine(message.error.message)}`) : null,
+          message.result ?? {},
+        );
+        stop();
       }
     });
+    timeoutTimer = setTimeout(() => {
+      record(new PreflightError("CODEX_AUTH_MISSING", "account/read timed out"));
+      stop();
+    }, timeoutMs);
     const initialize = {
       id: 1,
       method: "initialize",

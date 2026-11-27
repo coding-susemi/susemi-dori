@@ -4,11 +4,15 @@
 // real isolated aiortc venv and skips only when that venv is not provisioned.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+
+import { readAccount } from "../src/adapters/codex-live/preflight.mjs";
 
 const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PREFLIGHT = join(VOICE_ROOT, "src", "adapters", "codex-live", "preflight.mjs");
@@ -263,5 +267,88 @@ describe("codex realtime V3 preflight", () => {
     assert.match(body.webrtc.packages.aiortc, /^\d+\.\d+\.\d+/);
     assert.equal(readdirSync(tempRoot).filter((name) => name.startsWith("codex-live-preflight-")).length, 0);
     assertNoTokenLeak(run);
+  });
+});
+
+class FakeAppServer extends EventEmitter {
+  constructor({ answerAccount = true, ignoreTerm = false } = {}) {
+    super();
+    this.pid = 4242;
+    this.stdout = new PassThrough();
+    this.stderr = new PassThrough();
+    this.stdin = { write: (line) => this.handle(JSON.parse(line)) };
+    this.signals = [];
+    this.answerAccount = answerAccount;
+    this.ignoreTerm = ignoreTerm;
+    this.exited = false;
+  }
+
+  handle(message) {
+    if (message.method === "initialize") {
+      this.reply({ id: message.id, result: { userAgent: "fake", codexHome: "", platformFamily: "windows", platformOs: "windows" } });
+    } else if (message.method === "account/read" && this.answerAccount) {
+      setImmediate(() => this.reply({
+        id: message.id,
+        result: { account: { type: "chatgpt", email: null, planType: "pro" }, requiresOpenaiAuth: true },
+      }));
+    }
+  }
+
+  reply(message) {
+    this.stdout.write(`${JSON.stringify(message)}\n`);
+  }
+
+  kill(signal = "SIGTERM") {
+    this.signals.push(signal);
+    if (signal === "SIGKILL" || !this.ignoreTerm) setImmediate(() => this.emitExit());
+    return true;
+  }
+
+  emitExit() {
+    if (this.exited) return;
+    this.exited = true;
+    this.emit("exit", 0);
+    this.emit("close", 0);
+  }
+}
+
+describe("account probe exit join", () => {
+  it("settles only after the app-server exit is observed", { timeout: 5_000 }, async () => {
+    const child = new FakeAppServer();
+    const order = [];
+    child.on("exit", () => order.push("exit"));
+    const result = await readAccount({ command: "fake", args: [] }, {}, {
+      spawn: () => child,
+      termination: { graceMs: 30, hardMs: 500 },
+    });
+    assert.equal(result.account.planType, "pro");
+    assert.equal(child.exited, true);
+    assert.deepEqual(order, ["exit"]);
+    assert.deepEqual(child.signals, ["SIGTERM"]);
+  });
+
+  it("escalates to SIGKILL for an app-server that ignores SIGTERM and still returns the account", { timeout: 5_000 }, async () => {
+    const child = new FakeAppServer({ ignoreTerm: true });
+    const result = await readAccount({ command: "fake", args: [] }, {}, {
+      spawn: () => child,
+      termination: { graceMs: 20, hardMs: 500 },
+    });
+    assert.equal(child.exited, true);
+    assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+    assert.equal(result.account.planType, "pro");
+  });
+
+  it("settles the timeout path with CODEX_AUTH_MISSING after killing a SIGTERM-ignoring app-server", { timeout: 5_000 }, async () => {
+    const child = new FakeAppServer({ answerAccount: false, ignoreTerm: true });
+    await assert.rejects(
+      readAccount({ command: "fake", args: [] }, {}, {
+        spawn: () => child,
+        timeoutMs: 40,
+        termination: { graceMs: 20, hardMs: 500 },
+      }),
+      (error) => error.code === "CODEX_AUTH_MISSING" && /timed out/.test(error.message),
+    );
+    assert.equal(child.exited, true);
+    assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
   });
 });

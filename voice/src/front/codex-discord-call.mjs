@@ -342,10 +342,20 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     });
   }
 
+  function closeObserved(input) {
+    // Every event-driven terminal close goes through here: a rejected teardown is logged and
+    // emitted as a typed close error instead of surfacing as an unhandled rejection.
+    return closeInternal(input).catch((error) => {
+      fail(`${codeOf(error)}: ${messageOf(error)}`);
+      events.emit("close-error", { code: codeOf(error), message: messageOf(error) });
+      return snapshot();
+    });
+  }
+
   function attachAppServer(instance) {
     on(instance, "realtime-error", (payload) => {
       void handleLiveError(payload?.error ?? payload).catch((error) => {
-        void closeInternal({ code: codeOf(error), reason: messageOf(error), terminal: true });
+        void closeObserved({ code: codeOf(error), reason: messageOf(error), terminal: true });
       });
     });
     on(instance, "realtime-closed", (payload) => {
@@ -354,9 +364,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     });
     on(instance, "unsafe", (error) => {
       if (state !== "LIVE" && state !== "LIVE_STARTING") return;
-      void closeInternal({ code: codeOf(error), reason: messageOf(error), terminal: true }).catch((closeError) => {
-        events.emit("close-error", { code: codeOf(closeError), message: messageOf(closeError) });
-      });
+      void closeObserved({ code: codeOf(error), reason: messageOf(error), terminal: true });
     });
     on(instance, "exit", (payload) => {
       // During LIVE_STARTING the pending startRealtime promise carries the typed failure; an
