@@ -296,9 +296,9 @@ export class LiveOpenGate {
   }
 
   /**
-   * Settlement gate: called only after `mediaReady` resolved truthy. Stage markers are
-   * prerequisites/diagnostics; they never open the gate on their own. Returns true only when
-   * the five conditions were already present.
+   * Settlement gate: called only after `mediaReady` resolved the literal boolean true. Stage
+   * markers are prerequisites/diagnostics; they never open the gate on their own. Returns true
+   * only when the five conditions were already present.
    */
   confirmMedia() {
     if (this.settled) return this.isOpen;
@@ -1039,8 +1039,9 @@ export class CodexAppServer extends EventEmitter {
    * (or `gate-start`), not the total gate age. Durations are monotonic; `at`/`openedAt`/`now`
    * are wall-clock ISO labels.
    * `pendingStages` contains `media-ready` when all five stage markers are present but
-   * `mediaReady` has not resolved truthy yet. Stage markers are prerequisites only: the gate
-   * settles open only after `mediaReady` confirms readiness, while the deadline stays armed.
+   * `mediaReady` has not resolved the literal boolean true yet. Stage markers are prerequisites
+   * only: the gate settles open only after `mediaReady` confirms readiness, while the deadline
+   * stays armed.
    * `stage` is one of `start-rpc-sent`, `start-ack`, `started`, `sdp-answer`, `peer`,
    * `data-channel`, `media-ready`, or `failed` in the event stream. Returns null before any
    * realtime start.
