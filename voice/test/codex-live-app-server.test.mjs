@@ -1,0 +1,568 @@
+// allow: SIZE_OK - one contract suite for one protocol broker: process isolation, JSON-RPC
+// correlation, the five-condition open gate, the backing-turn guard, and the failure taxonomy are
+// the acceptance matrix of a single unit and share the same fake app-server harness.
+//
+// Contract tests for the Codex Realtime V3 broker (plan Todo 2). Every Codex process is the
+// deterministic fake in test/support; no realtime call, auth file, microphone, or network is
+// touched. The suite proves the acceptance matrix (happy handshake/open/guard release) and the
+// failure matrix (a) wrong thread/version/SDP, (b) unsafe thread/tool/completion, (c) quota
+// classification, (d) SDP timeout + stop + process cleanup).
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { after, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { CodexAppServer, LiveOpenGate } from "../src/adapters/codex-live/app-server.mjs";
+import { LiveError, classifyRealtimeDiagnostic } from "../src/adapters/codex-live/errors.mjs";
+
+const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const FAKE = join(VOICE_ROOT, "test", "support", "fake-codex-app-server.mjs");
+const TEST_TIMEOUTS = Object.freeze({
+  rpcMs: 4_000,
+  sdpMs: 500,
+  settlementMs: 300,
+  interruptMs: 2_000,
+  stopMs: 1_000,
+  shutdownMs: 1_000,
+});
+
+const cleanups = [];
+after(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+function tempDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function harness(overrides = {}) {
+  const root = tempDir("codex-live-app-server-");
+  const codexHome = join(root, "codex-home");
+  mkdirSync(codexHome);
+  const logPath = join(root, "fake-codex.jsonl");
+  return {
+    root,
+    codexHome,
+    logPath,
+    env: {
+      ...process.env,
+      TALK_CODEX_BINARY: FAKE,
+      CODEX_HOME: codexHome,
+      FAKE_CODEX_LOG: logPath,
+      ...overrides,
+    },
+  };
+}
+
+function newApp(fixture, timeouts = {}) {
+  const app = new CodexAppServer({ env: fixture.env, timeouts: { ...TEST_TIMEOUTS, ...timeouts } });
+  cleanups.push(() => app.close());
+  return app;
+}
+
+async function boot(overrides = {}, timeouts = {}) {
+  const fixture = harness(overrides);
+  const app = newApp(fixture, timeouts);
+  const info = await app.start();
+  return { ...fixture, app, info };
+}
+
+async function bootThread(overrides = {}, timeouts = {}) {
+  const context = await boot(overrides, timeouts);
+  const thread = await context.app.startThread();
+  return { ...context, thread };
+}
+
+function entries(logPath, type = null) {
+  if (!existsSync(logPath)) return [];
+  return readFileSync(logPath, "utf8")
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line))
+    .filter((entry) => type === null || entry.type === type);
+}
+
+function clientRequests(logPath, method) {
+  return entries(logPath, "client-request").filter((entry) => entry.method === method);
+}
+
+function serverMessages(logPath, method) {
+  return entries(logPath, "server-message").filter((entry) => entry.message?.method === method);
+}
+
+function withDeadline(promise, ms, label) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const timer = setTimeout(() => rejectPromise(new Error(`timed out waiting for ${label}`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolvePromise(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        rejectPromise(error);
+      },
+    );
+  });
+}
+
+function nextEvent(emitter, event) {
+  return new Promise((resolvePromise) => emitter.once(event, (...args) => resolvePromise(args)));
+}
+
+function nextNotification(app, method) {
+  return new Promise((resolvePromise) => {
+    const handler = (message) => {
+      if (message.method !== method) return;
+      app.off("notification", handler);
+      resolvePromise(message);
+    };
+    app.on("notification", handler);
+  });
+}
+
+async function expectLiveError(promise, code) {
+  const error = await promise.then(() => null, (value) => value);
+  assert.ok(error, `expected a ${code} rejection`);
+  assert.ok(error instanceof LiveError, `expected a LiveError, got ${error?.name ?? typeof error}`);
+  assert.equal(error.code, code, error.message);
+  return error;
+}
+
+function openRealtime(app, overrides = {}) {
+  return app.startRealtime({
+    sdp: "v=0\r\no=susemi-offer\r\n",
+    voice: "cove",
+    prompt: "You are Susemi, speaking live in Korean.",
+    realtimeStartInstructions: "Never execute tools on the backing thread.",
+    mediaReady: async (answer) => {
+      assert.match(answer, /^v=0/);
+      return true;
+    },
+    ...overrides,
+  });
+}
+
+function assertStoppedAndCleaned(app, logPath) {
+  assert.equal(app.closed, true, "broker must close after a failed start");
+  assert.equal(existsSync(app.cwd), false, `private cwd ${app.cwd} must be removed`);
+  assert.ok(clientRequests(logPath, "thread/realtime/stop").length >= 1, "thread/realtime/stop must be sent");
+}
+
+describe("process isolation and handshake", () => {
+  it("spawns a restricted child with an empty private cwd, a stripped environment, and masked stderr", { timeout: 30_000 }, async () => {
+    const secret = "SENTINEL-STDERR-SECRET-7f3a";
+    const fixture = harness({
+      OPENAI_API_KEY: "sk-test-OPENAI-SENTINEL-4f7a9c1e",
+      CODEX_API_KEY: "sk-test-CODEX-SENTINEL-8b2d5e6a",
+      SUSEMI_VOICE_DISCORD_TOKEN: "SENTINEL-DISCORD-TOKEN-1c3f7a9d",
+      FAKE_CODEX_STRICT_ENV: "1",
+      FAKE_CODEX_STRICT_CWD: "1",
+      FAKE_CODEX_STRICT_ARGV: "1",
+      FAKE_CODEX_STDERR_SECRET: secret,
+    });
+    const app = newApp(fixture);
+    const stderrSeen = nextEvent(app, "stderr-line");
+    const info = await app.start();
+    const [stderrLine] = await withDeadline(stderrSeen, 2_000, "masked stderr line");
+
+    assert.equal(info.version, "0.160.0");
+    assert.match(info.userAgent, /codex-cli\/0\.160\.0/);
+    assert.equal(resolve(app.cwd).includes("codex-relay"), false, "the private cwd must not be voice/codex-relay");
+    assert.ok(existsSync(app.cwd), "the private cwd exists while the broker runs");
+    assert.ok(stderrLine.includes("[redacted]"), `stderr must be masked: ${stderrLine}`);
+    assert.ok(!stderrLine.includes(secret), "the stderr secret must never survive masking");
+
+    const [boot] = entries(fixture.logPath, "boot");
+    assert.deepEqual(boot.envProbe, { openaiApiKey: false, codexApiKey: false, discordToken: false, codexHome: fixture.codexHome });
+    assert.deepEqual(boot.cwdEntries, []);
+    const [initialize] = clientRequests(fixture.logPath, "initialize");
+    assert.equal(initialize.params.capabilities.experimentalApi, true);
+    assert.equal(initialize.params.clientInfo.name, "susemi-voice-discord");
+
+    await app.close();
+    assert.equal(existsSync(app.cwd), false, "close removes the private cwd");
+  });
+
+  it("rejects a codex userAgent older than 0.160.0 with LIVE_UNSUPPORTED after sending initialized", { timeout: 20_000 }, async () => {
+    const fixture = harness({ FAKE_CODEX_USER_AGENT: "codex-cli/0.154.0" });
+    const app = newApp(fixture);
+    await expectLiveError(app.start(), "LIVE_UNSUPPORTED");
+    assert.equal(app.closed, true);
+    assert.equal(app.exited, true);
+  });
+
+  it("sends the initialized notification before the first thread request", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_REQUIRE_INITIALIZED: "1" });
+    assert.equal(context.thread.threadId, "thread-1");
+    assert.ok(clientRequests(context.logPath, "initialized").length >= 1);
+  });
+
+  it("maps a missing codex binary to LIVE_UNAVAILABLE", { timeout: 20_000 }, async () => {
+    const fixture = harness({ TALK_CODEX_BINARY: join(tempDir("codex-live-missing-"), "absent.mjs") });
+    const app = newApp(fixture);
+    await expectLiveError(app.start(), "LIVE_UNAVAILABLE");
+  });
+
+  it("ignores non-JSON stdout noise and still completes the handshake", { timeout: 20_000 }, async () => {
+    const context = await boot({ FAKE_CODEX_NOISE: "1" });
+    assert.equal(context.info.version, "0.160.0");
+    assert.ok(entries(context.logPath, "server-message").length >= 1);
+  });
+});
+
+describe("restricted thread start", () => {
+  it("starts an ephemeral read-only network-less thread with dynamic tools disabled", { timeout: 20_000 }, async () => {
+    const context = await bootThread();
+    assert.equal(context.thread.threadId, "thread-1");
+    assert.equal(context.thread.ephemeral, true);
+    assert.equal(context.thread.approvalPolicy, "never");
+    assert.deepEqual(context.thread.sandbox, { type: "readOnly", networkAccess: false });
+
+    const [params] = clientRequests(context.logPath, "thread/start");
+    assert.equal(params.params.cwd, context.app.cwd);
+    assert.equal(params.params.ephemeral, true);
+    assert.deepEqual(params.params.environments, []);
+    assert.equal(params.params.sandbox, "read-only");
+    assert.equal(params.params.approvalPolicy, "never");
+    assert.deepEqual(params.params.dynamicTools, []);
+  });
+
+  const unsafeModes = ["workspace-write", "network", "no-ephemeral", "on-request", "cwd-mismatch", "empty-thread-id"];
+  for (const mode of unsafeModes) {
+    it(`refuses a thread that violates the restriction (${mode}) with LIVE_UNSAFE and exits`, { timeout: 20_000 }, async () => {
+      const fixture = harness({ FAKE_CODEX_THREAD_MODE: mode });
+      const app = newApp(fixture);
+      await app.start();
+      await expectLiveError(app.startThread(), "LIVE_UNSAFE");
+      assert.equal(app.closed, true);
+      assert.equal(existsSync(app.cwd), false);
+      assert.equal(clientRequests(fixture.logPath, "thread/start").length, 1);
+    });
+  }
+});
+
+describe("realtime V3 start and five-condition open gate", () => {
+  it("sends V3 client-managed handoff parameters bound to the restricted thread", { timeout: 20_000 }, async () => {
+    const context = await bootThread();
+    const opened = await openRealtime(context.app, { model: "gpt-live-1-codex" });
+    assert.equal(opened.threadId, "thread-1");
+    assert.equal(opened.version, "v3");
+    assert.match(opened.answerSdp, /^v=0/);
+
+    const [params] = clientRequests(context.logPath, "thread/realtime/start");
+    assert.equal(params.params.threadId, "thread-1");
+    assert.equal(params.params.version, "v3");
+    assert.equal(params.params.outputModality, "audio");
+    assert.deepEqual(params.params.transport, { type: "webrtc", sdp: "v=0\r\no=susemi-offer\r\n" });
+    assert.equal(params.params.clientManagedHandoffs, true);
+    assert.equal(params.params.delegationAckFiller, false);
+    assert.equal(params.params.includeStartupContext, false);
+    assert.equal(params.params.flushTranscriptTailOnSessionEnd, false);
+    assert.equal(params.params.voice, "cove");
+    assert.equal(params.params.prompt, "You are Susemi, speaking live in Korean.");
+    assert.equal(params.params.realtimeStartInstructions, "Never execute tools on the backing thread.");
+    assert.equal(params.params.model, "gpt-live-1-codex");
+  });
+
+  it("opens when the server notifications arrive before the start acknowledgement", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_REALTIME_ORDER: "before" });
+    const opened = await openRealtime(context.app);
+    assert.match(opened.answerSdp, /^v=0/);
+  });
+
+  it("blocks a started/sdp pair for another thread and cleans up with LIVE_TIMEOUT", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_REALTIME_MODE: "wrong-thread" });
+    await expectLiveError(openRealtime(context.app), "LIVE_TIMEOUT");
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("blocks a started notification with a non-V3 version and cleans up with LIVE_UNSUPPORTED", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_REALTIME_MODE: "wrong-version" });
+    await expectLiveError(openRealtime(context.app), "LIVE_UNSUPPORTED");
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("blocks a start without an SDP answer and cleans up with LIVE_TIMEOUT", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_REALTIME_MODE: "no-sdp" }, { sdpMs: 150 });
+    await expectLiveError(openRealtime(context.app), "LIVE_TIMEOUT");
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("blocks a second SDP answer with LIVE_UNSAFE", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_REALTIME_MODE: "double-sdp" });
+    await expectLiveError(openRealtime(context.app, { mediaReady: () => new Promise(() => {}) }), "LIVE_UNSAFE");
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("blocks a realtime session closed before the answer with LIVE_START_FAILED", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_REALTIME_MODE: "closed" });
+    await expectLiveError(openRealtime(context.app), "LIVE_START_FAILED");
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("refuses media that reports the peer or data channel did not open", { timeout: 20_000 }, async () => {
+    const context = await bootThread();
+    const error = await expectLiveError(openRealtime(context.app, { mediaReady: async () => false }), "LIVE_START_FAILED");
+    assert.match(error.message, /data channel|peer/i);
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("times out media negotiation that never settles with LIVE_TIMEOUT", { timeout: 20_000 }, async () => {
+    const context = await bootThread({}, { sdpMs: 150 });
+    await expectLiveError(openRealtime(context.app, { mediaReady: () => new Promise(() => {}) }), "LIVE_TIMEOUT");
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("propagates a media negotiation rejection as LIVE_START_FAILED", { timeout: 20_000 }, async () => {
+    const context = await bootThread();
+    const error = await expectLiveError(openRealtime(context.app, {
+      mediaReady: async () => {
+        throw new Error("ICE failed");
+      },
+    }), "LIVE_START_FAILED");
+    assert.match(error.message, /ICE failed/);
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("requires a media gate so conditions four and five are never skipped", { timeout: 20_000 }, async () => {
+    const context = await bootThread();
+    await assert.rejects(openRealtime(context.app, { mediaReady: undefined }), TypeError);
+  });
+
+  it("stops realtime and removes the private cwd on an explicit close", { timeout: 20_000 }, async () => {
+    const context = await bootThread();
+    await openRealtime(context.app);
+    const cwd = context.app.cwd;
+    await context.app.close();
+    assert.equal(existsSync(cwd), false);
+    assert.equal(context.app.closed, true);
+    assert.equal(clientRequests(context.logPath, "thread/realtime/stop").length, 1);
+    assert.equal(context.app.exited, true);
+  });
+});
+
+describe("open gate state machine", () => {
+  const threadId = "thread-gate";
+  const conditions = ["start-ack", "started", "sdp", "peer", "data-channel"];
+
+  function eventFor(type) {
+    if (type === "started") return { type, threadId, version: "v3" };
+    if (type === "sdp") return { type, threadId, sdp: "v=0\r\nanswer" };
+    return { type };
+  }
+
+  function permutations(items) {
+    if (items.length <= 1) return [items];
+    return items.flatMap((item, index) => permutations([...items.slice(0, index), ...items.slice(index + 1)]).map((rest) => [item, ...rest]));
+  }
+
+  it("opens for all 120 arrival orders of the five conditions", () => {
+    const orders = permutations(conditions);
+    assert.equal(orders.length, 120);
+    for (const order of orders) {
+      const gate = new LiveOpenGate({ threadId });
+      for (const type of order) gate.observe(eventFor(type));
+      assert.equal(gate.isOpen, true, order.join(" > "));
+      gate.dispose();
+    }
+  });
+
+  it("stays closed for every subset that is missing at least one condition", () => {
+    for (let mask = 0; mask < 2 ** conditions.length - 1; mask += 1) {
+      const gate = new LiveOpenGate({ threadId });
+      const present = conditions.filter((condition, index) => (mask & (1 << index)) !== 0);
+      for (const type of present) gate.observe(eventFor(type));
+      assert.equal(gate.isOpen, false, present.join(" > ") || "empty");
+      assert.equal(gate.error, null, "an incomplete gate is not a failure until a deadline or a bad signal");
+      gate.dispose();
+    }
+  });
+
+  it("seals on a non-V3 started notification after any valid prefix", () => {
+    for (const order of permutations(conditions)) {
+      for (let cut = 0; cut < conditions.length; cut += 1) {
+        const gate = new LiveOpenGate({ threadId });
+        for (const type of order.slice(0, cut)) gate.observe(eventFor(type));
+        gate.observe({ type: "started", threadId, version: "v2" });
+        assert.equal(gate.isOpen, false);
+        assert.equal(gate.error?.code, "LIVE_UNSUPPORTED");
+        gate.dispose();
+      }
+    }
+  });
+
+  it("ignores another thread's SDP and seals a duplicate answer", () => {
+    const ignored = new LiveOpenGate({ threadId });
+    ignored.observe(eventFor("start-ack"));
+    ignored.observe(eventFor("started"));
+    ignored.observe({ type: "sdp", threadId: "other-thread", sdp: "v=0\r\nother" });
+    ignored.observe(eventFor("peer"));
+    ignored.observe(eventFor("data-channel"));
+    assert.equal(ignored.isOpen, false);
+    assert.equal(ignored.error, null);
+    ignored.dispose();
+
+    const duplicate = new LiveOpenGate({ threadId });
+    duplicate.observe(eventFor("sdp"));
+    duplicate.observe(eventFor("sdp"));
+    assert.equal(duplicate.isOpen, false);
+    assert.equal(duplicate.error?.code, "LIVE_UNSAFE");
+  });
+});
+
+describe("backing-thread execution guard", () => {
+  it("interrupts a backing turn exactly once and releases the body after interrupted settlement", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_BACKING_MODE: "interrupt" });
+    await openRealtime(context.app);
+    const settlement = await withDeadline(context.app.confirmBackingGuard(), 2_000, "guard settlement");
+    assert.deepEqual(settlement, { threadId: "thread-1", turnId: "turn-1", status: "interrupted", items: 0 });
+
+    const interrupts = clientRequests(context.logPath, "turn/interrupt");
+    assert.equal(interrupts.length, 1);
+    assert.deepEqual(interrupts[0].params, { threadId: "thread-1", turnId: "turn-1" });
+  });
+
+  it("buffers backing-turn notifications that arrive before thread.id is known", { timeout: 20_000 }, async () => {
+    const fixture = harness({ FAKE_CODEX_EARLY_TURN: "1", FAKE_CODEX_BACKING_MODE: "interrupt" });
+    const app = newApp(fixture);
+    await app.start();
+    await app.startThread();
+    const settlement = await withDeadline(app.confirmBackingGuard(), 2_000, "early-turn settlement");
+    assert.equal(settlement.turnId, "turn-1");
+    assert.equal(clientRequests(fixture.logPath, "turn/interrupt").length, 1);
+  });
+
+  it("keeps a duplicated turn/started to a single interrupt", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_BACKING_MODE: "duplicate" });
+    await openRealtime(context.app);
+    await withDeadline(context.app.confirmBackingGuard(), 2_000, "guard settlement");
+    await context.app.stopRealtime();
+    assert.equal(clientRequests(context.logPath, "turn/interrupt").length, 1);
+  });
+
+  it("rejects a backing turn that completed instead of interrupted with LIVE_UNSAFE", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_BACKING_MODE: "complete" });
+    await openRealtime(context.app);
+    const error = await expectLiveError(context.app.confirmBackingGuard(), "LIVE_UNSAFE");
+    assert.match(error.message, /ended completed/);
+    assert.equal(context.app.unsafeError?.code, "LIVE_UNSAFE");
+  });
+
+  it("rejects a backing turn that never settles within the budget with LIVE_UNSAFE, not LIVE_TIMEOUT", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_BACKING_MODE: "never" }, { settlementMs: 120 });
+    await openRealtime(context.app);
+    await expectLiveError(context.app.confirmBackingGuard(), "LIVE_UNSAFE");
+    assert.equal(clientRequests(context.logPath, "turn/interrupt").length, 1);
+  });
+
+  it("tombstones a reversed terminal callback and sends no interrupt", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_BACKING_MODE: "reversed" });
+    await openRealtime(context.app);
+    const settlement = await withDeadline(context.app.confirmBackingGuard(), 2_000, "guard settlement");
+    assert.equal(settlement.status, "interrupted");
+    assert.equal(clientRequests(context.logPath, "turn/interrupt").length, 0);
+  });
+
+  it("interrupts a tool item and marks the call unsafe", { timeout: 20_000 }, async () => {
+    const fixture = harness({ FAKE_CODEX_BACKING_MODE: "tool-item" });
+    const app = newApp(fixture);
+    await app.start();
+    await app.startThread();
+    const unsafeEvent = nextEvent(app, "unsafe");
+    await openRealtime(app);
+    const [error] = await withDeadline(unsafeEvent, 2_000, "unsafe event");
+    assert.equal(error.code, "LIVE_UNSAFE");
+    assert.match(error.message, /commandExecution/);
+    await app.stopRealtime();
+    assert.equal(clientRequests(fixture.logPath, "turn/interrupt").length, 1);
+  });
+
+  it("declines an execution approval request and marks the call unsafe", { timeout: 20_000 }, async () => {
+    const fixture = harness({ FAKE_CODEX_BACKING_MODE: "approval-request" });
+    const app = newApp(fixture);
+    await app.start();
+    await app.startThread();
+    const unsafeEvent = nextEvent(app, "unsafe");
+    const declineRecorded = nextNotification(app, "fake/decline-recorded");
+    await openRealtime(app);
+    const [error] = await withDeadline(unsafeEvent, 2_000, "unsafe event");
+    assert.equal(error.code, "LIVE_UNSAFE");
+    assert.match(error.message, /requestApproval/);
+    await withDeadline(declineRecorded, 2_000, "decline recorded by the fake");
+
+    const [response] = entries(fixture.logPath, "client-response").filter((entry) => entry.id === 900);
+    assert.deepEqual(response.result, { decision: "decline" });
+  });
+
+  it("rejects an execution attempt with an empty turn id without sending an empty interrupt", { timeout: 20_000 }, async () => {
+    const fixture = harness({ FAKE_CODEX_BACKING_MODE: "empty-turn-id" });
+    const app = newApp(fixture);
+    await app.start();
+    await app.startThread();
+    const unsafeEvent = nextEvent(app, "unsafe");
+    await openRealtime(app);
+    const [error] = await withDeadline(unsafeEvent, 2_000, "unsafe event");
+    assert.equal(error.code, "LIVE_UNSAFE");
+    await app.stopRealtime();
+    assert.equal(clientRequests(fixture.logPath, "turn/interrupt").length, 0);
+  });
+
+  it("does not fabricate safety when no backing turn is observed", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_BACKING_MODE: "none" }, { settlementMs: 120 });
+    await openRealtime(context.app);
+    const error = await expectLiveError(context.app.confirmBackingGuard(), "LIVE_UNSAFE");
+    assert.match(error.message, /unproven|no backing turn/);
+  });
+
+  it("rejects guard waiters with LIVE_UNAVAILABLE when the process crashes", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_BACKING_MODE: "never", FAKE_CODEX_REALTIME_MODE: "exit-after-open" }, {
+      settlementMs: 2_000,
+      sdpMs: 1_000,
+    });
+    await openRealtime(context.app);
+    await expectLiveError(context.app.confirmBackingGuard(), "LIVE_UNAVAILABLE");
+  });
+});
+
+describe("failure classification", () => {
+  it("classifies only trusted Live diagnostics as a quota", () => {
+    assert.equal(classifyRealtimeDiagnostic("You've hit your usage limit for ChatGPT Pro realtime voice."), "LIVE_SIN_QUOTA");
+    assert.equal(classifyRealtimeDiagnostic("Realtime voice usage limit reached for your plan."), "LIVE_SIN_QUOTA");
+    assert.equal(classifyRealtimeDiagnostic("upstream returned HTTP 429 Too Many Requests"), null);
+    assert.equal(classifyRealtimeDiagnostic("HTTP 429: You've hit your usage limit for realtime voice."), null);
+    assert.equal(classifyRealtimeDiagnostic("403 Forbidden"), null);
+    assert.equal(classifyRealtimeDiagnostic("사용량 한도가 끝났어요"), null);
+    assert.equal(classifyRealtimeDiagnostic("unknown field `clientManagedHandoffs`"), "LIVE_UNSUPPORTED");
+    assert.equal(classifyRealtimeDiagnostic(undefined), null);
+  });
+
+  it("maps a realtime start quota error to LIVE_SIN_QUOTA and cleans up", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_REALTIME_MODE: "quota-error" });
+    const error = await expectLiveError(openRealtime(context.app), "LIVE_SIN_QUOTA");
+    assert.match(error.message, /usage limit/);
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("does not treat a generic HTTP 429 as a quota", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_REALTIME_MODE: "generic-error" });
+    await expectLiveError(openRealtime(context.app), "LIVE_START_FAILED");
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("classifies a post-open realtime error without tearing the call down", { timeout: 20_000 }, async () => {
+    const fixture = harness({ FAKE_CODEX_REALTIME_MODE: "error-after-open" });
+    const app = newApp(fixture);
+    await app.start();
+    await app.startThread();
+    const errorEvent = nextEvent(app, "realtime-error");
+    await openRealtime(app);
+    const [{ error }] = await withDeadline(errorEvent, 2_000, "realtime error");
+    assert.equal(error.code, "LIVE_SIN_QUOTA");
+    assert.equal(app.unsafeError, null);
+    assert.equal(app.closed, false);
+  });
+});
