@@ -1,0 +1,253 @@
+// Contract tests for the Codex Realtime V3 pre-flight gate (plan Todo 1). Every Codex CLI call goes
+// to a generated fake, so the gate's ordering, typed errors, and redaction are exercised without
+// touching the owner's login, auth.json, or a realtime call. The happy fixture still smoke-tests the
+// real isolated aiortc venv and skips only when that venv is not provisioned.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { after, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const PREFLIGHT = join(VOICE_ROOT, "src", "adapters", "codex-live", "preflight.mjs");
+const VENV_PYTHON = process.platform === "win32"
+  ? join(VOICE_ROOT, ".venv-webrtc", "Scripts", "python.exe")
+  : join(VOICE_ROOT, ".venv-webrtc", "bin", "python");
+const ACCESS_TOKEN = "SENTINEL-ACCESS-TOKEN-4f7a9c1e";
+const REFRESH_TOKEN = "SENTINEL-REFRESH-TOKEN-8b2d5e6a";
+const ID_TOKEN = "SENTINEL-ID-TOKEN-1c3f7a9d";
+
+const FAKE_CODEX_SOURCE = `
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+const args = process.argv.slice(2);
+const version = process.env.FAKE_CODEX_VERSION ?? "0.160.0";
+const planType = process.env.FAKE_PLAN_TYPE ?? "pro";
+
+function realtimeSchema() {
+  const mode = process.env.FAKE_SCHEMA_MODE ?? "v3";
+  const properties = {
+    threadId: { type: "string" },
+    outputModality: { $ref: "#/definitions/RealtimeOutputModality" },
+    version: { anyOf: [{ $ref: "#/definitions/RealtimeConversationVersion" }, { type: "null" }] },
+    transport: { anyOf: [{ $ref: "#/definitions/ThreadRealtimeStartTransport" }, { type: "null" }] },
+  };
+  if (mode !== "no-v3") {
+    properties.clientManagedHandoffs = { type: ["boolean", "null"] };
+    properties.delegationAckFiller = { type: ["boolean", "null"] };
+  }
+  return {
+    definitions: {
+      RealtimeConversationVersion: { enum: mode === "no-v3" ? ["v1", "v2"] : ["v1", "v2", "v3"], type: "string" },
+      RealtimeOutputModality: { enum: ["text", "audio"], type: "string" },
+      ThreadRealtimeStartTransport: {
+        oneOf: [
+          { properties: { type: { enum: ["websocket"], type: "string" } }, required: ["type"], type: "object" },
+          {
+            properties: { sdp: { type: "string" }, type: { enum: ["webrtc"], type: "string" } },
+            required: ["sdp", "type"],
+            type: "object",
+          },
+        ],
+      },
+    },
+    properties,
+    required: ["outputModality", "threadId"],
+    type: "object",
+  };
+}
+
+if (args[0] === "--version") {
+  console.log("codex-cli " + version);
+  process.exit(0);
+}
+if (args[0] === "features" && args[1] === "list") {
+  console.log("realtime_conversation stable true");
+  process.exit(0);
+}
+if (args[0] === "login" && args[1] === "status") {
+  if (process.env.FAKE_LOGIN === "missing") {
+    console.log("Not logged in");
+    process.exit(1);
+  }
+  console.log("Logged in using ChatGPT");
+  process.exit(0);
+}
+if (args[0] === "app-server" && args.includes("generate-json-schema")) {
+  if (!args.includes("--experimental")) {
+    console.error("fake codex: generate-json-schema requires --experimental");
+    process.exit(3);
+  }
+  const out = args[args.indexOf("--out") + 1];
+  mkdirSync(join(out, "v2"), { recursive: true });
+  writeFileSync(join(out, "v2", "ThreadRealtimeStartParams.json"), JSON.stringify(realtimeSchema(), null, 2));
+  process.exit(0);
+}
+if (args[0] === "app-server" && args.includes("--listen")) {
+  createInterface({ input: process.stdin }).on("line", (line) => {
+    const message = JSON.parse(line);
+    let reply = null;
+    if (message.method === "initialize") {
+      reply = {
+        id: message.id,
+        result: {
+          codexHome: process.env.CODEX_HOME ?? "",
+          platformFamily: "windows",
+          platformOs: "windows",
+          userAgent: "codex-cli/" + version,
+        },
+      };
+    } else if (message.method === "account/read") {
+      reply = {
+        id: message.id,
+        result: { account: { type: "chatgpt", email: null, planType }, requiresOpenaiAuth: true },
+      };
+    }
+    if (reply) process.stdout.write(JSON.stringify(reply) + "\\n");
+  });
+  process.stdin.on("end", () => process.exit(0));
+} else if (!["--version", "features", "login"].includes(args[0])) {
+  console.error("fake codex: unhandled " + args.join(" "));
+  process.exit(9);
+}
+`;
+
+const cleanups = [];
+after(() => {
+  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+});
+
+function tempDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function authHome(root) {
+  const home = join(root, "codex-home");
+  mkdirSync(home);
+  writeFileSync(join(home, "auth.json"), JSON.stringify({
+    tokens: { access_token: ACCESS_TOKEN, refresh_token: REFRESH_TOKEN, id_token: ID_TOKEN },
+    last_refresh: "2026-11-27T00:00:00Z",
+  }));
+  return home;
+}
+
+function fixture(env = {}) {
+  const root = tempDir("codex-preflight-fixture-");
+  const fakePath = join(root, "fake-codex.mjs");
+  writeFileSync(fakePath, FAKE_CODEX_SOURCE);
+  return {
+    env: { TALK_CODEX_BINARY: fakePath, CODEX_HOME: authHome(root), ...env },
+    fakePath,
+    root,
+  };
+}
+
+function runPreflight(env) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, [PREFLIGHT, "--json"], {
+      env: { ...process.env, ...env },
+      shell: false,
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("error", rejectPromise);
+    child.on("close", (code) => resolvePromise({ code, stdout, stderr }));
+  });
+}
+
+function parseJson(run) {
+  try {
+    return JSON.parse(run.stdout);
+  } catch {
+    assert.fail(`preflight stdout is not JSON\nstdout: ${run.stdout}\nstderr: ${run.stderr}`);
+  }
+}
+
+function assertNoTokenLeak(run) {
+  for (const [name, value] of Object.entries({ ACCESS_TOKEN, REFRESH_TOKEN, ID_TOKEN })) {
+    assert.ok(!run.stdout.includes(value), `${name} leaked to stdout`);
+    assert.ok(!run.stderr.includes(value), `${name} leaked to stderr`);
+  }
+}
+
+function assertError(run, code) {
+  assert.equal(run.code, 1, `expected exit 1, stderr: ${run.stderr}`);
+  const body = parseJson(run);
+  assert.equal(body.ok, false);
+  assert.equal(body.error.code, code);
+  assertNoTokenLeak(run);
+  return body;
+}
+
+describe("codex realtime V3 preflight", () => {
+  it("rejects a codex older than 0.160.0 with CODEX_UNSUPPORTED_VERSION", { timeout: 60_000 }, async () => {
+    const fake = fixture({ FAKE_CODEX_VERSION: "0.154.0" });
+    assertError(await runPreflight(fake.env), "CODEX_UNSUPPORTED_VERSION");
+  });
+
+  it("rejects an empty CODEX_HOME with CODEX_AUTH_MISSING", { timeout: 60_000 }, async () => {
+    const fake = fixture();
+    const home = join(tempDir("codex-preflight-empty-"), "empty-home");
+    mkdirSync(home);
+    assertError(await runPreflight({ ...fake.env, CODEX_HOME: home }), "CODEX_AUTH_MISSING");
+  });
+
+  it("rejects a login status without ChatGPT with CODEX_AUTH_MISSING", { timeout: 60_000 }, async () => {
+    const fake = fixture({ FAKE_LOGIN: "missing" });
+    assertError(await runPreflight(fake.env), "CODEX_AUTH_MISSING");
+  });
+
+  it("rejects a plus plan with CODEX_PLAN_NOT_PRO", { timeout: 60_000 }, async () => {
+    const fake = fixture({ FAKE_PLAN_TYPE: "plus" });
+    assertError(await runPreflight(fake.env), "CODEX_PLAN_NOT_PRO");
+  });
+
+  it("rejects a schema without realtime V3 fields with CODEX_UNSUPPORTED_VERSION", { timeout: 60_000 }, async () => {
+    const fake = fixture({ FAKE_SCHEMA_MODE: "no-v3" });
+    assertError(await runPreflight(fake.env), "CODEX_UNSUPPORTED_VERSION");
+  });
+
+  it("rejects a missing TALK_CODEX_BINARY file with CODEX_CLI_MISSING", { timeout: 60_000 }, async () => {
+    const fake = fixture();
+    const missing = join(tempDir("codex-preflight-missing-"), "no-codex.exe");
+    assertError(await runPreflight({ ...fake.env, TALK_CODEX_BINARY: missing }), "CODEX_CLI_MISSING");
+  });
+
+  it("reports a pro account, V3 schema, aiortc, and redacted tokens", {
+    timeout: 120_000,
+    skip: existsSync(VENV_PYTHON) ? false : "voice/.venv-webrtc is not provisioned",
+  }, async () => {
+    const fake = fixture();
+    const tempRoot = tempDir("codex-preflight-temp-");
+    const run = await runPreflight({ ...fake.env, TMP: tempRoot, TEMP: tempRoot, TMPDIR: tempRoot });
+    assert.equal(run.code, 0, `stderr: ${run.stderr}`);
+    const body = parseJson(run);
+    assert.equal(body.ok, true);
+    assert.equal(body.codexVersion, "0.160.0");
+    assert.equal(body.codexBinary.source, "TALK_CODEX_BINARY");
+    assert.equal(body.authMode, "chatgpt");
+    assert.equal(body.planType, "pro");
+    assert.equal(body.loginStatus, "Logged in using ChatGPT");
+    assert.equal(body.realtimeV3Supported, true);
+    assert.equal(body.clientManagedHandoffsSupported, true);
+    assert.equal(body.delegationAckFillerSupported, true);
+    assert.equal(body.webrtcTransportSupported, true);
+    assert.equal(body.aiortcReady, true);
+    assert.equal(body.tokensRedacted, true);
+    assert.equal(body.schemaProbe.experimentalFlagRequired, true);
+    assert.match(body.webrtc.packages.aiortc, /^\d+\.\d+\.\d+/);
+    assert.equal(readdirSync(tempRoot).filter((name) => name.startsWith("codex-live-preflight-")).length, 0);
+    assertNoTokenLeak(run);
+  });
+});

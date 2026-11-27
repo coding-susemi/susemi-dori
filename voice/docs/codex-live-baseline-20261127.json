@@ -1,0 +1,49 @@
+{
+  "ok": true,
+  "generatedAt": "2026-11-27T12:16:53.387Z",
+  "codexVersion": "0.160.0",
+  "codexBinary": {
+    "source": "PATH",
+    "path": "C:\\Users\\USER\\AppData\\Roaming\\npm\\codex.cmd",
+    "target": "C:\\Users\\USER\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js"
+  },
+  "codexHome": "C:/Users/USER/.codex",
+  "authMode": "chatgpt",
+  "planType": "pro",
+  "loginStatus": "Logged in using ChatGPT",
+  "realtimeConversation": {
+    "status": "stable",
+    "enabled": true
+  },
+  "schema": {
+    "versionV3": true,
+    "clientManagedHandoffs": true,
+    "delegationAckFiller": true,
+    "webrtcTransport": true,
+    "threadIdRequired": true,
+    "outputModalityRequired": true
+  },
+  "schemaProbe": {
+    "command": "codex app-server generate-json-schema --experimental --out <tmp>",
+    "experimentalFlagRequired": true,
+    "note": "Without --experimental, codex-cli 0.160.0 omits clientManagedHandoffs, delegationAckFiller, and ThreadRealtimeStartParams."
+  },
+  "realtimeV3Supported": true,
+  "clientManagedHandoffsSupported": true,
+  "delegationAckFillerSupported": true,
+  "webrtcTransportSupported": true,
+  "aiortcReady": true,
+  "webrtc": {
+    "python": "C:\\Users\\USER\\orca\\projects\\susemi-dori-wt\\voice-reconstruction-20261112\\voice\\.venv-webrtc\\Scripts\\python.exe",
+    "packages": {
+      "aiortc": "1.17.0",
+      "av": "19.0.2",
+      "numpy": "2.5.5"
+    }
+  },
+  "limits": {
+    "realtimeCallStarted": false,
+    "realtimeAvailabilityObservedIn": "F3 live call"
+  },
+  "tokensRedacted": true
+}
