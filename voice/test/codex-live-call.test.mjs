@@ -216,7 +216,27 @@ function fakeAppServer({ guard, guardAbsent = false, startRealtime } = {}) {
             : marker;
         return emitStage(stage, options.onStage) !== false;
       };
-      await options.mediaReady("answer-sdp", reportStage);
+      const ready = await options.mediaReady("answer-sdp", reportStage);
+      if (ready !== true) {
+        // The new broker gate settles open only on a successful mediaReady; stage markers
+        // alone never open the call.
+        const last = calls.lastStageSnapshot;
+        const failedSnapshot = {
+          ...last,
+          state: "failed",
+          error: { code: "LIVE_START_FAILED", message: "WebRTC peer or oai-events data channel did not open" },
+        };
+        calls.lastStageSnapshot = failedSnapshot;
+        bus.emit("realtime-stage", { stage: "failed", snapshot: failedSnapshot });
+        options.onStage?.({ stage: "failed", snapshot: failedSnapshot });
+        throw new LiveError("LIVE_START_FAILED", "WebRTC peer or oai-events data channel did not open", {
+          stageSnapshot: failedSnapshot,
+          lastCompletedStage: failedSnapshot.lastCompletedStage ?? null,
+          pendingStage: failedSnapshot.pendingStage ?? null,
+          pendingStages: failedSnapshot.pendingStages ?? [],
+          stages: failedSnapshot.stages,
+        });
+      }
       return {
         answerSdp: "answer-sdp",
         threadId: "thread-1",
@@ -455,7 +475,7 @@ describe("Korean realtime call lifecycle", () => {
     assert.equal(h.calls.run, 0);
   });
 
-  it("does not mark peer when setAnswer succeeds but waitForConnected stalls", async () => {
+  it("stays LIVE_STARTING and never marks peer while waitForConnected is pending", async () => {
     const teardown = {
       stopAttempted: true,
       stopAcknowledged: true,
@@ -464,8 +484,16 @@ describe("Korean realtime call lifecycle", () => {
       cwdRemoved: true,
     };
     const reported = [];
+    let enterWait;
+    const entered = new Promise((resolve) => {
+      enterWait = resolve;
+    });
+    let failGate;
     const h = harness({
-      rtcWaitForConnected: () => new Promise(() => {}),
+      rtcWaitForConnected: (options) => {
+        enterWait(options);
+        return new Promise(() => {});
+      },
       startRealtime: async (options, fake) => {
         fake.emitStage("start-rpc-sent", options.onStage);
         fake.emitStage("start-ack", options.onStage);
@@ -475,42 +503,49 @@ describe("Korean realtime call lifecycle", () => {
           reported.push(marker);
           return true;
         }));
-        media.catch(() => {}); // the media wait stays pending by design on an ICE stall
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        const failedSnapshot = {
-          ...fake.calls.lastStageSnapshot,
-          state: "failed",
-          now: new Date(fake.openedAt + 45_000).toISOString(),
-          elapsedMs: 45_000,
-          lastCompletedStage: "sdp-answer",
-          pendingStage: "peer",
-          pendingStages: ["peer", "data-channel"],
-          pendingElapsedMs: 45_000,
-          error: { code: "LIVE_TIMEOUT", message: "ICE stall: peer never connected" },
-        };
-        fake.calls.lastStageSnapshot = failedSnapshot;
-        fake.emit("realtime-stage", { stage: "failed", snapshot: failedSnapshot });
-        options.onStage?.({ stage: "failed", snapshot: failedSnapshot });
-        throw new LiveError(
-          "LIVE_TIMEOUT",
-          "thread/realtime/start: gate did not open within 45000ms; last completed stage=sdp-answer; pending stage=peer; teardown=stop:acked,child:exited,cwd:removed",
-          {
-            stageSnapshot: failedSnapshot,
-            lastCompletedStage: "sdp-answer",
-            pendingStage: "peer",
-            pendingStages: ["peer", "data-channel"],
-            stages: failedSnapshot.stages,
-            teardown,
-          },
-        );
+        media.catch(() => {}); // mediaReady stays pending until the peer/channel confirmation
+        return new Promise((_resolve, reject) => {
+          failGate = () => {
+            const last = fake.calls.lastStageSnapshot;
+            const failedSnapshot = {
+              ...last,
+              state: "failed",
+              now: new Date(fake.openedAt + 45_000).toISOString(),
+              elapsedMs: 45_000,
+              error: { code: "LIVE_TIMEOUT", message: "gate did not open: mediaReady is still pending" },
+            };
+            fake.calls.lastStageSnapshot = failedSnapshot;
+            fake.emit("realtime-stage", { stage: "failed", snapshot: failedSnapshot });
+            options.onStage?.({ stage: "failed", snapshot: failedSnapshot });
+            reject(new LiveError(
+              "LIVE_TIMEOUT",
+              `thread/realtime/start: gate did not open; last completed stage=${failedSnapshot.lastCompletedStage}; pending stage=${failedSnapshot.pendingStage}; teardown=stop:acked,child:exited,cwd:removed`,
+              {
+                stageSnapshot: failedSnapshot,
+                lastCompletedStage: failedSnapshot.lastCompletedStage,
+                pendingStage: failedSnapshot.pendingStage,
+                pendingStages: failedSnapshot.pendingStages,
+                stages: failedSnapshot.stages,
+                teardown,
+              },
+            ));
+          };
+        });
       },
     });
-    const summary = await h.call.start();
+    const startPromise = h.call.start();
+    await entered;
+    assert.equal(h.call.state, "LIVE_STARTING");
+    assert.equal(h.app.calls.lastStageSnapshot.lastCompletedStage, "sdp-answer");
+    assert.equal(h.app.calls.lastStageSnapshot.pendingStage, "peer");
+    assert.deepEqual(h.app.calls.lastStageSnapshot.pendingStages, ["peer", "data-channel"]);
+    assert.deepEqual(reported, [], "no peer/data-channel marker before waitForConnected resolves");
+    failGate();
+    const summary = await startPromise;
     assert.equal(summary.state, "CLOSED");
     assert.equal(summary.code, "LIVE_TIMEOUT");
     assert.equal(h.rtc.calls.setAnswer.length, 1);
     assert.equal(h.rtc.calls.waitForConnected, 1);
-    assert.deepEqual(reported, [], "no peer/data-channel marker before waitForConnected resolves");
     assert.notEqual(summary.stopReason.detail.lastCompletedStage, "peer");
     assert.equal(summary.stopReason.detail.lastCompletedStage, "sdp-answer");
     assert.equal(summary.stopReason.detail.pendingStage, "peer");
@@ -521,6 +556,19 @@ describe("Korean realtime call lifecycle", () => {
       .map((message) => /stage=([^ ]+)/u.exec(message)?.[1]);
     assert.deepEqual(stageNames, ["start-rpc-sent", "start-ack", "started", "sdp-answer", "failed"]);
     assert.ok(!stageNames.includes("peer"));
+  });
+
+  it("does not open when mediaReady resolves false and surfaces the gate's typed failure", async () => {
+    const h = harness({ rtcWaitForConnected: async () => ({ state: "connected", channel: "connecting" }) });
+    const summary = await h.call.start();
+    assert.equal(summary.state, "CLOSED");
+    assert.equal(summary.code, "LIVE_START_FAILED");
+    assert.equal(summary.stopReason.detail.lastCompletedStage, "sdp-answer");
+    assert.equal(summary.stopReason.detail.pendingStage, "peer");
+    assert.ok(summary.stopReason.detail.stageSnapshot.stages.some((row) => row.stage === "sdp-answer"));
+    assert.equal(h.handoff.calls.created.length, 0);
+    assert.equal(h.calls.stack, 0);
+    assert.equal(h.calls.run, 0);
   });
 
   it("uses a 45 s ready budget", () => {

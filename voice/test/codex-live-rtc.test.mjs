@@ -26,6 +26,10 @@ const PYTHON = process.env.TALK_WEBRTC_PYTHON ?? (process.platform === "win32"
   : join(VOICE_ROOT, ".venv-webrtc", "bin", "python"));
 const SAMPLE_RATE = 48_000;
 const SAMPLES = 960;
+// Control acks take longer than the client's 5 s default when four aiortc suites share the box.
+// The tests pass this explicit bound per call: no retries, no sleeps, and the event waits below
+// stay event-driven.
+const CONTROL_ACK_TIMEOUT_MS = 15_000;
 const spawnedPids = new Set();
 
 const REMOTE_PEER_SOURCE = String.raw`
@@ -499,7 +503,7 @@ async function startPair({ turnSilenceMs, env } = {}) {
     // On Windows loopback, aiortc's media senders stay parked until a DataChannel write lands
     // after the association settles, and they ignore one sent at t=0. Prime until audio flows.
     for (let attempt = 0; attempt < 8; attempt += 1) {
-      await client.sendEvent({ type: "session.context.append", content: [] });
+      await client.sendEvent({ type: "session.context.append", content: [] }, { timeoutMs: CONTROL_ACK_TIMEOUT_MS });
       try {
         await Promise.all([
           remote.waitFor(() => remote.frames.length >= 2, 500, "model-side media"),
@@ -629,7 +633,7 @@ describe("codex live aiortc rtc sidecar", () => {
         delegation_item_id: "dlg_1",
         channel: "speakable",
         content: [{ type: "input_text", text: "완료" }],
-      });
+      }, { timeoutMs: CONTROL_ACK_TIMEOUT_MS });
       await remote.waitFor(
         () => remote.messages.some((message) => message.type === "delegation.context.append"),
         10_000,
@@ -644,8 +648,8 @@ describe("codex live aiortc rtc sidecar", () => {
       }
       assert.equal(remote.messages.some((message) => message.type === "response.cancel"), false);
 
-      await client.sendEvent({ type: "input_audio.pause" });
-      await client.sendEvent({ type: "session.close" });
+      await client.sendEvent({ type: "input_audio.pause" }, { timeoutMs: CONTROL_ACK_TIMEOUT_MS });
+      await client.sendEvent({ type: "session.close" }, { timeoutMs: CONTROL_ACK_TIMEOUT_MS });
       await remote.waitFor(
         () => remote.messages.some((message) => message.type === "input_audio.pause")
           && remote.messages.some((message) => message.type === "session.close"),
@@ -680,7 +684,7 @@ describe("codex live aiortc rtc sidecar", () => {
       const span = paced[9].t - paced[0].t;
       assert.ok(span >= 0.12, `20 ms pacing expected, observed ${span}s for 10 frames`);
 
-      const stats = await client.stats();
+      const stats = await client.stats({ timeoutMs: CONTROL_ACK_TIMEOUT_MS });
       assert.equal(stats.connection, "connected");
       assert.equal(stats.channel, "open");
       assert.equal(stats.outbound.generation, 1);
@@ -802,11 +806,11 @@ describe("codex live aiortc rtc sidecar", () => {
       await remote.waitFor(() => remote.frames.filter((frame) => frame.rms > 0.2).length >= 3, 10_000, "pre-flush tone");
 
       assert.equal(client.generation, 1);
-      assert.deepEqual(await client.flushOutbound(), { gen: 2 });
+      assert.deepEqual(await client.flushOutbound({ timeoutMs: CONTROL_ACK_TIMEOUT_MS }), { gen: 2 });
       assert.equal(client.generation, 2);
 
       for (const pcm of tone.slice(0, 3)) client.sendAudio(pcm, { gen: 1 });
-      const emptied = await client.stats();
+      const emptied = await client.stats({ timeoutMs: CONTROL_ACK_TIMEOUT_MS });
       assert.equal(emptied.outbound.generation, 2);
       assert.equal(emptied.outbound.pendingBytes, 0);
       assert.ok(emptied.outbound.droppedBytes >= FRAME_BYTES * 3);

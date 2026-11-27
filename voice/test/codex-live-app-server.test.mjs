@@ -272,7 +272,9 @@ describe("realtime V3 start and five-condition open gate", () => {
     const context = await bootThread();
     const emitted = [];
     const callbackStages = [];
+    const openEvents = [];
     context.app.on("realtime-stage", ({ stage, snapshot }) => emitted.push({ stage, state: snapshot.state }));
+    context.app.on("realtime-open", () => openEvents.push(1));
     const opened = await openRealtime(context.app, {
       onStage: ({ stage }) => callbackStages.push(stage),
       mediaReady: async (answer, reportStage) => {
@@ -294,6 +296,7 @@ describe("realtime V3 start and five-condition open gate", () => {
     ]);
     assert.equal(snapshot.lastCompletedStage, "data-channel");
     assert.deepEqual(snapshot.pendingStages, []);
+    assert.equal(snapshot.mediaConfirmed, true);
     assert.equal(snapshot.pendingElapsedMs, 0);
     assert.equal(snapshot.pendingSinceStage, null);
     assert.ok(Number.isInteger(snapshot.totalElapsedMs));
@@ -308,8 +311,10 @@ describe("realtime V3 start and five-condition open gate", () => {
       assert.ok(Number.isFinite(Date.parse(stage.at)), stage.stage);
     }
     assert.equal(opened.stageSnapshot.state, "open");
-    assert.deepEqual(callbackStages, snapshot.stages.map((stage) => stage.stage));
-    assert.ok(emitted.some((event) => event.stage === "data-channel" && event.state === "open"));
+    assert.deepEqual(callbackStages, [...snapshot.stages.map((stage) => stage.stage), "media-ready"]);
+    assert.ok(emitted.some((event) => event.stage === "data-channel" && event.state === "pending"));
+    assert.ok(emitted.some((event) => event.stage === "media-ready" && event.state === "open"));
+    assert.equal(openEvents.length, 1, "exactly one open settlement");
   });
 
   it("defaults the realtime start budget to 45 seconds", () => {
@@ -351,6 +356,7 @@ describe("realtime V3 start and five-condition open gate", () => {
     assert.match(error.message, /pending stage=sdp-answer/);
     assert.match(error.message, /waiting \d+ms from started/);
     assert.match(error.message, /total=\d+ms/);
+    assert.match(error.message, /media=pending/);
     assert.match(error.message, /stages=start-rpc-sent@\d+ms, start-ack@\d+ms, started@\d+ms/);
     assert.match(error.message, /teardown=stop:acked,child:exited,cwd:removed/);
 
@@ -359,6 +365,7 @@ describe("realtime V3 start and five-condition open gate", () => {
     assert.equal(error.detail.pendingStage, "sdp-answer");
     assert.deepEqual(error.detail.pendingStages, ["sdp-answer", "peer", "data-channel"]);
     assert.equal(error.detail.pendingSinceStage, "started");
+    assert.equal(error.detail.mediaConfirmed, false);
     assert.ok(Number.isInteger(error.detail.totalElapsedMs) && error.detail.totalElapsedMs >= 200);
     assert.ok(error.detail.pendingElapsedMs > 0);
     assert.ok(error.detail.pendingElapsedMs <= error.detail.totalElapsedMs);
@@ -369,6 +376,7 @@ describe("realtime V3 start and five-condition open gate", () => {
     assert.equal(snapshot.state, "failed");
     assert.equal(snapshot.lastCompletedStage, "started");
     assert.equal(snapshot.pendingSinceStage, "started");
+    assert.equal(snapshot.mediaConfirmed, false);
     assert.ok(Math.abs(snapshot.pendingElapsedMs - error.detail.pendingElapsedMs) <= 1);
     assert.ok(Math.abs(snapshot.totalElapsedMs - error.detail.totalElapsedMs) <= 1);
     assert.equal(snapshot.error.code, "LIVE_TIMEOUT");
@@ -421,6 +429,69 @@ describe("realtime V3 start and five-condition open gate", () => {
     assertStoppedAndCleaned(context.app, context.logPath);
   });
 
+  it("keeps the gate closed when every marker arrives but mediaReady never confirms", { timeout: 20_000 }, async () => {
+    const context = await bootThread({}, { sdpMs: 200 });
+    let opened = false;
+    context.app.on("realtime-open", () => { opened = true; });
+    const error = await expectLiveError(openRealtime(context.app, {
+      mediaReady: async (answer, reportStage) => {
+        assert.match(answer, /^v=0/);
+        reportStage("peer-connected");
+        reportStage("data-channel-open");
+        return new Promise(() => {});
+      },
+    }), "LIVE_TIMEOUT");
+    assert.equal(opened, false, "markers must not settle the gate");
+    assert.match(error.message, /last completed stage=data-channel/);
+    assert.match(error.message, /pending stage=media-ready/);
+    assert.match(error.message, /media=pending/);
+    assert.equal(error.detail.mediaConfirmed, false);
+    assert.equal(error.detail.lastCompletedStage, "data-channel");
+    assert.equal(error.detail.pendingStage, "media-ready");
+    assert.equal(error.detail.pendingSinceStage, "data-channel");
+    const snapshot = context.app.realtimeStageSnapshot();
+    assert.equal(snapshot.state, "failed");
+    assert.deepEqual(snapshot.pendingStages, ["media-ready"]);
+    assert.equal(snapshot.mediaConfirmed, false);
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("fails with LIVE_START_FAILED when markers arrive but mediaReady returns false", { timeout: 20_000 }, async () => {
+    const context = await bootThread();
+    let opened = false;
+    context.app.on("realtime-open", () => { opened = true; });
+    const error = await expectLiveError(openRealtime(context.app, {
+      mediaReady: async (answer, reportStage) => {
+        reportStage("peer-connected");
+        reportStage("data-channel-open");
+        return false;
+      },
+    }), "LIVE_START_FAILED");
+    assert.equal(opened, false);
+    assert.match(error.message, /data channel|peer/i);
+    assert.equal(error.detail.mediaConfirmed, false);
+    assert.equal(error.detail.stageSnapshot.state, "failed");
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("fails with LIVE_START_FAILED when markers arrive and mediaReady throws", { timeout: 20_000 }, async () => {
+    const context = await bootThread();
+    let opened = false;
+    context.app.on("realtime-open", () => { opened = true; });
+    const error = await expectLiveError(openRealtime(context.app, {
+      mediaReady: async (answer, reportStage) => {
+        reportStage("peer-connected");
+        reportStage("data-channel-open");
+        throw new Error("ICE failed after markers");
+      },
+    }), "LIVE_START_FAILED");
+    assert.equal(opened, false);
+    assert.match(error.message, /ICE failed after markers/);
+    assert.equal(error.detail.mediaConfirmed, false);
+    assert.equal(error.detail.stageSnapshot.state, "failed");
+    assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
   it("requires a media gate so conditions four and five are never skipped", { timeout: 20_000 }, async () => {
     const context = await bootThread();
     await assert.rejects(openRealtime(context.app, { mediaReady: undefined }), TypeError);
@@ -453,13 +524,22 @@ describe("open gate state machine", () => {
     return items.flatMap((item, index) => permutations([...items.slice(0, index), ...items.slice(index + 1)]).map((rest) => [item, ...rest]));
   }
 
-  it("opens for all 120 arrival orders of the five conditions", () => {
+  it("opens for all 120 arrival orders after media confirmation", () => {
     const orders = permutations(conditions);
     assert.equal(orders.length, 120);
     for (const order of orders) {
       const gate = new LiveOpenGate({ threadId });
       for (const type of order) gate.observe(eventFor(type));
+      assert.equal(gate.isOpen, false, "markers alone must not settle the gate");
+      assert.equal(gate.confirmMedia(), true, order.join(" > "));
       assert.equal(gate.isOpen, true, order.join(" > "));
+      gate.dispose();
+    }
+    for (const order of orders) {
+      const gate = new LiveOpenGate({ threadId });
+      assert.equal(gate.confirmMedia(), false, "media before markers waits for prerequisites");
+      for (const type of order) gate.observe(eventFor(type));
+      assert.equal(gate.isOpen, true, `media-first ${order.join(" > ")}`);
       gate.dispose();
     }
   });
@@ -529,6 +609,8 @@ describe("open gate state machine", () => {
     gate.observe({ type: "peer" });
     advance(500, 2_000);
     gate.observe({ type: "data-channel" });
+    assert.equal(gate.isOpen, false, "markers alone must not settle the gate");
+    assert.equal(gate.confirmMedia(), true);
     const snapshot = gate.snapshot();
     assert.deepEqual(snapshot.stages.map((stage) => stage.elapsedMs), [0, 100, 300, 600, 1_000, 1_500]);
     assert.deepEqual(snapshot.stages.map((stage) => stage.sincePreviousMs), [0, 100, 200, 300, 400, 500]);

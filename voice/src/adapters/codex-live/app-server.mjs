@@ -225,6 +225,7 @@ export class LiveOpenGate {
     this.received = new Set();
     this.stageRecords = [];
     this._stageMono = new Map();
+    this.mediaConfirmed = false;
     this.answerSdp = null;
     this.error = null;
     this.settled = false;
@@ -253,6 +254,9 @@ export class LiveOpenGate {
   }
 
   get pendingStages() {
+    if (this.received.size === GATE_CONDITIONS.length) {
+      return this.mediaConfirmed ? [] : ["media-ready"];
+    }
     return this.missing.map((condition) => GATE_CONDITION_STAGE[condition]);
   }
 
@@ -278,16 +282,36 @@ export class LiveOpenGate {
     this.stageRecords.push(record);
     this._stageMono.set(stage, monoMs);
     if (condition) this.received.add(condition);
-    if (this.received.size === GATE_CONDITIONS.length) {
-      this.state = "open";
-      this.settled = true;
-      this.settledMonoMs = monoMs;
-      this.settledWallMs = wallMs;
-      this._clearTimer();
-      this._resolve(this._doneWaiters, { sdp: this.answerSdp, missing: [] });
+    if (this.mediaConfirmed && this.received.size === GATE_CONDITIONS.length) {
+      this._open(monoMs, wallMs);
     }
     if (typeof this.onStage === "function") this.onStage({ stage, snapshot: this.snapshot() });
     return true;
+  }
+
+  /**
+   * Settlement gate: called only after `mediaReady` resolved truthy. Stage markers are
+   * prerequisites/diagnostics; they never open the gate on their own. Returns true only when
+   * the five conditions were already present.
+   */
+  confirmMedia() {
+    if (this.settled) return this.isOpen;
+    if (this.error) return false;
+    this.mediaConfirmed = true;
+    if (this.received.size === GATE_CONDITIONS.length) {
+      this._open(this.monotonicNow(), this.wallNow());
+      if (typeof this.onStage === "function") this.onStage({ stage: "media-ready", snapshot: this.snapshot() });
+    }
+    return this.isOpen;
+  }
+
+  _open(monoMs, wallMs) {
+    this.state = "open";
+    this.settled = true;
+    this.settledMonoMs = monoMs;
+    this.settledWallMs = wallMs;
+    this._clearTimer();
+    this._resolve(this._doneWaiters, { sdp: this.answerSdp, missing: [] });
   }
 
   /** @param {{ type: string, threadId?: string, version?: string, sdp?: string }} event */
@@ -346,6 +370,7 @@ export class LiveOpenGate {
    *   pendingStages: string[],
    *   pendingElapsedMs: number,
    *   pendingSinceStage: string | null,
+   *   mediaConfirmed: boolean,
    *   stages: Array<{ stage: string, at: string, elapsedMs: number, sincePreviousMs: number, detail?: object }>,
    *   error: { code: string, message: string } | null,
    * }}
@@ -369,6 +394,7 @@ export class LiveOpenGate {
       pendingStages: pending,
       pendingElapsedMs: pending.length > 0 ? Math.max(0, Math.round(monoMs - pendingBase.monoMs)) : 0,
       pendingSinceStage: pendingBase.stage,
+      mediaConfirmed: this.mediaConfirmed,
       stages: this.stageRecords.map((record) => ({ ...record })),
       error: this.error ? { code: this.error.code, message: this.error.message } : null,
     };
@@ -399,6 +425,7 @@ export class LiveOpenGate {
       error.detail.totalElapsedMs ??= snapshot.totalElapsedMs;
       error.detail.pendingElapsedMs ??= snapshot.pendingElapsedMs;
       error.detail.pendingSinceStage ??= snapshot.pendingSinceStage;
+      error.detail.mediaConfirmed ??= snapshot.mediaConfirmed;
       error.detail.stages ??= snapshot.stages;
     }
     this._clearTimer();
@@ -439,7 +466,7 @@ export class LiveOpenGate {
     const pendingText = pendingStage === null
       ? "pending stage=none"
       : `pending stage=${pendingStage} (waiting ${pendingElapsedMs}ms from ${pendingBase.stage}${pending.length > 1 ? `; also pending: ${pending.slice(1).join(", ")}` : ""})`;
-    const summary = `last completed stage=${last?.stage ?? "none"}${last ? ` (elapsed ${last.elapsedMs}ms)` : ""}; ${pendingText}; total=${totalElapsedMs}ms; stages=${stagesText}`;
+    const summary = `last completed stage=${last?.stage ?? "none"}${last ? ` (elapsed ${last.elapsedMs}ms)` : ""}; ${pendingText}; media=${this.mediaConfirmed ? "confirmed" : "pending"}; total=${totalElapsedMs}ms; stages=${stagesText}`;
     return {
       summary,
       detail: {
@@ -452,12 +479,17 @@ export class LiveOpenGate {
         pendingStages: pending,
         pendingElapsedMs,
         pendingSinceStage: pendingBase.stage,
+        mediaConfirmed: this.mediaConfirmed,
         stages: this.stageRecords.map((record) => ({ ...record })),
       },
     };
   }
 
   _pendingBaseMono() {
+    if (this.received.size === GATE_CONDITIONS.length) {
+      const stage = GATE_CONDITION_STAGE["data-channel"];
+      return { monoMs: this._stageMono.get(stage) ?? this.openedMonoMs, stage };
+    }
     const pendingCondition = this.missing[0] ?? null;
     if (pendingCondition === null) return { monoMs: this.settledMonoMs ?? this.monotonicNow(), stage: null };
     const index = GATE_CONDITIONS.indexOf(pendingCondition);
@@ -954,6 +986,7 @@ export class CodexAppServer extends EventEmitter {
       }
       gate.observe({ type: "peer" });
       gate.observe({ type: "data-channel" });
+      gate.confirmMedia();
     })().catch((error) => {
       gate.fail(toLiveError(error, "LIVE_START_FAILED", "realtime open gate failed"));
     });
@@ -986,14 +1019,18 @@ export class CodexAppServer extends EventEmitter {
    *
    * Shape: `{ threadId, label, state: "pending"|"open"|"failed", timeoutMs, openedAt, now,
    * totalElapsedMs, lastCompletedStage, pendingStage, pendingStages, pendingElapsedMs,
-   * pendingSinceStage, stages: [{ stage, at, elapsedMs, sincePreviousMs, detail? }],
+   * pendingSinceStage, mediaConfirmed, stages: [{ stage, at, elapsedMs, sincePreviousMs, detail? }],
    * error: { code, message }|null }`. `totalElapsedMs` is the whole gate age; stage
    * `elapsedMs` is since gate start; `sincePreviousMs` is since the previous stage; and
    * `pendingElapsedMs` is the pending stage's wait measured from its predecessor's completion
    * (or `gate-start`), not the total gate age. Durations are monotonic; `at`/`openedAt`/`now`
    * are wall-clock ISO labels.
+   * `pendingStages` contains `media-ready` when all five stage markers are present but
+   * `mediaReady` has not resolved truthy yet. Stage markers are prerequisites only: the gate
+   * settles open only after `mediaReady` confirms readiness, while the deadline stays armed.
    * `stage` is one of `start-rpc-sent`, `start-ack`, `started`, `sdp-answer`, `peer`,
-   * `data-channel`, or `failed` in the event stream. Returns null before any realtime start.
+   * `data-channel`, `media-ready`, or `failed` in the event stream. Returns null before any
+   * realtime start.
    */
   realtimeStageSnapshot() {
     return this.session?.gate.snapshot() ?? this.lastRealtimeStageSnapshot ?? null;
