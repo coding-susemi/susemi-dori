@@ -1076,6 +1076,23 @@ describe("codex-discord CLI", () => {
     assert.equal(stopped.state, "CLOSED");
   });
 
+  it("keeps unstructured fault text out of the default delegation and unsafe lines", () => {
+    const call = new EventEmitter();
+    const lines = [];
+    const opsLog = { line: (message) => lines.push(message), fail: () => {}, close: () => {} };
+    registerCallLogging(call, opsLog);
+    const unstructured = "Zx9Qm2Lp7Vt4Rw8Ns1Kd6Hf3Gb5Jc0Ya arbitrary upstream text";
+    call.emit("delegation-result", { disposition: "guard_refused", code: "LIVE_UNSAFE", message: unstructured });
+    call.emit("unsafe", { code: "LIVE_UNSAFE", message: unstructured });
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0], "call: delegation-result disposition=guard_refused code=LIVE_UNSAFE");
+    assert.equal(lines[1], "call: unsafe code=LIVE_UNSAFE");
+    for (const line of lines) {
+      assert.doesNotMatch(line, /Zx9Qm2Lp/u, `unstructured fault text reached the default log: ${line}`);
+      assert.doesNotMatch(line, /message=/u, `a message field reached the default log: ${line}`);
+    }
+  });
+
   it("logs transcript metadata only by default, so no spoken text can reach the ops log", () => {
     const call = new EventEmitter();
     const lines = [];
