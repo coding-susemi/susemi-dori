@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CodexAppServer, LiveOpenGate } from "../src/adapters/codex-live/app-server.mjs";
+import { BackingTurnGuard, CodexAppServer, LiveOpenGate } from "../src/adapters/codex-live/app-server.mjs";
 import { LiveError, classifyRealtimeDiagnostic } from "../src/adapters/codex-live/errors.mjs";
 
 const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -687,6 +687,36 @@ describe("open gate state machine", () => {
 });
 
 describe("backing-thread execution guard", () => {
+  it("waits for a backing turn that starts while a delegation is waiting", { timeout: 20_000 }, async () => {
+    const guard = new BackingTurnGuard({ settlementTimeoutMs: 2_000, interrupt: () => {}, onViolation: () => {} });
+    guard.arm("thread-1");
+    guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-1" } });
+    const pending = guard.confirm();
+    let settled = false;
+    pending.then(() => {
+      settled = true;
+    });
+    guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-2" } });
+    guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted", items: [] } });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(settled, false, "the guard released while turn-2 was still unsettled");
+    guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-2", status: "interrupted", items: [] } });
+    const settlement = await pending;
+    assert.equal(settlement.turnId, "turn-2");
+    assert.equal(settlement.reused, false);
+  });
+
+  it("rejects when a turn that started mid-wait completes without interruption", { timeout: 20_000 }, async () => {
+    const guard = new BackingTurnGuard({ settlementTimeoutMs: 2_000, interrupt: () => {}, onViolation: () => {} });
+    guard.arm("thread-1");
+    guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-1" } });
+    const pending = guard.confirm();
+    guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-2" } });
+    guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted", items: [] } });
+    guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-2", status: "completed", items: [] } });
+    await assert.rejects(pending, (error) => error?.code === "LIVE_UNSAFE");
+  });
+
   it("interrupts a backing turn exactly once and releases the body after interrupted settlement", { timeout: 20_000 }, async () => {
     const context = await bootThread({ FAKE_CODEX_BACKING_MODE: "interrupt" });
     await openRealtime(context.app);

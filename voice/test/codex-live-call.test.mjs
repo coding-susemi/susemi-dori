@@ -1140,8 +1140,13 @@ describe("codex-discord CLI", () => {
     ]);
     assert.equal(
       describeCallEvent("delegation-result", { disposition: "error", code: "LIVE_UNSAFE", message: "token=SENTINEL-X failed" }),
+      "delegation-result disposition=error code=LIVE_UNSAFE",
+    );
+    assert.equal(
+      describeCallEvent("delegation-result", { disposition: "error", code: "LIVE_UNSAFE", message: "token=SENTINEL-X failed" }, { includeText: true }),
       'delegation-result disposition=error code=LIVE_UNSAFE message="token=[REDACTED] failed"',
     );
+    assert.equal(describeCallEvent("unsafe", { code: "LIVE_UNSAFE", message: "arbitrary RPC text" }), "unsafe code=LIVE_UNSAFE");
     assert.equal(
       describeCallEvent("backing-turn-completed", { turnId: "turn-9", status: "interrupted", items: 0 }),
       "backing-turn completed id=turn-9 status=interrupted items=0",

@@ -543,9 +543,13 @@ export function describeCallEvent(event, payload, { includeText = false } = {}) 
     case "playback-started":
       return `playback gen=${payload?.gen ?? "?"}`;
     case "delegation-result":
-      return `delegation-result disposition=${payload?.disposition ?? "?"} code=${payload?.code ?? "none"} message="${clipEventText(payload?.message)}"`;
+      return includeText
+        ? `delegation-result disposition=${payload?.disposition ?? "?"} code=${payload?.code ?? "none"} message="${clipEventText(payload?.message)}"`
+        : `delegation-result disposition=${payload?.disposition ?? "?"} code=${payload?.code ?? "none"}`;
     case "unsafe":
-      return `unsafe code=${payload?.code ?? payload?.error?.code ?? "LIVE_UNSAFE"} message="${clipEventText(payload?.message ?? payload?.error?.message)}"`;
+      return includeText
+        ? `unsafe code=${payload?.code ?? payload?.error?.code ?? "LIVE_UNSAFE"} message="${clipEventText(payload?.message ?? payload?.error?.message)}"`
+        : `unsafe code=${payload?.code ?? payload?.error?.code ?? "LIVE_UNSAFE"}`;
     case "backing-turn-started":
       return `backing-turn started id=${String(payload?.turnId ?? "?")}`;
     case "backing-turn-completed":

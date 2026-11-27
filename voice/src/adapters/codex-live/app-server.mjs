@@ -520,7 +520,7 @@ export class LiveOpenGate {
   }
 }
 
-class BackingTurnGuard {
+export class BackingTurnGuard {
   constructor(options) {
     const { settlementTimeoutMs, interrupt, onViolation } = options;
     this.settlementTimeoutMs = settlementTimeoutMs;
@@ -689,12 +689,16 @@ class BackingTurnGuard {
   _waitForSettled(ids, timeoutMs) {
     return new Promise((resolvePromise, rejectPromise) => {
       const deadline = Date.now() + timeoutMs;
+      let watched = [...ids];
       const waiter = {
         resolve: () => {
           if (this.violation) return this._rejectWaiter(waiter, this.violation);
           if (this.exitError) return this._rejectWaiter(waiter, this.exitError);
-          const pending = ids.filter((id) => !this.turns.get(id)?.settled);
-          if (pending.length > 0) {
+          // A turn that started while this delegation was waiting must also settle before the
+          // body write: release is not limited to the IDs captured when confirm() began.
+          const outstanding = [...this.turns.values()].filter((turn) => !turn.settled).map((turn) => turn.id);
+          if (outstanding.length > 0) {
+            watched = outstanding;
             this._settleWaiters.push(waiter);
             return;
           }
