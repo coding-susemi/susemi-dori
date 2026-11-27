@@ -518,6 +518,37 @@ function pcm48() {
   return pcm;
 }
 
+const MARKER_PEAK_RATIO = 0.7;
+const MARKER_MIN_RMS = 0.05;
+
+function markerPeak(rows) {
+  return rows.reduce((peak, frame) => Math.max(peak, frame.rms ?? 0), 0);
+}
+
+function isMarker(frame, peak) {
+  return peak >= MARKER_MIN_RMS && (frame.rms ?? 0) >= peak * MARKER_PEAK_RATIO;
+}
+
+function markerRows(rows) {
+  const peak = markerPeak(rows);
+  return rows.filter((frame) => isMarker(frame, peak));
+}
+
+function lastMarkerPosition(rows) {
+  const peak = markerPeak(rows);
+  return rows.reduce((last, frame, index) => (isMarker(frame, peak) ? index : last), -1);
+}
+
+function markerGateSettled(rows) {
+  return markerRows(rows).length >= 5 && rows.length > lastMarkerPosition(rows) + 1;
+}
+
+function assertExactlyFiveMarkers(rows) {
+  const markers = markerRows(rows);
+  assert.equal(markers.length, 5, `exactly five post-baseline marker frames expected, got ${markers.length}: ${JSON.stringify(markers.map((frame) => ({ rms: frame.rms, bytes: frame.bytes })))}`);
+  return markers;
+}
+
 // -------------------------------------------------------------------------------------------------
 // Real codex app-server child against the committed fake protocol process.
 // -------------------------------------------------------------------------------------------------
@@ -1126,30 +1157,36 @@ asyncio.run(main())
     const framesBefore = modelFrames().length;
     for (let index = 0; index < 5; index += 1) sidecar.sendAudio(pcm48(), { gen: 1 });
     const postBaseline = () => modelFrames().slice(framesBefore);
-    const markerFrames = () => postBaseline().filter((line) => line.rms > 0.05);
-    const lastMarkerIndex = () => {
-      let index = -1;
-      postBaseline().forEach((frame, position) => {
-        if (frame.rms > 0.05) index = position;
-      });
-      return index;
-    };
     await waitForAnswerer(
-      () => markerFrames().length >= 5 && postBaseline().length > lastMarkerIndex(),
+      () => markerGateSettled(postBaseline()),
       "the five post-baseline marker frames and one settling frame",
       15_000,
     );
-    const received = markerFrames();
-    assert.equal(received.length, 5, `exactly five post-baseline marker frames expected, got ${received.length}`);
+    const received = assertExactlyFiveMarkers(postBaseline());
     for (const frame of received) {
       assert.equal(frame.bytes, FRAME_BYTES);
       assert.equal(frame.samples, 960);
       assert.equal(frame.rate, 48_000);
-      assert.ok(frame.rms > 0.05, `marker frame rms ${frame.rms} proves it is the new stimulus`);
+      assert.ok(frame.rms > MARKER_MIN_RMS, `marker frame rms ${frame.rms} proves it is the new stimulus`);
     }
     assert.equal(answererError, null, "the answerer process stayed healthy");
     await sidecar.close();
     answerer.stdin.end();
+  });
+
+  it("detects a sixth post-baseline marker frame in the marker gate", () => {
+    const frame = (rms) => ({ type: "frame", bytes: FRAME_BYTES, samples: 960, rate: 48_000, rms });
+    const five = Array.from({ length: 5 }, () => frame(0.8));
+    const settling = frame(0);
+    assert.equal(markerGateSettled(five), false, "five markers without a settling frame must not settle");
+    assert.equal(markerGateSettled([...five, settling]), true);
+    assert.equal(assertExactlyFiveMarkers([...five, settling]).length, 5);
+    const six = [...five, frame(0.8), settling];
+    assert.equal(markerGateSettled(six), true, "six markers plus a settling frame settle so the count fails");
+    assert.throws(
+      () => assertExactlyFiveMarkers(six),
+      (error) => error?.code === "ERR_ASSERTION" && /exactly five post-baseline marker frames expected, got 6/u.test(error.message),
+    );
   });
 });
 
