@@ -111,10 +111,10 @@ function fakeRtc({ waitForConnected, stats, withoutStats } = {}) {
       if (typeof waitForConnected === "function") return waitForConnected(options);
       return { state: "connected", channel: "open" };
     },
-    async stats(options) {
+    stats(options) {
       calls.stats += 1;
       if (typeof stats === "function") return stats(options);
-      return { packets: 0, channel: "open" };
+      return Promise.resolve({ packets: 0, channel: "open" });
     },
     async flushOutbound({ gen } = {}) {
       calls.flush.push(gen);
@@ -368,6 +368,42 @@ function harness(overrides = {}) {
   return { call, duplex, rtc, app, handoff, calls, order, log, connectBody, expectedSteerBuild, confirmation };
 }
 
+function withControlledTimers(run) {
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  const registered = [];
+  const cleared = [];
+  const waiters = [];
+  globalThis.setInterval = (callback, ms) => {
+    const token = { callback, ms, unref() {} };
+    registered.push(token);
+    while (waiters.length > 0) waiters.shift()(token);
+    return token;
+  };
+  globalThis.clearInterval = (token) => {
+    cleared.push(token);
+  };
+  const nextRegistration = (timeoutMs) => new Promise((resolve, reject) => {
+    if (registered.length > 0) {
+      resolve(registered[registered.length - 1]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      reject(new Error("mediaReady never registered a stats poller"));
+    }, timeoutMs);
+    waiters.push((token) => {
+      clearTimeout(timer);
+      resolve(token);
+    });
+  });
+  return Promise.resolve()
+    .then(() => run({ registered, cleared, nextRegistration }))
+    .finally(() => {
+      globalThis.setInterval = originalSetInterval;
+      globalThis.clearInterval = originalClearInterval;
+    });
+}
+
 describe("Korean realtime call lifecycle", () => {
   it("moves ADMIT -> LIVE_STARTING -> LIVE and injects the Korean prompts", async () => {
     const h = harness();
@@ -568,51 +604,57 @@ describe("Korean realtime call lifecycle", () => {
     assert.ok(!stageNames.includes("peer"));
   });
 
-  it("polls rtc.stats while mediaReady waits and clears the poller once the channel opens", async () => {
-    let resolveConnected;
-    const connected = new Promise((resolve) => {
-      resolveConnected = resolve;
+  it("polls rtc.stats on a 400 ms timer while mediaReady waits and clears it on open", async () => {
+    await withControlledTimers(async ({ cleared, nextRegistration }) => {
+      let resolveConnected;
+      const connected = new Promise((resolve) => {
+        resolveConnected = resolve;
+      });
+      let statsSeen = 0;
+      const h = harness({
+        rtcStats: () => {
+          statsSeen += 1;
+          if (statsSeen === 1) throw new Error("sync stats failure must not fail the call");
+          return Promise.resolve({ packets: statsSeen });
+        },
+        rtcWaitForConnected: () => connected,
+      });
+      const startPromise = h.call.start();
+      const timer = await nextRegistration(2_000);
+      assert.equal(timer.ms, 400);
+      for (let i = 0; i < 3; i += 1) timer.callback();
+      await Promise.resolve();
+      assert.equal(h.rtc.calls.stats, 3, "the registered poller did not reach rtc.stats");
+      resolveConnected({ state: "connected", channel: "open" });
+      const summary = await startPromise;
+      assert.equal(summary.state, "LIVE");
+      assert.deepEqual(cleared, [timer], "the stats poller was not cleared when the channel opened");
     });
-    let statsSeen = 0;
-    const h = harness({
-      rtcStats: async () => {
-        statsSeen += 1;
-        if (statsSeen >= 3) resolveConnected({ state: "connected", channel: "open" });
-        return { packets: statsSeen };
-      },
-      rtcWaitForConnected: () => connected,
-    });
-    const summary = await h.call.start();
-    assert.equal(summary.state, "LIVE");
-    assert.ok(statsSeen >= 3, `expected >=3 stats polls while waiting, saw ${statsSeen}`);
-    assert.equal(h.rtc.calls.waitForConnected, 1);
-    const settled = h.rtc.calls.stats;
-    // The interval itself is the subject: prove it is cleared, not merely idle.
-    await new Promise((resolve) => setTimeout(resolve, 900));
-    assert.equal(h.rtc.calls.stats, settled, "stats poller kept running after the channel opened");
   });
 
   it("clears the stats poller when waitForConnected fails", async () => {
-    const h = harness({
-      rtcWaitForConnected: async () => {
-        throw new LiveError("RTC_PEER_CLOSED", "sidecar closed while waiting for the channel");
-      },
+    await withControlledTimers(async ({ cleared }) => {
+      const h = harness({
+        rtcWaitForConnected: async () => {
+          throw new LiveError("RTC_PEER_CLOSED", "sidecar closed while waiting for the channel");
+        },
+      });
+      const summary = await h.call.start();
+      assert.equal(summary.state, "CLOSED");
+      assert.equal(summary.code, "CALL_LIVE_START_FAILED");
+      assert.equal(h.rtc.calls.waitForConnected, 1);
+      assert.equal(cleared.length, 1, "mediaReady did not clear its stats poller on failure");
     });
-    const summary = await h.call.start();
-    assert.equal(summary.state, "CLOSED");
-    assert.equal(summary.code, "CALL_LIVE_START_FAILED");
-    assert.equal(h.rtc.calls.waitForConnected, 1);
-    const settled = h.rtc.calls.stats;
-    await new Promise((resolve) => setTimeout(resolve, 900));
-    assert.equal(h.rtc.calls.stats, settled, "stats poller survived a failed mediaReady");
   });
 
-  it("opens without stats polling when the rtc client exposes no stats function", async () => {
-    const h = harness({ rtcWithoutStats: true });
-    const summary = await h.call.start();
-    assert.equal(summary.state, "LIVE");
-    assert.equal(h.rtc.calls.waitForConnected, 1);
-    assert.equal(typeof h.rtc.rtc.stats, "undefined");
+  it("never registers a stats poller when the rtc client exposes no stats function", async () => {
+    await withControlledTimers(async ({ registered }) => {
+      const h = harness({ rtcWithoutStats: true });
+      const summary = await h.call.start();
+      assert.equal(summary.state, "LIVE");
+      assert.equal(typeof h.rtc.rtc.stats, "undefined");
+      assert.equal(registered.length, 0, "a stats poller was registered without rtc.stats");
+    });
   });
 
   it("does not open when mediaReady resolves false and surfaces the gate's typed failure", async () => {

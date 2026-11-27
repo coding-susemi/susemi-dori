@@ -29,7 +29,13 @@ const SAMPLES = 960;
 // Control acks take longer than the client's 5 s default when four aiortc suites share the box.
 // The tests pass this explicit bound per call: no retries, no sleeps, and the event waits below
 // stay event-driven.
-const CONTROL_ACK_TIMEOUT_MS = 15_000;
+// Wall-clock bound only: the ack assertion is "the ack arrives". Under the canonical
+// `node --test voice/test/codex-live*.test.mjs` the 29 files run in parallel and each spawns
+// python aiortc sidecars, so control acks that take milliseconds alone can be starved past
+// 15 s during the startup storm (observed: 5000 ms bound -> flake, 15000 ms -> still timed out
+// in two full-suite runs while passing in isolation). 60 s keeps the wait bounded without
+// encoding machine load into the pass criterion.
+const CONTROL_ACK_TIMEOUT_MS = 60_000;
 const spawnedPids = new Set();
 
 const REMOTE_PEER_SOURCE = String.raw`
@@ -498,8 +504,8 @@ async function startPair({ turnSilenceMs, env } = {}) {
     const offer = await client.createOffer();
     const answer = await remote.offer(offer.sdp);
     await client.setAnswer({ type: "answer", sdp: answer });
-    await client.waitForConnected({ timeoutMs: 20_000 });
-    await remote.waitFor(() => remote.channelOpen, 15_000, "oai-events open");
+    await client.waitForConnected({ timeoutMs: 60_000 });
+    await remote.waitFor(() => remote.channelOpen, 60_000, "oai-events open");
     // On Windows loopback, aiortc's media senders stay parked until a DataChannel write lands
     // after the association settles, and they ignore one sent at t=0. Prime until audio flows.
     for (let attempt = 0; attempt < 8; attempt += 1) {
