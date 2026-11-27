@@ -687,6 +687,19 @@ describe("open gate state machine", () => {
 });
 
 describe("backing-thread execution guard", () => {
+  it("fails closed when an interrupted turn executed items, even if a later turn is clean", { timeout: 20_000 }, async () => {
+    const guard = new BackingTurnGuard({ settlementTimeoutMs: 2_000, interrupt: () => {}, onViolation: () => {} });
+    guard.arm("thread-1");
+    guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-1" } });
+    guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-2" } });
+    const pending = guard.confirm();
+    guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted", items: [{ type: "commandExecution" }] } });
+    guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-2", status: "interrupted", items: [] } });
+    await assert.rejects(pending, (error) => error?.code === "LIVE_UNSAFE");
+    assert.equal(guard.violation?.code, "LIVE_UNSAFE");
+    assert.equal(guard.lastSettlement, null, "a dirty interrupted turn must not become the proof");
+  });
+
   it("waits for a backing turn that starts while a delegation is waiting", { timeout: 20_000 }, async () => {
     const guard = new BackingTurnGuard({ settlementTimeoutMs: 2_000, interrupt: () => {}, onViolation: () => {} });
     guard.arm("thread-1");
@@ -698,7 +711,7 @@ describe("backing-thread execution guard", () => {
     });
     guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-2" } });
     guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted", items: [] } });
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await Promise.resolve();
     assert.equal(settled, false, "the guard released while turn-2 was still unsettled");
     guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-2", status: "interrupted", items: [] } });
     const settlement = await pending;

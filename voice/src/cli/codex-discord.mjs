@@ -7,9 +7,9 @@
 // joins one guild voice channel, starts the Realtime call, and keeps the same Discord session for
 // the sticky local cosyvoice3/supertonic3 fallback. The Discord token is read by the committed
 // auth helper and is never printed, logged, or written to --out.
-import { appendFileSync, closeSync, mkdirSync, openSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_CONFIRM_CHANNEL_ID, channelMetadataOf } from "../../e2e/confirm-gate.mjs";
 import { DEFAULT_IDLE_TIMEOUT_MS } from "../../resources/gpu-guard.mjs";
@@ -151,9 +151,24 @@ function createOpsLog(path, stderr) {
   };
 }
 
-function defaultAgentDir(env) {
-  const configured = typeof env.SUSEMI_VOICE_AGENT_DIR === "string" ? env.SUSEMI_VOICE_AGENT_DIR.trim() : "";
-  return configured === "" ? join(homedir(), ".omo-stable-500", "home", ".omo", "agent") : configured;
+/**
+ * Resolve the PiOMO agent directory. On the stable-500 lane `homedir()` is already
+ * `<...>/.omo-stable-500/home`, so appending `.omo-stable-500/home` again produced
+ * `.../.omo-stable-500/home/.omo-stable-500/home/.omo/agent` (ENOENT scandir on the first
+ * delegation). Order: explicit env -> a real `<home>/.omo/agent` -> the stable-500 layout.
+ */
+export function defaultAgentDir(env = process.env, { home = homedir(), exists = existsSync } = {}) {
+  for (const key of ["SUSEMI_VOICE_AGENT_DIR", "PI_CODING_AGENT_DIR", "OMO_AGENT_DIR"]) {
+    const value = typeof env?.[key] === "string" ? env[key].trim() : "";
+    if (value !== "") return value;
+  }
+  const direct = join(home, ".omo", "agent");
+  if (exists(direct)) return direct;
+  // The stable-500 lane already runs with homedir() === <...>/.omo-stable-500/home; appending
+  // the segment again is exactly the duplicate path that broke the first delegation.
+  const stableSuffix = `${sep}.omo-stable-500${sep}home`.toLowerCase();
+  if (home.toLowerCase().endsWith(stableSuffix)) return direct;
+  return join(home, ".omo-stable-500", "home", ".omo", "agent");
 }
 
 function safeErrorMessage(error, code) {
@@ -528,6 +543,11 @@ function clipEventText(value, max = 200) {
   return text.length > max ? `${text.slice(0, max)}...` : text;
 }
 
+function ident(value, fallback = "?") {
+  const text = String(value ?? "");
+  return /^[A-Za-z0-9_.:-]{1,64}$/u.test(text) ? text : fallback;
+}
+
 export function describeCallEvent(event, payload, { includeText = false } = {}) {
   switch (event) {
     case "owner-transcript":
@@ -539,23 +559,23 @@ export function describeCallEvent(event, payload, { includeText = false } = {}) 
         ? `assistant text="${clipEventText(payload?.text)}"`
         : `assistant chars=${String(payload?.text ?? "").length}`;
     case "turn":
-      return `turn gen=${payload?.gen ?? "?"}`;
+      return `turn gen=${ident(payload?.gen)}`;
     case "playback-started":
-      return `playback gen=${payload?.gen ?? "?"}`;
+      return `playback gen=${ident(payload?.gen)}`;
     case "delegation-result":
       return includeText
-        ? `delegation-result disposition=${payload?.disposition ?? "?"} code=${payload?.code ?? "none"} message="${clipEventText(payload?.message)}"`
-        : `delegation-result disposition=${payload?.disposition ?? "?"} code=${payload?.code ?? "none"}`;
+        ? `delegation-result disposition=${ident(payload?.disposition)} code=${ident(payload?.code, "none")} message="${clipEventText(payload?.message)}"`
+        : `delegation-result disposition=${ident(payload?.disposition)} code=${ident(payload?.code, "none")}`;
     case "unsafe":
       return includeText
-        ? `unsafe code=${payload?.code ?? payload?.error?.code ?? "LIVE_UNSAFE"} message="${clipEventText(payload?.message ?? payload?.error?.message)}"`
-        : `unsafe code=${payload?.code ?? payload?.error?.code ?? "LIVE_UNSAFE"}`;
+        ? `unsafe code=${ident(payload?.code ?? payload?.error?.code, "LIVE_UNSAFE")} message="${clipEventText(payload?.message ?? payload?.error?.message)}"`
+        : `unsafe code=${ident(payload?.code ?? payload?.error?.code, "LIVE_UNSAFE")}`;
     case "backing-turn-started":
-      return `backing-turn started id=${String(payload?.turnId ?? "?")}`;
+      return `backing-turn started id=${ident(payload?.turnId)}`;
     case "backing-turn-completed":
-      return `backing-turn completed id=${String(payload?.turnId ?? "?")} status=${String(payload?.status ?? "?")} items=${payload?.items ?? "?"}`;
+      return `backing-turn completed id=${ident(payload?.turnId)} status=${ident(payload?.status)} items=${Number.isInteger(payload?.items) ? payload.items : "?"}`;
     default:
-      return String(event);
+      return ident(event, "event");
   }
 }
 

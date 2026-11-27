@@ -656,6 +656,17 @@ export class BackingTurnGuard {
       return;
     }
     this.everSettled = true;
+    // A nonzero-item interrupted turn is an execution that already happened: latch the violation
+    // here so a later clean turn can never replace the proof the caller sees.
+    if (record.items > 0) {
+      this._violate(new LiveError("LIVE_UNSAFE", `backing turn ${turn.id} executed ${record.items} item(s) before interruption`, {
+        threadId: this.threadId,
+        turnId: turn.id,
+        status: "interrupted",
+        items: record.items,
+      }));
+      return;
+    }
     this.lastSettlement = { threadId: this.threadId, turnId: turn.id, status: "interrupted", items: record.items };
     this._wake(this._startWaiters);
     this._wake(this._settleWaiters);
@@ -710,7 +721,7 @@ export class BackingTurnGuard {
           rejectPromise(error);
         },
         timer: setTimeout(() => {
-          this._rejectWaiter(waiter, this._settlementBudgetError(ids, timeoutMs));
+          this._rejectWaiter(waiter, this._settlementBudgetError(watched, timeoutMs));
         }, Math.max(1, deadline - Date.now())),
       };
       waiter.timer.unref?.();

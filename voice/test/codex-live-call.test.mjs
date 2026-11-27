@@ -18,7 +18,7 @@ import {
   buildBackingThreadInstructions,
   buildRealtimePrompt,
 } from "../src/front/codex-live-prompts.mjs";
-import { CALL_LOG_EVENTS, DEFAULT_CODEX_VOICE, describeCallEvent, registerCallLogging, resolveCallVoice, waitForCallEnd } from "../src/cli/codex-discord.mjs";
+import { CALL_LOG_EVENTS, DEFAULT_CODEX_VOICE, defaultAgentDir, describeCallEvent, registerCallLogging, resolveCallVoice, waitForCallEnd } from "../src/cli/codex-discord.mjs";
 
 const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = join(VOICE_ROOT, "src", "cli", "codex-discord.mjs");
@@ -1196,6 +1196,30 @@ describe("codex-discord CLI", () => {
     }
     const normal = describeCallEvent("output-transcript", { text: "네, 준비됐습니다. 무슨 일 도와드릴까요?" }, { includeText: true });
     assert.equal(normal, 'assistant text="네, 준비됐습니다. 무슨 일 도와드릴까요?"');
+  });
+
+  it("resolves the agent directory without duplicating the stable-500 home", () => {
+    const home = "C:\\Users\\USER\\.omo-stable-500\\home";
+    const direct = join(home, ".omo", "agent");
+    // explicit env wins in the documented order
+    assert.equal(defaultAgentDir({ SUSEMI_VOICE_AGENT_DIR: "D:\\agent" }, { home, exists: () => false }), "D:\\agent");
+    assert.equal(defaultAgentDir({ PI_CODING_AGENT_DIR: "D:\\pi" }, { home, exists: () => false }), "D:\\pi");
+    assert.equal(defaultAgentDir({ OMO_AGENT_DIR: "D:\\omo" }, { home, exists: () => false }), "D:\\omo");
+    assert.equal(
+      defaultAgentDir({ SUSEMI_VOICE_AGENT_DIR: "  ", OMO_AGENT_DIR: "D:\\omo" }, { home, exists: () => false }),
+      "D:\\omo",
+    );
+    // an existing <home>/.omo/agent is preferred over the stable-500 layout
+    assert.equal(defaultAgentDir({}, { home, exists: (path) => path === direct }), direct);
+    // a normal profile falls back to the stable-500 layout
+    const normalHome = "C:\\Users\\USER";
+    assert.equal(
+      defaultAgentDir({}, { home: normalHome, exists: () => false }),
+      join(normalHome, ".omo-stable-500", "home", ".omo", "agent"),
+    );
+    // homedir() already on the stable-500 lane never gets the segment twice
+    assert.equal(defaultAgentDir({}, { home, exists: () => false }), direct);
+    assert.equal(direct.includes(".omo-stable-500\\home\\.omo-stable-500"), false);
   });
 
   it("defaults the realtime voice to haetsal when --voice is omitted", () => {
