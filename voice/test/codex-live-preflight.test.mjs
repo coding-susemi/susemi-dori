@@ -72,7 +72,7 @@ if (args[0] === "--version") {
   process.exit(0);
 }
 if (args[0] === "features" && args[1] === "list") {
-  console.log("realtime_conversation stable true");
+  console.log("realtime_conversation " + (process.env.FAKE_FEATURE_STATUS ?? "stable") + " " + (process.env.FAKE_FEATURE_ENABLED ?? "true"));
   process.exit(0);
 }
 if (args[0] === "login" && args[1] === "status") {
@@ -240,6 +240,29 @@ describe("codex realtime V3 preflight", () => {
     const fake = fixture();
     const missing = join(tempDir("codex-preflight-missing-"), "no-codex.exe");
     assertError(await runPreflight({ ...fake.env, TALK_CODEX_BINARY: missing }), "CODEX_CLI_MISSING");
+  });
+
+  it("accepts realtime_conversation with status removed and enabled true (codex 0.172.0)", {
+    timeout: 120_000,
+    skip: existsSync(VENV_PYTHON) ? false : "voice/.venv-webrtc is not provisioned",
+  }, async () => {
+    const fake = fixture({ FAKE_CODEX_VERSION: "0.172.0", FAKE_FEATURE_STATUS: "removed" });
+    const tempRoot = tempDir("codex-preflight-removed-");
+    const run = await runPreflight({ ...fake.env, TMP: tempRoot, TEMP: tempRoot, TMPDIR: tempRoot });
+    assert.equal(run.code, 0, `stderr: ${run.stderr}`);
+    const body = parseJson(run);
+    assert.equal(body.ok, true);
+    assert.equal(body.codexVersion, "0.172.0");
+    assert.equal(body.realtimeV3Supported, true);
+    assertNoTokenLeak(run);
+  });
+
+  it("rejects a realtime_conversation that is neither stable nor removed", {
+    timeout: 120_000,
+    skip: existsSync(VENV_PYTHON) ? false : "voice/.venv-webrtc is not provisioned",
+  }, async () => {
+    const fake = fixture({ FAKE_FEATURE_STATUS: "beta" });
+    assertError(await runPreflight(fake.env), "CODEX_UNSUPPORTED_VERSION");
   });
 
   it("reports a pro account, V3 schema, aiortc, and redacted tokens", {

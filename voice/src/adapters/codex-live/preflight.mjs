@@ -390,8 +390,12 @@ export async function runPreflight(env = process.env) {
   const featuresResult = runSync(binary, ["features", "list"], childEnv);
   if (featuresResult.status !== 0) throw new PreflightError("CODEX_UNSUPPORTED_VERSION", `codex features list exited ${featuresResult.status}`);
   const realtimeConversation = parseFeatureList(featuresResult.stdout).get("realtime_conversation");
-  if (!realtimeConversation || realtimeConversation.status !== "stable" || !realtimeConversation.enabled) {
-    throw new PreflightError("CODEX_UNSUPPORTED_VERSION", "realtime_conversation is not stable and enabled");
+  // codex 0.172.0 promoted the realtime conversation out of the experimental gate: the feature
+  // now reports status "removed" with enabled true. Accept both the stable flag and the
+  // promoted/removed flag, but never a disabled or unknown feature.
+  const promoted = realtimeConversation?.status === "stable" || realtimeConversation?.status === "removed";
+  if (!realtimeConversation || !promoted || !realtimeConversation.enabled) {
+    throw new PreflightError("CODEX_UNSUPPORTED_VERSION", "realtime_conversation is not stable/removed and enabled");
   }
   const capabilities = analyzeRealtimeSchema(readRealtimeSchema(binary, childEnv));
   assertV3Schema(capabilities);

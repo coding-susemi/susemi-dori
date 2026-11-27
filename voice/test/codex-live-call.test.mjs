@@ -18,7 +18,7 @@ import {
   buildBackingThreadInstructions,
   buildRealtimePrompt,
 } from "../src/front/codex-live-prompts.mjs";
-import { CALL_LOG_EVENTS, describeCallEvent, registerCallLogging, waitForCallEnd } from "../src/cli/codex-discord.mjs";
+import { CALL_LOG_EVENTS, DEFAULT_CODEX_VOICE, describeCallEvent, registerCallLogging, resolveCallVoice, waitForCallEnd } from "../src/cli/codex-discord.mjs";
 
 const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = join(VOICE_ROOT, "src", "cli", "codex-discord.mjs");
@@ -1018,11 +1018,43 @@ describe("codex-discord CLI", () => {
     assert.equal(stopped.state, "CLOSED");
   });
 
-  it("registers all four live-call events and writes redacted lines to the ops log", () => {
+  it("logs transcript metadata only by default, so no spoken text can reach the ops log", () => {
     const call = new EventEmitter();
     const lines = [];
     const opsLog = { line: (message) => lines.push(message), fail: () => {}, close: () => {} };
     registerCallLogging(call, opsLog);
+    call.emit("owner-transcript", { text: "내 키는 sk-SENTINEL1234567890abcdef 이야" });
+    call.emit("output-transcript", { text: "token=SENTINEL-DISCORD-TOKEN-7d3a1c" });
+    call.emit("turn", { gen: 4 });
+    call.emit("playback-started", { gen: 5 });
+    assert.equal(lines.length, 4, "every live-call event must reach the ops log");
+    assert.match(lines[0], /^call: owner chars=\d+$/u);
+    assert.match(lines[1], /^call: assistant chars=\d+$/u);
+    assert.match(lines[2], /^call: turn gen=4$/u);
+    assert.match(lines[3], /^call: playback gen=5$/u);
+    for (const line of lines) {
+      assert.doesNotMatch(line, /SENTINEL/u, `secret reached the ops log: ${line}`);
+      assert.doesNotMatch(line, /text=/u, `transcript text reached the ops log: ${line}`);
+    }
+  });
+
+  it("includes redacted transcript text only behind the explicit opt-in", () => {
+    const call = new EventEmitter();
+    const lines = [];
+    const opsLog = { line: (message) => lines.push(message), fail: () => {}, close: () => {} };
+    registerCallLogging(call, opsLog, { includeText: true });
+    call.emit("owner-transcript", { text: "내 키는 sk-SENTINEL1234567890abcdef 이야" });
+    call.emit("output-transcript", { text: "bot MTA5NjA4.SENTINEL.abcdefghijklmnopqrstuvwxyz0123456789" });
+    assert.match(lines[0], /^call: owner text="내 키는 sk-\[REDACTED\] 이야"$/u);
+    assert.match(lines[1], /^call: assistant text="bot \[REDACTED-TOKEN\]"$/u);
+    for (const line of lines) assert.doesNotMatch(line, /SENTINEL/u, `secret reached the ops log: ${line}`);
+  });
+
+  it("registers all four live-call events and writes redacted lines to the ops log", () => {
+    const call = new EventEmitter();
+    const lines = [];
+    const opsLog = { line: (message) => lines.push(message), fail: () => {}, close: () => {} };
+    registerCallLogging(call, opsLog, { includeText: true });
     call.emit("owner-transcript", { text: "내 키는 sk-SENTINEL1234567890abcdef 이야" });
     call.emit("output-transcript", { text: "token=SENTINEL-DISCORD-TOKEN-7d3a1c" });
     call.emit("turn", { gen: 4 });
@@ -1039,12 +1071,12 @@ describe("codex-discord CLI", () => {
 
   it("mirrors the four live-call events into the ops log without leaking secrets", () => {
     assert.deepEqual(CALL_LOG_EVENTS, ["owner-transcript", "output-transcript", "turn", "playback-started"]);
-    assert.equal(describeCallEvent("owner-transcript", { text: "  안녕하세요\n테스트  " }), 'owner text="안녕하세요 테스트"');
-    assert.equal(describeCallEvent("output-transcript", { text: "네, 듣고 있어요" }), 'assistant text="네, 듣고 있어요"');
+    assert.equal(describeCallEvent("owner-transcript", { text: "  안녕하세요\n테스트  " }), "owner chars=13");
+    assert.equal(describeCallEvent("output-transcript", { text: "네, 듣고 있어요" }), "assistant chars=9");
     assert.equal(describeCallEvent("turn", { gen: 3 }), "turn gen=3");
     assert.equal(describeCallEvent("playback-started", { gen: 2 }), "playback gen=2");
     assert.equal(describeCallEvent("turn", {}), "turn gen=?");
-    const long = describeCallEvent("output-transcript", { text: "가".repeat(400) });
+    const long = describeCallEvent("output-transcript", { text: "가".repeat(400) }, { includeText: true });
     assert.ok(long.length < 260, "transcript lines must be clipped");
     assert.ok(long.endsWith('..."'));
     assert.doesNotMatch(long, /Bearer\s|sk-[A-Za-z0-9]/);
@@ -1060,17 +1092,28 @@ describe("codex-discord CLI", () => {
       "password=SENTINEL-PASSWORD-42",
     ];
     for (const text of cases) {
-      const line = describeCallEvent("owner-transcript", { text });
+      const line = describeCallEvent("owner-transcript", { text }, { includeText: true });
       assert.doesNotMatch(line, /SENTINEL/u, `credential leaked: ${line}`);
       assert.match(line, /\[REDACTED/, `no redaction marker: ${line}`);
     }
-    const normal = describeCallEvent("output-transcript", { text: "네, 준비됐습니다. 무슨 일 도와드릴까요?" });
+    const normal = describeCallEvent("output-transcript", { text: "네, 준비됐습니다. 무슨 일 도와드릴까요?" }, { includeText: true });
     assert.equal(normal, 'assistant text="네, 준비됐습니다. 무슨 일 도와드릴까요?"');
+  });
+
+  it("defaults the realtime voice to haetsal when --voice is omitted", () => {
+    assert.equal(DEFAULT_CODEX_VOICE, "haetsal");
+    assert.equal(resolveCallVoice({ voice: null }), "haetsal");
+    assert.equal(resolveCallVoice({}), "haetsal");
+    assert.equal(resolveCallVoice({ voice: "   " }), "haetsal");
+    assert.equal(resolveCallVoice({ voice: "marin" }), "marin");
+    const source = readFileSync(CLI, "utf8");
+    assert.match(source, /voice: resolveCallVoice\(options\)/u, "runCall must resolve the default voice");
   });
 
   it("wires the logging and the unlimited wait into runCall", () => {
     const source = readFileSync(CLI, "utf8");
-    assert.match(source, /registerCallLogging\(call, opsLog\);/u, "runCall must register the live-call logging");
+    assert.match(source, /registerCallLogging\(call, opsLog, \{/u, "runCall must register the live-call logging");
+    assert.match(source, /SUSEMI_VOICE_LOG_TRANSCRIPTS === "1"/u, "transcript text must be opt-in");
     assert.match(source, /final = await waitForCallEnd\(call\);/u, "runCall must wait without a caller-side deadline");
     assert.doesNotMatch(source, /await call\.waitForState\("CLOSED"\);/u, "the 45s default wait must not be used for a live call");
   });

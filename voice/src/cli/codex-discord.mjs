@@ -421,7 +421,7 @@ async function runCall(options, io) {
         channelId: options.channelId,
         ownerId: options.ownerId,
         confirmChannelId: options.confirmChannelId,
-        voice: options.voice,
+        voice: resolveCallVoice(options),
         codexAgentModel: options.codexAgentModel,
         idleTimeoutMs: options.idleTimeoutMs,
       },
@@ -440,7 +440,9 @@ async function runCall(options, io) {
       opsLog.line("call: aborted before start");
       return 0;
     }
-    registerCallLogging(call, opsLog);
+    registerCallLogging(call, opsLog, {
+      includeText: io.env?.SUSEMI_VOICE_LOG_TRANSCRIPTS === "1",
+    });
     const summary = await call.start();
     let final = summary;
     if (summary.state !== "CLOSED") {
@@ -477,6 +479,14 @@ async function runCall(options, io) {
   }
 }
 
+/** Default realtime voice for the CLI; buildRealtimeStart itself keeps no default. */
+export const DEFAULT_CODEX_VOICE = "haetsal";
+
+export function resolveCallVoice(options) {
+  const voice = typeof options?.voice === "string" ? options.voice.trim() : "";
+  return voice === "" ? DEFAULT_CODEX_VOICE : voice;
+}
+
 /** Events the CLI mirrors into the ops log so a live call's in/out turns are auditable. */
 export const CALL_LOG_EVENTS = Object.freeze(["owner-transcript", "output-transcript", "turn", "playback-started"]);
 
@@ -510,12 +520,16 @@ function clipEventText(value, max = 200) {
   return text.length > max ? `${text.slice(0, max)}...` : text;
 }
 
-export function describeCallEvent(event, payload) {
+export function describeCallEvent(event, payload, { includeText = false } = {}) {
   switch (event) {
     case "owner-transcript":
-      return `owner text="${clipEventText(payload?.text)}"`;
+      return includeText
+        ? `owner text="${clipEventText(payload?.text)}"`
+        : `owner chars=${String(payload?.text ?? "").length}`;
     case "output-transcript":
-      return `assistant text="${clipEventText(payload?.text)}"`;
+      return includeText
+        ? `assistant text="${clipEventText(payload?.text)}"`
+        : `assistant chars=${String(payload?.text ?? "").length}`;
     case "turn":
       return `turn gen=${payload?.gen ?? "?"}`;
     case "playback-started":
@@ -525,10 +539,15 @@ export function describeCallEvent(event, payload) {
   }
 }
 
-/** Mirrors the live-call events into the ops log; transcript text is redacted before it lands. */
-export function registerCallLogging(call, opsLog) {
+/**
+ * Mirrors the live-call events into the ops log. Transcript text is NOT logged by default -
+ * only its length - because speech recognition cannot distinguish a spoken credential from
+ * ordinary words. Text is included only when the operator opts in explicitly
+ * (SUSEMI_VOICE_LOG_TRANSCRIPTS=1) and even then it is redacted and clipped.
+ */
+export function registerCallLogging(call, opsLog, { includeText = false } = {}) {
   for (const event of CALL_LOG_EVENTS) {
-    call.on(event, (payload) => opsLog.line(`call: ${describeCallEvent(event, payload)}`));
+    call.on(event, (payload) => opsLog.line(`call: ${describeCallEvent(event, payload, { includeText })}`));
   }
 }
 
