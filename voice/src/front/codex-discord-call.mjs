@@ -199,6 +199,9 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     localModelLoads: 0,
     testTones: 0,
     notices: 0,
+    backingSettlements: 0,
+    backingGuardRefusals: 0,
+    backingGuardFailClosed: 0,
   };
   const delegated = new Map();
   const submittedClientMessageIds = new Set();
@@ -231,6 +234,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   let localDegraded = null;
   let localRunCount = 0;
   let localEngine = null;
+  let backingSettlementTurnId = null;
 
   function on(emitter, event, handler) {
     if (typeof emitter?.on !== "function") return;
@@ -459,11 +463,68 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       stats.duplicatesIgnored += 1;
       return Promise.resolve({ disposition: "duplicate_ignored", key });
     }
-    const record = { key, disposition: "pending", clientMessageId: null, promise: null };
+    // Reserve synchronously, before the backing-guard await, so two copies of one delegation
+    // cannot both pass the gate and write to the body.
+    const record = { key, disposition: "settling", clientMessageId: null, promise: null };
     delegated.set(key, record);
     stats.delegations += 1;
-    record.promise = Promise.resolve()
-      .then(() => handoff.delegationCreated(created, { callEpoch: liveEpoch, bodySession: config.bodySession }))
+    record.promise = (async () => {
+      // IS-3 body hold: a client-managed delegation may reach live-handoff only after the
+      // broker proves its backing turn settled interrupted with zero execution items. The
+      // broker's guard uses its 2 s settlement budget; a tool item, approval attempt, a
+      // non-interrupted completion, a missing settlement, or LIVE_UNSAFE closes the call
+      // here, before any handoff/body write and with no local fallback.
+      if (typeof appServer?.confirmBackingGuard === "function") {
+        let settlement;
+        try {
+          settlement = await appServer.confirmBackingGuard();
+        } catch (error) { // no-excuse-ok: catch - an unproven backing settle must stop the body write.
+          stats.backingGuardRefusals += 1;
+          const result = { disposition: "guard_refused", code: codeOf(error), message: messageOf(error), callEpoch: liveEpoch };
+          await closeInternal({ code: codeOf(error), reason: messageOf(error), terminal: true });
+          return result;
+        }
+        if (state !== "LIVE" || closing) {
+          return { disposition: "closed", callEpoch: liveEpoch, reason: "call changed state before the body write" };
+        }
+        const isFreshInterrupted = settlement?.status === "interrupted"
+          && Number.isInteger(settlement?.items)
+          && settlement.items === 0
+          && typeof settlement?.turnId === "string"
+          && settlement.turnId !== "";
+        if (!isFreshInterrupted) {
+          stats.backingGuardRefusals += 1;
+          const reason = "backing settlement is not an interrupted turn with zero execution items";
+          const result = { disposition: "guard_refused", code: "LIVE_UNSAFE", message: reason, callEpoch: liveEpoch };
+          await closeInternal({ code: "LIVE_UNSAFE", reason, terminal: true });
+          return result;
+        }
+        if (backingSettlementTurnId !== null && settlement.turnId === backingSettlementTurnId) {
+          // The broker's guard returns its last settlement when no new backing turn started;
+          // reusing it would be a second body write on one settlement.
+          stats.backingGuardRefusals += 1;
+          const reason = `backing settlement ${settlement.turnId} was already used for a body write`;
+          const result = { disposition: "guard_refused", code: "LIVE_UNSAFE", message: reason, callEpoch: liveEpoch };
+          await closeInternal({ code: "LIVE_UNSAFE", reason, terminal: true });
+          return result;
+        }
+        backingSettlementTurnId = settlement.turnId;
+        stats.backingSettlements += 1;
+      } else {
+        // Fail closed: a broker-shaped app-server without the settlement method cannot prove
+        // the backing thread is execution-free. Never skip the gate; close terminal with zero
+        // handoff/body writes and no local fallback.
+        stats.backingGuardFailClosed += 1;
+        const reason = "the app-server does not expose confirmBackingGuard; the backing settlement is unproven";
+        const result = { disposition: "guard_refused", code: "LIVE_UNSAFE", message: reason, callEpoch: liveEpoch };
+        await closeInternal({ code: "LIVE_UNSAFE", reason, terminal: true });
+        return result;
+      }
+      if (state !== "LIVE" || closing) {
+        return { disposition: "closed", callEpoch: liveEpoch, reason: "call changed state before the body write" };
+      }
+      return handoff.delegationCreated(created, { callEpoch: liveEpoch, bodySession: config.bodySession });
+    })()
       .then((result) => {
         record.disposition = typeof result?.disposition === "string" ? result.disposition : "unknown";
         if (typeof result?.clientMessageId === "string" && result.clientMessageId !== "") {

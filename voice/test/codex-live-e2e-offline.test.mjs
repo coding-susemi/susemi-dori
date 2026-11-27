@@ -273,7 +273,8 @@ function fakeRtc(order = []) {
 
 function fakeAppServer(order = []) {
   const bus = new EventEmitter();
-  const calls = { start: 0, startThread: 0, startRealtime: 0, close: 0, params: null };
+  const calls = { start: 0, startThread: 0, startRealtime: 0, close: 0, confirmBackingGuard: 0, params: null };
+  let guardSequence = 0;
   const app = {
     closed: false,
     on: (...args) => bus.on(...args),
@@ -286,6 +287,12 @@ function fakeAppServer(order = []) {
       calls.params = options;
       await options.mediaReady("answer-sdp");
       return { answerSdp: "answer-sdp", threadId: "thread-1", realtimeSessionId: "rt-1" };
+    },
+    async confirmBackingGuard() {
+      // Minimal settlement stub for the call-level E2E; every delegation gets a fresh turn id.
+      calls.confirmBackingGuard += 1;
+      guardSequence += 1;
+      return { threadId: "thread-1", turnId: `turn-e2e-${guardSequence}`, status: "interrupted", items: 0 };
     },
     async close() { calls.close += 1; order.push("appServer.close"); app.closed = true; bus.emit("closed"); },
   };

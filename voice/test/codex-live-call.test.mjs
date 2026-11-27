@@ -10,6 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { FRAME_BYTES } from "../src/core/pcm.mjs";
+import { LiveError } from "../src/adapters/codex-live/errors.mjs";
 import { createCodexDiscordCall } from "../src/front/codex-discord-call.mjs";
 import {
   AGENT_INSTR_SKIP,
@@ -30,6 +31,16 @@ function pcmFrame(value) {
   const pcm = Buffer.alloc(FRAME_BYTES);
   for (let index = 0; index < pcm.length; index += 2) pcm.writeInt16LE(value, index);
   return { pcm, sampleRate: 48_000, channels: 2, encoding: "s16le" };
+}
+
+function onceEvent(call, event, predicate = () => true) {
+  return new Promise((resolveEvent) => {
+    const off = call.on(event, (value) => {
+      if (!predicate(value)) return;
+      off();
+      resolveEvent(value);
+    });
+  });
 }
 
 function fakeDuplex() {
@@ -106,9 +117,9 @@ function fakeRtc() {
   return { rtc, calls, emit: (...args) => bus.emit(...args) };
 }
 
-function fakeAppServer() {
+function fakeAppServer({ guard, guardAbsent = false } = {}) {
   const bus = new EventEmitter();
-  const calls = { start: 0, startThread: 0, startRealtime: 0, close: 0, params: null, threadOptions: null };
+  const calls = { start: 0, startThread: 0, startRealtime: 0, close: 0, confirmBackingGuard: 0, params: null, threadOptions: null };
   const app = {
     closed: false,
     on: (...args) => bus.on(...args),
@@ -128,22 +139,29 @@ function fakeAppServer() {
       await options.mediaReady("answer-sdp");
       return { answerSdp: "answer-sdp", threadId: "thread-1", realtimeSessionId: "rt-1" };
     },
+    async confirmBackingGuard() {
+      calls.confirmBackingGuard += 1;
+      if (typeof guard === "function") return guard();
+      return { threadId: "thread-1", turnId: "backing-turn-1", status: "interrupted", items: 0 };
+    },
     async close() {
       calls.close += 1;
       app.closed = true;
       bus.emit("closed");
     },
   };
+  if (guardAbsent === true) delete app.confirmBackingGuard;
   return { app, calls, emit: (...args) => bus.emit(...args) };
 }
 
-function fakeHandoff({ result = { disposition: "delivered", clientMessageId: "voice-msg-1" } } = {}) {
+function fakeHandoff({ result = { disposition: "delivered", clientMessageId: "voice-msg-1" }, order = null } = {}) {
   const calls = { options: null, created: [], close: 0, bargeIn: 0, cancel: 0, steer: 0 };
   const factory = (options) => {
     calls.options = options;
     return {
       delegationCreated(created, context) {
         calls.created.push({ created, context });
+        if (Array.isArray(order)) order.push("body-write");
         return Promise.resolve(typeof result === "function" ? result(created, context) : result);
       },
       noteOwnerUtterance() {},
@@ -168,10 +186,11 @@ function fakeHandoff({ result = { disposition: "delivered", clientMessageId: "vo
 }
 
 function harness(overrides = {}) {
+  const order = overrides.order ?? [];
   const duplex = fakeDuplex();
   const rtc = fakeRtc();
-  const app = fakeAppServer();
-  const handoff = fakeHandoff(overrides.handoff);
+  const app = fakeAppServer({ guard: overrides.guard, guardAbsent: overrides.guardAbsent });
+  const handoff = fakeHandoff({ ...(overrides.handoff ?? {}), order });
   const calls = { stack: 0, run: 0, tone: 0, notice: 0 };
   const connectBody = async () => ({ client: {}, socket: {}, generation: Symbol("body") });
   const expectedSteerBuild = () => "body-build-1";
@@ -222,7 +241,7 @@ function harness(overrides = {}) {
     fallback: { voiceDir: VOICE_ROOT, env: {} },
     timeouts: { closeMs: 1_000, stateMs: 2_000, readyMs: 2_000 },
   });
-  return { call, duplex, rtc, app, handoff, calls, connectBody, expectedSteerBuild, confirmation };
+  return { call, duplex, rtc, app, handoff, calls, order, connectBody, expectedSteerBuild, confirmation };
 }
 
 describe("Korean realtime call lifecycle", () => {
@@ -320,6 +339,9 @@ describe("Korean realtime call lifecycle", () => {
     });
     const result = await settled;
     assert.equal(result.disposition, "delivered");
+    assert.equal(h.app.calls.confirmBackingGuard, 1);
+    assert.equal(h.call.snapshot().stats.backingSettlements, 1);
+    assert.equal(h.call.snapshot().stats.backingGuardRefusals, 0);
     assert.equal(h.handoff.calls.created.length, 1);
     assert.deepEqual(h.handoff.calls.created[0].context, { callEpoch: 1, bodySession: BODY });
     const delivered = h.call.snapshot();
@@ -333,6 +355,7 @@ describe("Korean realtime call lifecycle", () => {
     });
     assert.equal(h.handoff.calls.created.length, 1);
     assert.equal(h.call.snapshot().stats.duplicatesIgnored, 1);
+    assert.equal(h.app.calls.confirmBackingGuard, 1);
 
     assert.equal(h.handoff.calls.options.connectBody, h.connectBody);
     assert.equal(h.handoff.calls.options.expectedSteerBuild, h.expectedSteerBuild);
@@ -363,6 +386,152 @@ describe("Korean realtime call lifecycle", () => {
     assert.equal(h.rtc.calls.close, 1);
     assert.equal(h.app.calls.close, 1);
     assert.equal(h.duplex.calls.close, 1);
+    assert.equal(h.calls.run, 0);
+  });
+
+  it("holds the body when the backing guard rejects a tool item with LIVE_UNSAFE", async () => {
+    const h = harness({
+      guard: async () => {
+        throw new LiveError("LIVE_UNSAFE", "backing thread started commandExecution; the voice thread must never execute tools", {
+          itemType: "commandExecution",
+        });
+      },
+    });
+    await h.call.start();
+    const closed = h.call.waitForState("CLOSED");
+    const refusal = onceEvent(h.call, "delegation-result");
+    h.rtc.emit("event", {
+      kind: "delegation.created",
+      delegationItemId: "delegation-tool",
+      text: "도구를 실행해 줘",
+    });
+    const result = await refusal;
+    const summary = await closed;
+    assert.equal(result.disposition, "guard_refused");
+    assert.equal(result.code, "LIVE_UNSAFE");
+    assert.equal(summary.state, "CLOSED");
+    assert.equal(summary.code, "LIVE_UNSAFE");
+    assert.equal(h.app.calls.confirmBackingGuard, 1);
+    assert.equal(h.handoff.calls.created.length, 0);
+    assert.equal(h.calls.stack, 0);
+    assert.equal(h.calls.run, 0);
+    assert.equal(h.duplex.calls.detach, 0);
+    assert.equal(h.call.snapshot().stats.backingGuardRefusals, 1);
+  });
+
+  it("fails closed when the app-server has no confirmBackingGuard", async () => {
+    const h = harness({ guardAbsent: true });
+    await h.call.start();
+    const closed = h.call.waitForState("CLOSED");
+    const refusal = onceEvent(h.call, "delegation-result");
+    h.rtc.emit("event", {
+      kind: "delegation.created",
+      delegationItemId: "delegation-no-guard",
+      text: "상태 확인",
+    });
+    const result = await refusal;
+    const summary = await closed;
+    assert.equal(result.disposition, "guard_refused");
+    assert.equal(result.code, "LIVE_UNSAFE");
+    assert.equal(summary.state, "CLOSED");
+    assert.equal(summary.code, "LIVE_UNSAFE");
+    assert.equal(h.handoff.calls.created.length, 0);
+    assert.equal(h.calls.stack, 0);
+    assert.equal(h.calls.run, 0);
+    assert.equal(h.duplex.calls.detach, 0);
+    assert.equal(h.call.snapshot().stats.backingGuardFailClosed, 1);
+  });
+
+  it("releases exactly one body write only after the interrupted settlement resolves", async () => {
+    const order = [];
+    let releaseGuard;
+    const gate = new Promise((resolveGate) => {
+      releaseGuard = resolveGate;
+    });
+    const h = harness({
+      order,
+      guard: async () => {
+        await gate;
+        order.push("settlement");
+        return { threadId: "thread-1", turnId: "backing-turn-ordered", status: "interrupted", items: 0 };
+      },
+    });
+    await h.call.start();
+    const settled = onceEvent(h.call, "delegation-result");
+    h.rtc.emit("event", {
+      kind: "delegation.created",
+      delegationItemId: "delegation-ordered",
+      text: "상태 확인",
+    });
+    await new Promise(setImmediate);
+    assert.equal(h.app.calls.confirmBackingGuard, 1);
+    assert.equal(h.handoff.calls.created.length, 0, "no body write before the settlement");
+    assert.deepEqual(order, []);
+    releaseGuard();
+    const result = await settled;
+    assert.equal(result.disposition, "delivered");
+    assert.equal(h.handoff.calls.created.length, 1, "exactly one body write");
+    assert.deepEqual(order, ["settlement", "body-write"]);
+    assert.equal(h.call.snapshot().stats.backingSettlements, 1);
+    await h.call.stop();
+  });
+
+  it("refuses a guard timeout with LIVE_UNSAFE, never a LIVE_TIMEOUT-only release", async () => {
+    const h = harness({
+      guard: async () => {
+        throw new LiveError(
+          "LIVE_UNSAFE",
+          "no backing turn settled interrupted within 2000ms; the voice thread's execution-free state is unproven",
+        );
+      },
+    });
+    await h.call.start();
+    const closed = h.call.waitForState("CLOSED");
+    const refusal = onceEvent(h.call, "delegation-result");
+    h.rtc.emit("event", {
+      kind: "delegation.created",
+      delegationItemId: "delegation-timeout",
+      text: "상태 확인",
+    });
+    const result = await refusal;
+    const summary = await closed;
+    assert.equal(result.disposition, "guard_refused");
+    assert.equal(result.code, "LIVE_UNSAFE");
+    assert.equal(summary.code, "LIVE_UNSAFE");
+    assert.notEqual(summary.code, "LIVE_TIMEOUT");
+    assert.equal(h.handoff.calls.created.length, 0);
+    assert.equal(h.calls.stack, 0);
+    assert.equal(h.calls.run, 0);
+    assert.equal(h.duplex.calls.detach, 0);
+  });
+
+  it("refuses a second body write that reuses one backing settlement", async () => {
+    const h = harness({
+      guard: async () => ({ threadId: "thread-1", turnId: "backing-turn-shared", status: "interrupted", items: 0 }),
+    });
+    await h.call.start();
+    const first = onceEvent(h.call, "delegation-result");
+    h.rtc.emit("event", {
+      kind: "delegation.created",
+      delegationItemId: "delegation-a",
+      text: "첫 작업",
+    });
+    assert.equal((await first).disposition, "delivered");
+    assert.equal(h.handoff.calls.created.length, 1);
+    const closed = h.call.waitForState("CLOSED");
+    const second = onceEvent(h.call, "delegation-result");
+    h.rtc.emit("event", {
+      kind: "delegation.created",
+      delegationItemId: "delegation-b",
+      text: "두 번째 작업",
+    });
+    const refusal = await second;
+    const summary = await closed;
+    assert.equal(refusal.disposition, "guard_refused");
+    assert.equal(refusal.code, "LIVE_UNSAFE");
+    assert.equal(summary.code, "LIVE_UNSAFE");
+    assert.equal(h.handoff.calls.created.length, 1);
+    assert.equal(h.calls.stack, 0);
     assert.equal(h.calls.run, 0);
   });
 });

@@ -133,7 +133,7 @@ function fakeRtc(order, closeMode) {
 
 function fakeAppServer(order, closeMode, startRealtimeImpl) {
   const bus = new EventEmitter();
-  const calls = { start: 0, startThread: 0, startRealtime: 0, close: 0, params: null };
+  const calls = { start: 0, startThread: 0, startRealtime: 0, close: 0, confirmBackingGuard: 0, params: null };
   const app = {
     closed: false,
     on: (...args) => bus.on(...args),
@@ -152,6 +152,12 @@ function fakeAppServer(order, closeMode, startRealtimeImpl) {
       if (startRealtimeImpl !== undefined) return startRealtimeImpl(options);
       await options.mediaReady("answer-sdp");
       return { answerSdp: "answer-sdp", threadId: "thread-1", realtimeSessionId: "rt-1" };
+    },
+    async confirmBackingGuard() {
+      // Minimal broker settlement stub: each delegation gets a fresh turn id so the quota
+      // tests exercise fallback semantics, not the orchestrator's stale-settlement refusal.
+      calls.confirmBackingGuard += 1;
+      return { threadId: "thread-1", turnId: `turn-fallback-${calls.confirmBackingGuard}`, status: "interrupted", items: 0 };
     },
     async close() {
       calls.close += 1;
