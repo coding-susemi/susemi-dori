@@ -1,0 +1,439 @@
+// allow: SIZE_OK - one IPC protocol state machine (frame codec, request correlation, oai-events
+// normalization, and the turn-silence fallback) that later call units consume as a single contract.
+// Node-side client for the aiortc WebRTC sidecar (plan Todo 3). It speaks length-framed
+// messages to rtc-peer.py over stdio, exposes one typed command surface, and normalizes the
+// Realtime V3 "oai-events" DataChannel stream. It never owns a Discord token or auth file.
+import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { FRAME_BYTES, PCM, canonicalFrame, rms } from "../../core/pcm.mjs";
+
+export const KIND_CONTROL = 1;
+export const KIND_AUDIO_IN = 2;
+export const KIND_AUDIO_OUT = 3;
+export const MAX_FRAME_BYTES = 1 << 20;
+export const DEFAULT_TURN_SILENCE_MS = 3_000;
+export const SILENCE_RMS = 0.01;
+export const FORBIDDEN_EVENTS = Object.freeze(["output_audio.truncate", "response.cancel"]);
+export const RTC_ERROR_CODES = Object.freeze([
+  "RTC_PEER_CLOSED",
+  "RTC_PEER_SPAWN_FAILED",
+  "RTC_PROTOCOL_ERROR",
+  "RTC_TIMEOUT",
+  "RTC_CONNECTION_FAILED",
+  "RTC_UNSUPPORTED_EVENT",
+  "RTC_BAD_ARGUMENT",
+]);
+const SECRET_ENV_KEYS = [
+  "SUSEMI_VOICE_DISCORD_TOKEN",
+  "SUSEMI_VOICE_DISCORD_TOKEN_FILE",
+  "DISCORD_TOKEN",
+  "BOT_TOKEN",
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+];
+const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+
+export class RtcError extends Error {
+  constructor(code, message, detail = {}) {
+    super(`${code}: ${message}`);
+    this.name = "RtcError";
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
+/** Mirrors the codex frameless-bidi parser: only client delegations, input_text joined verbatim. */
+export function normalizeOaiEvent(raw) {
+  const type = raw?.type;
+  switch (type) {
+    case "delegation.created": {
+      const item = raw.item ?? {};
+      if (item.type !== "delegation" || item.target !== "client") return null;
+      const content = Array.isArray(item.content) ? item.content : [];
+      const text = content
+        .filter((part) => part?.type === "input_text")
+        .map((part) => (typeof part.text === "string" ? part.text : ""))
+        .join("");
+      return { kind: "delegation.created", delegationItemId: String(item.id ?? ""), text, raw };
+    }
+    case "input_transcript.added":
+    case "output_transcript.added":
+      return { kind: type, text: String(raw.item?.text ?? ""), raw };
+    case "turn.created":
+      return { kind: "turn.created", turnId: raw.turn?.id ?? raw.response?.id ?? null, raw };
+    case "turn.done":
+      return { kind: "turn.done", synthetic: false, role: raw.turn?.role ?? null, text: raw.turn?.transcript ?? null, raw };
+    default:
+      return { kind: "oai_event", raw };
+  }
+}
+
+function defaultPythonPath() {
+  return process.platform === "win32"
+    ? join(VOICE_ROOT, ".venv-webrtc", "Scripts", "python.exe")
+    : join(VOICE_ROOT, ".venv-webrtc", "bin", "python");
+}
+
+function sanitizedEnvironment(overrides) {
+  const env = { ...process.env, ...overrides, PYTHONUNBUFFERED: "1" };
+  for (const key of SECRET_ENV_KEYS) delete env[key];
+  return env;
+}
+
+export function spawnRtcPeer({ python, script, env, cwd, turnSilenceMs } = {}) {
+  const executable = python ?? process.env.TALK_WEBRTC_PYTHON ?? defaultPythonPath();
+  if (!existsSync(executable)) {
+    throw new RtcError("RTC_PEER_SPAWN_FAILED", `webrtc python not found at ${executable}`);
+  }
+  const peerScript = script ?? join(dirname(fileURLToPath(import.meta.url)), "rtc-peer.py");
+  const child = spawn(executable, ["-u", peerScript], {
+    cwd,
+    env: sanitizedEnvironment(env),
+    shell: false,
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  return new RtcPeerClient(child, { turnSilenceMs });
+}
+
+export class RtcPeerClient extends EventEmitter {
+  #child;
+  #buffer = Buffer.alloc(0);
+  #pending = new Map();
+  #nextId = 0;
+  #waiters = new Set();
+  #state = "new";
+  #channel = "closed";
+  #closed = false;
+  #exitInfo = null;
+  #readyInfo = null;
+  #generation = 1;
+  #stderr = "";
+  #turnSilenceMs;
+  #silenceTimer = null;
+  #turnId = null;
+  #resolveReady;
+  #rejectReady;
+  #resolveExited;
+
+  constructor(child, { turnSilenceMs = DEFAULT_TURN_SILENCE_MS } = {}) {
+    super();
+    this.#child = child;
+    this.#turnSilenceMs = turnSilenceMs;
+    this.ready = new Promise((resolveReady, rejectReady) => {
+      this.#resolveReady = resolveReady;
+      this.#rejectReady = rejectReady;
+    });
+    this.ready.catch(() => {});
+    this.exited = new Promise((resolveExited) => { this.#resolveExited = resolveExited; });
+    child.stdout.on("data", (chunk) => this.#onData(chunk));
+    child.stderr.on("data", (chunk) => { this.#stderr = (this.#stderr + chunk.toString("utf8")).slice(-8_192); });
+    child.stdin.on("error", () => {}); // EPIPE is reported through the exit path below
+    child.on("error", (error) => this.#failSpawn(error));
+    child.on("exit", (code, signal) => this.#onExit(code, signal));
+  }
+
+  get pid() { return this.#child.pid; }
+  get state() { return this.#state; }
+  get channelState() { return this.#channel; }
+  get generation() { return this.#generation; }
+  get info() { return this.#readyInfo; }
+  get stderr() { return this.#stderr; }
+
+  async createOffer({ timeoutMs = 15_000 } = {}) {
+    const result = await this.#request("create_offer", {}, timeoutMs);
+    return { type: result.type, sdp: result.sdp };
+  }
+
+  async setAnswer(answer, { timeoutMs = 15_000 } = {}) {
+    if (!answer || typeof answer.sdp !== "string") throw new RtcError("RTC_BAD_ARGUMENT", "setAnswer needs { sdp }");
+    return this.#request("set_answer", { sdp: answer.sdp, type: answer.type ?? "answer" }, timeoutMs);
+  }
+
+  sendAudio(pcm, { gen } = {}) {
+    if (this.#closed) throw new RtcError("RTC_PEER_CLOSED", "sidecar is closed");
+    const buffer = Buffer.isBuffer(pcm) ? pcm : Buffer.from(pcm ?? []);
+    if (buffer.length === 0 || buffer.length % 4 !== 0) {
+      throw new RtcError("RTC_BAD_ARGUMENT", "audio must be non-empty 48k stereo s16le bytes");
+    }
+    const generation = gen ?? this.#generation;
+    if (!Number.isInteger(generation) || generation < 1) throw new RtcError("RTC_BAD_ARGUMENT", "gen must be >= 1");
+    const body = Buffer.allocUnsafe(4 + buffer.length);
+    body.writeUInt32BE(generation, 0);
+    buffer.copy(body, 4);
+    this.#write(KIND_AUDIO_IN, body);
+  }
+
+  async flushOutbound({ gen, timeoutMs = 5_000 } = {}) {
+    const next = gen ?? this.#generation + 1;
+    if (!Number.isInteger(next) || next < 1) throw new RtcError("RTC_BAD_ARGUMENT", "gen must be >= 1");
+    this.#generation = Math.max(this.#generation, next);
+    const result = await this.#request("flush_outbound", { gen: next }, timeoutMs);
+    this.#generation = Math.max(this.#generation, result.gen);
+    return { gen: this.#generation };
+  }
+
+  async sendEvent(event, { timeoutMs = 5_000 } = {}) {
+    if (!event || typeof event.type !== "string") throw new RtcError("RTC_BAD_ARGUMENT", "event needs a string type");
+    if (FORBIDDEN_EVENTS.includes(event.type)) {
+      throw new RtcError("RTC_UNSUPPORTED_EVENT", `${event.type} is not part of Realtime V3`);
+    }
+    return this.#request("send_event", { event }, timeoutMs);
+  }
+
+  stats({ timeoutMs = 5_000 } = {}) {
+    return this.#request("stats", {}, timeoutMs);
+  }
+
+  waitForConnected({ timeoutMs = 20_000 } = {}) {
+    if (this.#closed) return Promise.reject(new RtcError("RTC_PEER_CLOSED", "sidecar is closed"));
+    if (this.#state === "connected" && this.#channel === "open") {
+      return Promise.resolve({ state: this.#state, channel: this.#channel });
+    }
+    return new Promise((resolveConnected, rejectConnected) => {
+      const waiter = { resolve: resolveConnected, reject: rejectConnected, timer: null };
+      waiter.timer = setTimeout(() => {
+        this.#waiters.delete(waiter);
+        rejectConnected(new RtcError("RTC_TIMEOUT", "timed out waiting for WebRTC connected and oai-events open"));
+      }, timeoutMs);
+      this.#waiters.add(waiter);
+    });
+  }
+
+  async close({ timeoutMs = 5_000 } = {}) {
+    if (this.#closed) return { ...this.#exitInfo, acknowledged: true };
+    let acknowledged = true;
+    try {
+      await this.#request("close", {}, 2_000);
+    } catch {
+      acknowledged = false; // the ack may be lost while the peer is tearing down; kill below
+    }
+    if (this.#closed) return { ...this.#exitInfo, acknowledged };
+    const timeout = new Promise((resolveTimeout) => {
+      const timer = setTimeout(() => resolveTimeout(null), timeoutMs);
+      timer.unref?.();
+    });
+    const info = await Promise.race([this.exited, timeout]);
+    if (!info) {
+      this.#child.kill("SIGKILL");
+      return { ...(await this.exited), acknowledged };
+    }
+    return { ...info, acknowledged };
+  }
+
+  forceKill() {
+    if (!this.#closed) this.#child.kill("SIGKILL");
+    return this.exited;
+  }
+
+  #request(command, params, timeoutMs) {
+    if (this.#closed) return Promise.reject(new RtcError("RTC_PEER_CLOSED", "sidecar is closed"));
+    const id = ++this.#nextId;
+    return new Promise((resolveRequest, rejectRequest) => {
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        rejectRequest(new RtcError("RTC_TIMEOUT", `${command} timed out after ${timeoutMs} ms`, {
+          state: this.#state,
+          channel: this.#channel,
+          pid: this.#child.pid,
+          stderrTail: this.#stderr.slice(-1_500),
+        }));
+      }, timeoutMs);
+      this.#pending.set(id, { resolve: resolveRequest, reject: rejectRequest, timer, command });
+      this.#write(KIND_CONTROL, Buffer.from(JSON.stringify({ id, command, params }), "utf8"));
+    });
+  }
+
+  #write(kind, body) {
+    const header = Buffer.allocUnsafe(5);
+    header.writeUInt32BE(body.length + 1, 0);
+    header.writeUInt8(kind, 4);
+    this.#child.stdin.write(Buffer.concat([header, body]));
+  }
+
+  #onData(chunk) {
+    this.#buffer = this.#buffer.length === 0 ? chunk : Buffer.concat([this.#buffer, chunk]);
+    while (this.#buffer.length >= 4) {
+      const length = this.#buffer.readUInt32BE(0);
+      if (length < 2 || length > MAX_FRAME_BYTES) {
+        this.#protocolError(`invalid frame length ${length}`);
+        return;
+      }
+      if (this.#buffer.length < 4 + length) return;
+      const kind = this.#buffer[4];
+      const body = this.#buffer.subarray(5, 4 + length);
+      this.#buffer = this.#buffer.subarray(4 + length);
+      this.#onFrame(kind, body);
+    }
+  }
+
+  #onFrame(kind, body) {
+    if (kind === KIND_CONTROL) {
+      let message;
+      try {
+        message = JSON.parse(body.toString("utf8"));
+      } catch {
+        this.#protocolError("control frame is not JSON");
+        return;
+      }
+      this.#onControl(message);
+      return;
+    }
+    if (kind === KIND_AUDIO_OUT) {
+      if (body.length !== 8 + FRAME_BYTES) {
+        this.#protocolError(`audio frame is ${body.length} bytes, expected ${8 + FRAME_BYTES}`);
+        return;
+      }
+      let frame;
+      try {
+        frame = canonicalFrame({
+          pcm: body.subarray(8),
+          sampleRate: PCM.sampleRate,
+          channels: PCM.channels,
+          encoding: "s16le",
+          sequence: body.readUInt32BE(0),
+          timestamp: body.readUInt32BE(4),
+        });
+      } catch (error) {
+        this.#protocolError(error.message);
+        return;
+      }
+      if (rms(frame) > SILENCE_RMS) this.#resetSilence();
+      this.emit("frame", frame);
+      return;
+    }
+    this.#protocolError(`unknown frame kind ${kind}`);
+  }
+
+  #onControl(message) {
+    switch (message?.type) {
+      case "ready":
+        this.#readyInfo = message;
+        this.#resolveReady(message);
+        this.emit("ready", message);
+        break;
+      case "result": {
+        const entry = this.#pending.get(message.id);
+        if (!entry) break;
+        this.#pending.delete(message.id);
+        clearTimeout(entry.timer);
+        if (message.ok) entry.resolve(message.result ?? {});
+        else entry.reject(new RtcError(message.error?.code ?? "RTC_PROTOCOL_ERROR", message.error?.message ?? "command failed"));
+        break;
+      }
+      case "state":
+        this.#state = message.state;
+        this.emit("state", message.state);
+        this.#settleWaiters();
+        break;
+      case "channel":
+        this.#channel = message.state;
+        this.emit("channel", { label: message.label ?? "oai-events", state: message.state });
+        this.#settleWaiters();
+        break;
+      case "oai_event":
+        this.#onOaiEvent(message.event);
+        break;
+      case "oai_event_raw":
+        this.#resetSilence();
+        this.emit("raw-event", message.data);
+        break;
+      default:
+        this.emit("control", message);
+    }
+  }
+
+  #onOaiEvent(raw) {
+    const normalized = normalizeOaiEvent(raw);
+    if (!normalized) return;
+    this.emit("event", normalized);
+    if (normalized.kind === "turn.created") this.#armSilence(normalized);
+    else if (normalized.kind === "turn.done") this.#clearSilence();
+    else this.#resetSilence();
+  }
+
+  #armSilence(normalized) {
+    if (!this.#turnSilenceMs) return;
+    this.#turnId = normalized.turnId ?? null;
+    this.#scheduleSilence(this.#turnSilenceMs);
+  }
+
+  #resetSilence() {
+    if (!this.#silenceTimer) return;
+    this.#scheduleSilence(this.#turnSilenceMs);
+  }
+
+  #scheduleSilence(delayMs) {
+    this.#clearSilence();
+    this.#silenceTimer = setTimeout(() => {
+      this.#silenceTimer = null;
+      this.emit("event", {
+        kind: "turn.done",
+        synthetic: true,
+        reason: "silence_timeout",
+        turnId: this.#turnId,
+        role: null,
+        text: null,
+        raw: null,
+      });
+    }, delayMs);
+    this.#silenceTimer.unref?.();
+  }
+
+  #clearSilence() {
+    if (this.#silenceTimer) clearTimeout(this.#silenceTimer);
+    this.#silenceTimer = null;
+  }
+
+  #settleWaiters() {
+    if (this.#state === "failed" || this.#state === "closed") {
+      for (const waiter of this.#waiters) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new RtcError("RTC_CONNECTION_FAILED", `connection state ${this.#state}`));
+      }
+      this.#waiters.clear();
+      return;
+    }
+    if (this.#state !== "connected" || this.#channel !== "open") return;
+    for (const waiter of this.#waiters) {
+      clearTimeout(waiter.timer);
+      waiter.resolve({ state: this.#state, channel: this.#channel });
+    }
+    this.#waiters.clear();
+  }
+
+  #protocolError(message) {
+    const error = new RtcError("RTC_PROTOCOL_ERROR", message);
+    if (this.listenerCount("error") > 0) this.emit("error", error);
+  }
+
+  #failSpawn(cause) {
+    const error = new RtcError("RTC_PEER_SPAWN_FAILED", cause.message);
+    this.#rejectReady(error);
+    this.#onExit(null, null);
+  }
+
+  #onExit(code, signal) {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#exitInfo = { code: "RTC_PEER_CLOSED", exitCode: code, signal };
+    const error = new RtcError("RTC_PEER_CLOSED", `sidecar exited (code ${code}, signal ${signal})`);
+    this.#rejectReady(error);
+    for (const entry of this.#pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new RtcError("RTC_PEER_CLOSED", `${entry.command} rejected: sidecar exited`));
+    }
+    this.#pending.clear();
+    for (const waiter of this.#waiters) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new RtcError("RTC_PEER_CLOSED", "sidecar exited"));
+    }
+    this.#waiters.clear();
+    this.#clearSilence();
+    this.#resolveExited(this.#exitInfo);
+    this.emit("closed", this.#exitInfo);
+  }
+}
