@@ -440,9 +440,7 @@ async function runCall(options, io) {
       opsLog.line("call: aborted before start");
       return 0;
     }
-    for (const event of CALL_LOG_EVENTS) {
-      call.on(event, (payload) => opsLog.line(`call: ${describeCallEvent(event, payload)}`));
-    }
+    registerCallLogging(call, opsLog);
     const summary = await call.start();
     let final = summary;
     if (summary.state !== "CLOSED") {
@@ -482,8 +480,33 @@ async function runCall(options, io) {
 /** Events the CLI mirrors into the ops log so a live call's in/out turns are auditable. */
 export const CALL_LOG_EVENTS = Object.freeze(["owner-transcript", "output-transcript", "turn", "playback-started"]);
 
+function looksLikeDiscordToken(word) {
+  const parts = word.split(".");
+  if (parts.length !== 3) return false;
+  const ok = (part, min) => part.length >= min && /^[A-Za-z0-9_-]+$/u.test(part);
+  return ok(parts[0], 6) && ok(parts[1], 6) && ok(parts[2], 20);
+}
+
+function redactSecrets(value) {
+  const text = String(value ?? "");
+  const withTokens = text
+    .split(/\s+/u)
+    .map((word) => {
+      const stripped = word.replace(/^[^\w.-]+|[^\w.-]+$/gu, "");
+      if (looksLikeDiscordToken(stripped) || /^mfa\.[A-Za-z0-9_-]{10,}$/u.test(stripped)) {
+        return word.replace(stripped, "[REDACTED-TOKEN]");
+      }
+      return word;
+    })
+    .join(" ");
+  return withTokens
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/giu, "Bearer [REDACTED]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/gu, "sk-[REDACTED]")
+    .replace(/\b(token|api[_-]?key|password|secret)\s*[=:]\s*\S+/giu, "$1=[REDACTED]");
+}
+
 function clipEventText(value, max = 200) {
-  const text = String(value ?? "").replace(/\s+/gu, " ").trim();
+  const text = redactSecrets(value).replace(/\s+/gu, " ").trim();
   return text.length > max ? `${text.slice(0, max)}...` : text;
 }
 
@@ -499,6 +522,13 @@ export function describeCallEvent(event, payload) {
       return `playback gen=${payload?.gen ?? "?"}`;
     default:
       return String(event);
+  }
+}
+
+/** Mirrors the live-call events into the ops log; transcript text is redacted before it lands. */
+export function registerCallLogging(call, opsLog) {
+  for (const event of CALL_LOG_EVENTS) {
+    call.on(event, (payload) => opsLog.line(`call: ${describeCallEvent(event, payload)}`));
   }
 }
 
