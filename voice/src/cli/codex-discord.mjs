@@ -593,7 +593,7 @@ export function describeCallEvent(event, payload, { includeText = false } = {}) 
     case "backing-turn-completed":
       return `backing-turn completed id=${refField(payload?.turnId)} status=${enumField(payload?.status, TURN_STATUSES)} items=${Number.isInteger(payload?.items) ? payload.items : "?"}`;
     default:
-      return ident(event, "event");
+      return safeEnum(event, new Set(CALL_LOG_EVENTS), "event");
   }
 }
 

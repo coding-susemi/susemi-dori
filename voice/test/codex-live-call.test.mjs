@@ -1009,6 +1009,14 @@ describe("Korean realtime call lifecycle", () => {
     assert.equal(sanitized.stageSnapshot.stages[0].stage, "started");
     assert.equal(sanitized.stageSnapshot.stages[0].elapsedMs, 5);
     assert.equal("arbitrary" in sanitized, false, "unknown keys are dropped");
+    // Unknown primitive keys are dropped too: membership is checked before the value type.
+    assert.equal("count" in safeDetail({ count: 7, flag: true, stage: "started" }), false);
+    assert.deepEqual(safeDetail({ count: 7, flag: true, stage: "started" }), { stage: "started" });
+    // The depth limit truncates to a constant instead of returning the raw subtree.
+    let deep = { message: `token ${token}` };
+    for (let i = 0; i < 8; i += 1) deep = { error: deep };
+    assert.doesNotMatch(JSON.stringify(safeDetail(deep)), /Zx9Qm2Lp/u);
+    assert.equal(JSON.stringify(safeDetail(deep)).includes("null"), true, "the depth limit yields a constant");
   });
 
   it("records the delegated error code in the snapshot", async () => {
