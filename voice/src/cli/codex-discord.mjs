@@ -277,7 +277,7 @@ async function createAdapters({ options, io, controller, opsLog }) {
       log: opsLog,
       timeoutMs: 120_000,
     });
-    opsLog.line(`fallback: cpu-test-tone code=${payload?.code ?? "GPU_BLOCKED"}`);
+    opsLog.line(`fallback: cpu-test-tone code=${codeField(payload?.code, "GPU_BLOCKED")}`);
     return { played: true, mode: "discord-test-tone", ...result };
   }
 

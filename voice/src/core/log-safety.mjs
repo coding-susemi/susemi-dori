@@ -58,3 +58,43 @@ export function safeText(value, { includeText = false, max = 200 } = {}) {
   if (!includeText) return `length=${text.length}`;
   return text.length > max ? `${text.slice(0, max)}...` : text;
 }
+
+const STAGE_NAMES = new Set([
+  "gate-start", "start-rpc-sent", "start-ack", "started", "sdp-answer", "peer", "data-channel",
+  "media-ready", "failed", "unknown",
+]);
+const ISO_PATTERN = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/u;
+
+/**
+ * Recursively sanitize structured diagnostics for the routine log: stage names, typed codes,
+ * booleans, numbers and ISO timestamps survive; any other string becomes its length and any
+ * unknown key is dropped. Keeps the shape readable without letting arbitrary text through.
+ */
+export function safeDetail(value, depth = 0) {
+  if (depth > 6 || value === null || value === undefined) return value ?? null;
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (typeof value === "string") return safeText(value);
+  if (Array.isArray(value)) return value.map((item) => safeDetail(item, depth + 1));
+  if (typeof value !== "object") return null;
+  const out = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === "boolean" || typeof entry === "number") {
+      out[key] = entry;
+    } else if (key === "lastCompletedStage" || key === "pendingStage" || key === "stage" || key === "pendingSinceStage") {
+      out[key] = STAGE_NAMES.has(String(entry)) ? String(entry) : "unknown";
+    } else if (key === "pendingStages") {
+      out[key] = Array.isArray(entry) ? entry.filter((item) => STAGE_NAMES.has(String(item))) : [];
+    } else if (key === "code") {
+      out[key] = safeCode(entry);
+    } else if (key === "message") {
+      out[key] = safeText(entry);
+    } else if (key === "turnId" || key === "threadId" || key === "id") {
+      out[key] = safeRef(entry);
+    } else if (key === "at" || key === "openedAt" || key === "now") {
+      out[key] = ISO_PATTERN.test(String(entry)) ? String(entry) : "?";
+    } else if (key === "stages" || key === "stageSnapshot" || key === "teardown" || key === "error") {
+      out[key] = safeDetail(entry, depth + 1);
+    }
+  }
+  return out;
+}

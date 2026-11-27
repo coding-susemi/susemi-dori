@@ -17,7 +17,7 @@ import { EventEmitter } from "node:events";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FRAME_BYTES, rms } from "../core/pcm.mjs";
-import { safeCode, safeEnum, safeText } from "../core/log-safety.mjs";
+import { safeCode, safeEnum, safeText, safeDetail } from "../core/log-safety.mjs";
 import { resolveTtsConfig } from "../../tts/engine-config.mjs";
 import { buildRealtimeStart } from "./codex-live-prompts.mjs";
 
@@ -253,7 +253,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       context: safeEnum(context, contexts, "stage"),
       code: safeCode(code),
       message: safeText(message),
-      detail,
+      detail: safeDetail(detail),
     };
     fail(`realtime-stage-failure: ${JSON.stringify(safe)}`);
   }

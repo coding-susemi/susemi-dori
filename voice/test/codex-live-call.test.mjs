@@ -986,6 +986,31 @@ describe("Korean realtime call lifecycle", () => {
     assert.match(everything, /code=(?:CALL_INTERNAL|none)/u, "the failure line keeps a typed code");
   });
 
+  it("sanitizes nested stage diagnostics so no free-form text reaches the log", async () => {
+    const { safeDetail } = await import("../src/core/log-safety.mjs");
+    const token = "Zx9Qm2Lp7Vt4Rw8Ns1Kd6Hf3Gb5Jc0Ya";
+    const sanitized = safeDetail({
+      lastCompletedStage: "started",
+      pendingStage: token,
+      pendingStages: ["peer", token],
+      teardown: { stopAttempted: true, childExited: false },
+      error: { code: "ZZZ_UNKNOWN_CODE_1", message: `upstream said ${token}` },
+      stageSnapshot: { stages: [{ stage: "started", at: "2026-11-28T00:00:00Z", elapsedMs: 5, detail: { raw: token } }] },
+      arbitrary: token,
+    });
+    const text = JSON.stringify(sanitized);
+    assert.doesNotMatch(text, /Zx9Qm2Lp|ZZZ_UNKNOWN_CODE_1/u, `free-form text survived: ${text}`);
+    assert.equal(sanitized.lastCompletedStage, "started");
+    assert.equal(sanitized.pendingStage, "unknown");
+    assert.deepEqual(sanitized.pendingStages, ["peer"]);
+    assert.deepEqual(sanitized.teardown, { stopAttempted: true, childExited: false });
+    assert.equal(sanitized.error.code, "none");
+    assert.match(sanitized.error.message, /^length=\d+$/u);
+    assert.equal(sanitized.stageSnapshot.stages[0].stage, "started");
+    assert.equal(sanitized.stageSnapshot.stages[0].elapsedMs, 5);
+    assert.equal("arbitrary" in sanitized, false, "unknown keys are dropped");
+  });
+
   it("records the delegated error code in the snapshot", async () => {
     const h = harness({
       handoff: {
