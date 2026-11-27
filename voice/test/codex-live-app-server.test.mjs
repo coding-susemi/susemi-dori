@@ -294,6 +294,14 @@ describe("realtime V3 start and five-condition open gate", () => {
     ]);
     assert.equal(snapshot.lastCompletedStage, "data-channel");
     assert.deepEqual(snapshot.pendingStages, []);
+    assert.equal(snapshot.pendingElapsedMs, 0);
+    assert.equal(snapshot.pendingSinceStage, null);
+    assert.ok(Number.isInteger(snapshot.totalElapsedMs));
+    assert.ok(snapshot.totalElapsedMs >= snapshot.stages.at(-1).elapsedMs);
+    assert.equal(snapshot.elapsedMs, snapshot.totalElapsedMs);
+    const serialized = JSON.parse(JSON.stringify(snapshot));
+    assert.equal(serialized.elapsedMs, undefined);
+    assert.equal(serialized.totalElapsedMs, snapshot.totalElapsedMs);
     for (const stage of snapshot.stages) {
       assert.ok(Number.isInteger(stage.elapsedMs) && stage.elapsedMs >= 0, stage.stage);
       assert.ok(Number.isInteger(stage.sincePreviousMs) && stage.sincePreviousMs >= 0, stage.stage);
@@ -341,6 +349,8 @@ describe("realtime V3 start and five-condition open gate", () => {
     assert.match(error.message, /within 220ms/);
     assert.match(error.message, /last completed stage=started/);
     assert.match(error.message, /pending stage=sdp-answer/);
+    assert.match(error.message, /waiting \d+ms from started/);
+    assert.match(error.message, /total=\d+ms/);
     assert.match(error.message, /stages=start-rpc-sent@\d+ms, start-ack@\d+ms, started@\d+ms/);
     assert.match(error.message, /teardown=stop:acked,child:exited,cwd:removed/);
 
@@ -348,12 +358,19 @@ describe("realtime V3 start and five-condition open gate", () => {
     assert.equal(error.detail.lastCompletedStage, "started");
     assert.equal(error.detail.pendingStage, "sdp-answer");
     assert.deepEqual(error.detail.pendingStages, ["sdp-answer", "peer", "data-channel"]);
+    assert.equal(error.detail.pendingSinceStage, "started");
+    assert.ok(Number.isInteger(error.detail.totalElapsedMs) && error.detail.totalElapsedMs >= 200);
+    assert.ok(error.detail.pendingElapsedMs > 0);
+    assert.ok(error.detail.pendingElapsedMs <= error.detail.totalElapsedMs);
     assert.equal(error.detail.stageSnapshot.state, "failed");
     assert.equal(error.detail.teardown.stopAcknowledged, true);
 
     const snapshot = context.app.realtimeStageSnapshot();
     assert.equal(snapshot.state, "failed");
     assert.equal(snapshot.lastCompletedStage, "started");
+    assert.equal(snapshot.pendingSinceStage, "started");
+    assert.ok(Math.abs(snapshot.pendingElapsedMs - error.detail.pendingElapsedMs) <= 1);
+    assert.ok(Math.abs(snapshot.totalElapsedMs - error.detail.totalElapsedMs) <= 1);
     assert.equal(snapshot.error.code, "LIVE_TIMEOUT");
 
     const [teardown] = await withDeadline(teardownEvent, 2_000, "teardown event");
@@ -487,6 +504,72 @@ describe("open gate state machine", () => {
     duplicate.observe(eventFor("sdp"));
     assert.equal(duplicate.isOpen, false);
     assert.equal(duplicate.error?.code, "LIVE_UNSAFE");
+  });
+
+  it("derives durations from the monotonic clock when the wall clock jumps", () => {
+    let monoMs = 0;
+    let wallMs = Date.parse("2026-01-01T00:00:00.000Z");
+    const gate = new LiveOpenGate({
+      threadId,
+      monotonicNow: () => monoMs,
+      wallNow: () => wallMs,
+    });
+    const advance = (monoDelta, wallDelta) => {
+      monoMs += monoDelta;
+      wallMs += wallDelta;
+    };
+    gate.mark("start-rpc-sent");
+    advance(100, 100);
+    gate.observe({ type: "start-ack" });
+    advance(200, -3_600_000);
+    gate.observe({ type: "started", threadId, version: "v3" });
+    advance(300, 86_400_000);
+    gate.observe({ type: "sdp", threadId, sdp: "v=0\r\nanswer" });
+    advance(400, -500);
+    gate.observe({ type: "peer" });
+    advance(500, 2_000);
+    gate.observe({ type: "data-channel" });
+    const snapshot = gate.snapshot();
+    assert.deepEqual(snapshot.stages.map((stage) => stage.elapsedMs), [0, 100, 300, 600, 1_000, 1_500]);
+    assert.deepEqual(snapshot.stages.map((stage) => stage.sincePreviousMs), [0, 100, 200, 300, 400, 500]);
+    assert.equal(snapshot.totalElapsedMs, 1_500);
+    assert.equal(Date.parse(snapshot.stages[2].at) - Date.parse(snapshot.stages[1].at), -3_600_000);
+    for (let index = 0; index < snapshot.stages.length; index += 1) {
+      assert.ok(snapshot.stages[index].sincePreviousMs >= 0);
+      if (index > 0) assert.ok(snapshot.stages[index].elapsedMs >= snapshot.stages[index - 1].elapsedMs);
+    }
+  });
+
+  it("measures pendingElapsedMs from the pending stage's predecessor, not total age", () => {
+    let monoMs = 0;
+    const wallMs = Date.parse("2026-01-01T00:00:00.000Z");
+    const gate = new LiveOpenGate({
+      threadId,
+      monotonicNow: () => monoMs,
+      wallNow: () => wallMs,
+    });
+    gate.mark("start-rpc-sent");
+    monoMs = 50;
+    gate.observe({ type: "start-ack" });
+    monoMs = 120;
+    gate.observe({ type: "started", threadId, version: "v3" });
+    monoMs = 500;
+    const waiting = gate.snapshot();
+    assert.equal(waiting.pendingStage, "sdp-answer");
+    assert.equal(waiting.pendingSinceStage, "started");
+    assert.equal(waiting.pendingElapsedMs, 380);
+    assert.equal(waiting.totalElapsedMs, 500);
+    gate.dispose();
+
+    monoMs = 0;
+    const fresh = new LiveOpenGate({ threadId: "thread-fresh", monotonicNow: () => monoMs, wallNow: () => wallMs });
+    monoMs = 75;
+    const first = fresh.snapshot();
+    assert.equal(first.pendingStage, "start-ack");
+    assert.equal(first.pendingSinceStage, "gate-start");
+    assert.equal(first.pendingElapsedMs, 75);
+    assert.equal(first.totalElapsedMs, 75);
+    fresh.dispose();
   });
 });
 

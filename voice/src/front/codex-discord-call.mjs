@@ -190,6 +190,8 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   const stageSnapshotsLogged = new WeakSet();
   let lastStageSnapshot = null;
   let lastFailureDetail = null;
+  let reportPeerStage = null;
+  let reportChannelStage = null;
 
   /** One ops-log line per realtime marker; the event and onStage copies share the snapshot. */
   function recordRealtimeStage(payload, source) {
@@ -442,6 +444,13 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   function attachRtc(instance) {
     on(instance, "event", (event) => handleRtcEvent(event));
     on(instance, "frame", (frame) => handleRtcFrame(frame));
+    on(instance, "state", (state) => {
+      // The sidecar's actual connection transition, never setAnswer returning.
+      if (state === "connected") reportPeerStage?.();
+    });
+    on(instance, "channel", (payload) => {
+      if (payload?.state === "open") reportChannelStage?.();
+    });
     on(instance, "closed", () => {
       // Startup failures are typed by the pending rtc/start promises; only a lost LIVE lane
       // is a fallback trigger here.
@@ -742,14 +751,29 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         onStage: (payload) => recordRealtimeStage(payload, "onStage"),
         mediaReady: async (answerSdp, reportStage) => {
           if (token !== liveToken || state !== "LIVE_STARTING") return false;
-          await rtc.setAnswer({ sdp: answerSdp, type: "answer" });
-          reportStage?.("peer-connected");
-          const connected = await rtc.waitForConnected({ timeoutMs: timing.readyMs });
-          if (connected?.state === "connected" && connected?.channel === "open") {
-            reportStage?.("data-channel-open");
-            return true;
+          const isCurrent = () => token === liveToken && state === "LIVE_STARTING";
+          // Peer is reported only from the sidecar's actual `connected` transition (or the
+          // waitForConnected confirmation below), never from setAnswer returning.
+          reportPeerStage = () => {
+            if (isCurrent()) reportStage?.("peer-connected");
+          };
+          reportChannelStage = () => {
+            if (isCurrent()) reportStage?.("data-channel-open");
+          };
+          try {
+            await rtc.setAnswer({ sdp: answerSdp, type: "answer" });
+            const connected = await rtc.waitForConnected({ timeoutMs: timing.readyMs });
+            if (connected?.state === "connected" && connected?.channel === "open") {
+              // Fallback for a client that did not emit its state/channel events.
+              reportPeerStage();
+              reportChannelStage();
+              return true;
+            }
+            return false;
+          } finally {
+            reportPeerStage = null;
+            reportChannelStage = null;
           }
-          return false;
         },
       });
       // A quota or close may have won the race while the SDP answer was in flight; a late

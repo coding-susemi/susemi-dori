@@ -95,6 +95,14 @@ function millisecondsSince(startedAt) {
   return Math.round((performance.now() - startedAt) * 10) / 10;
 }
 
+/** Bounded wait used by the close proof; resolves null when the deadline passes. */
+function duration(ms) {
+  return new Promise((resolveDuration) => {
+    const timer = setTimeout(() => resolveDuration(null), ms);
+    timer.unref?.();
+  });
+}
+
 /** Deliver the original failure only after the teardown proof settled; teardown errors never mask it. */
 function rejectAfterTeardown(teardown, error, reject) {
   void teardown.then(() => reject(error), () => reject(error));
@@ -131,7 +139,10 @@ export class RtcPeerClient extends EventEmitter {
   #state = "new";
   #channel = "closed";
   #closed = false;
-  #exitInfo = null;
+  #observedExit = null;
+  #spawnFailure = null;
+  #closeAck = false;
+  #childError = null;
   #readyInfo = null;
   #generation = 1;
   #stderr = "";
@@ -160,8 +171,9 @@ export class RtcPeerClient extends EventEmitter {
     child.stdout.on("data", (chunk) => this.#onData(chunk));
     child.stderr.on("data", (chunk) => { this.#stderr = (this.#stderr + chunk.toString("utf8")).slice(-8_192); });
     child.stdin.on("error", () => {}); // EPIPE is reported through the exit path below
-    child.on("error", (error) => this.#failSpawn(error));
-    child.on("exit", (code, signal) => this.#onExit(code, signal));
+    child.on("error", (error) => this.#onChildError(error));
+    child.on("exit", (code, signal) => this.#onProcessEnd(code, signal));
+    child.on("close", (code, signal) => this.#onProcessEnd(code, signal));
   }
 
   get pid() { return this.#child.pid; }
@@ -239,7 +251,7 @@ export class RtcPeerClient extends EventEmitter {
   }
 
   waitForConnected({ timeoutMs = DEFAULT_OPEN_TIMEOUT_MS } = {}) {
-    if (this.#closed) return Promise.reject(new RtcError("RTC_PEER_CLOSED", "sidecar is closed"));
+    if (this.#closed) return Promise.reject(this.#closedError());
     if (this.#state === "connected" && this.#channel === "open") {
       return Promise.resolve({ state: this.#state, channel: this.#channel });
     }
@@ -257,7 +269,7 @@ export class RtcPeerClient extends EventEmitter {
   /** Await the sidecar ready handshake with a typed, stage-naming timeout. */
   waitForReady({ timeoutMs = DEFAULT_OPEN_TIMEOUT_MS } = {}) {
     if (this.#readyInfo !== null) return Promise.resolve(this.#readyInfo);
-    if (this.#closed) return Promise.reject(new RtcError("RTC_PEER_CLOSED", "sidecar is closed"));
+    if (this.#closed) return Promise.reject(this.#closedError());
     return new Promise((resolveReady, rejectReady) => {
       let timedOut = false;
       const timer = setTimeout(() => {
@@ -274,29 +286,48 @@ export class RtcPeerClient extends EventEmitter {
   }
 
   async close({ timeoutMs = 5_000 } = {}) {
-    if (this.#closed) return { ...this.#exitInfo, acknowledged: true };
     if (this.#closePromise === null) this.#closePromise = this.#performClose(timeoutMs);
     return this.#closePromise;
   }
 
   async #performClose(timeoutMs) {
-    let acknowledged = true;
-    try {
-      await this.#request("close", {}, 2_000);
-    } catch {
-      acknowledged = false; // the ack may be lost while the peer is tearing down; kill below
+    const alreadyClosed = this.#closed;
+    if (!alreadyClosed) {
+      try {
+        await this.#request("close", {}, 2_000);
+        this.#closeAck = true; // the close RPC response arrived; the exit proof is separate
+      } catch {
+        // the ack may be lost while the peer is tearing down; the exit proof below decides
+      }
     }
-    if (this.#closed) return { ...this.#exitInfo, acknowledged };
-    const timeout = new Promise((resolveTimeout) => {
-      const timer = setTimeout(() => resolveTimeout(null), timeoutMs);
-      timer.unref?.();
+    if (!this.#closed) {
+      const info = await Promise.race([this.exited, duration(timeoutMs)]);
+      if (!info) {
+        this.#child.kill("SIGKILL");
+        await Promise.race([this.exited, duration(1_000)]);
+      }
+    }
+    return this.#closeResult(alreadyClosed);
+  }
+
+  /** Teardown facts: an ack, an observed exit, and a spawn failure are never inferred from each other. */
+  #closeResult(alreadyClosed) {
+    const spawnFailure = this.#spawnFailure;
+    let code = "RTC_PEER_CLOSE_UNCONFIRMED";
+    if (spawnFailure !== null) code = "RTC_PEER_SPAWN_FAILED";
+    else if (this.#observedExit !== null) code = "RTC_PEER_CLOSED";
+    return Object.freeze({
+      code,
+      closed: this.#closed === true,
+      alreadyClosed: alreadyClosed === true,
+      acknowledged: this.#closeAck,
+      closeAck: this.#closeAck,
+      observedExit: this.#observedExit !== null,
+      exitCode: this.#observedExit?.exitCode ?? null,
+      signal: this.#observedExit?.signal ?? null,
+      spawnFailure,
+      childError: this.#childError,
     });
-    const info = await Promise.race([this.exited, timeout]);
-    if (!info) {
-      this.#child.kill("SIGKILL");
-      return { ...(await this.exited), acknowledged };
-    }
-    return { ...info, acknowledged };
   }
 
   forceKill() {
@@ -305,7 +336,7 @@ export class RtcPeerClient extends EventEmitter {
   }
 
   #request(command, params, timeoutMs) {
-    if (this.#closed) return Promise.reject(new RtcError("RTC_PEER_CLOSED", "sidecar is closed"));
+    if (this.#closed) return Promise.reject(this.#closedError());
     const id = ++this.#nextId;
     return new Promise((resolveRequest, rejectRequest) => {
       const timer = setTimeout(() => {
@@ -526,21 +557,26 @@ export class RtcPeerClient extends EventEmitter {
   /** Close the sidecar and prove the exit; never leave a python child behind. */
   async #confirmTeardown(reason) {
     const pid = this.#child.pid ?? null;
-    let info;
+    let teardownError = null;
     try {
-      info = await this.close();
+      await this.close();
     } catch (error) {
-      info = { ...(this.#exitInfo ?? {}), acknowledged: false, teardownError: error instanceof Error ? error.message : String(error) };
+      teardownError = error instanceof Error ? error.message : String(error);
     }
     const confirmation = Object.freeze({
       reason,
       pid,
-      exited: this.#closed === true,
-      exitCode: info?.exitCode ?? null,
-      signal: info?.signal ?? null,
-      acknowledged: info?.acknowledged === true,
+      observedExit: this.#observedExit !== null,
+      exitCode: this.#observedExit?.exitCode ?? null,
+      signal: this.#observedExit?.signal ?? null,
+      spawnFailure: this.#spawnFailure,
+      closeAck: this.#closeAck,
+      acknowledged: this.#closeAck,
+      childError: this.#childError,
+      closed: this.#closed === true,
       lastStage: this.#lastStage,
       elapsedMs: millisecondsSince(this.#startedAt),
+      ...(teardownError === null ? {} : { teardownError }),
     });
     this.emit("teardown", confirmation);
     process.stderr.write(`[rtc-client] teardown ${JSON.stringify(confirmation)}\n`);
@@ -552,16 +588,48 @@ export class RtcPeerClient extends EventEmitter {
     if (this.listenerCount("error") > 0) this.emit("error", error);
   }
 
-  #failSpawn(cause) {
-    const error = new RtcError("RTC_PEER_SPAWN_FAILED", cause.message);
-    this.#rejectReady(error);
-    this.#onExit(null, null);
+  #closedError() {
+    return this.#spawnFailure !== null
+      ? new RtcError("RTC_PEER_SPAWN_FAILED", this.#spawnFailure.message)
+      : new RtcError("RTC_PEER_CLOSED", "sidecar is closed");
   }
 
-  #onExit(code, signal) {
-    if (this.#closed) return;
+  /** A child error is a spawn failure only when no process ever existed; otherwise it is not an exit. */
+  #onChildError(cause) {
+    if (this.#observedExit !== null) return;
+    if (typeof this.#child.pid !== "number") {
+      this.#failSpawn(cause);
+      return;
+    }
+    this.#childError = Object.freeze({ code: cause?.code ?? null, message: cause?.message ?? String(cause) });
+  }
+
+  #failSpawn(cause) {
+    if (this.#spawnFailure !== null || this.#observedExit !== null) return;
+    this.#spawnFailure = Object.freeze({ code: cause?.code ?? null, message: cause?.message ?? String(cause) });
     this.#closed = true;
-    this.#exitInfo = { code: "RTC_PEER_CLOSED", exitCode: code, signal };
+    const error = new RtcError("RTC_PEER_SPAWN_FAILED", this.#spawnFailure.message);
+    this.#rejectReady(error);
+    for (const entry of this.#pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new RtcError("RTC_PEER_SPAWN_FAILED", `${entry.command} rejected: sidecar failed to spawn`));
+    }
+    this.#pending.clear();
+    for (const waiter of this.#waiters) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new RtcError("RTC_PEER_SPAWN_FAILED", "sidecar failed to spawn"));
+    }
+    this.#waiters.clear();
+    this.#clearSilence();
+    const info = this.#terminalInfo();
+    this.#resolveExited(info);
+    this.emit("closed", info);
+  }
+
+  #onProcessEnd(code, signal) {
+    if (this.#spawnFailure !== null || this.#observedExit !== null) return;
+    this.#observedExit = Object.freeze({ exitCode: code ?? null, signal: signal ?? null });
+    this.#closed = true;
     const error = new RtcError("RTC_PEER_CLOSED", `sidecar exited (code ${code}, signal ${signal})`);
     this.#rejectReady(error);
     for (const entry of this.#pending.values()) {
@@ -575,7 +643,20 @@ export class RtcPeerClient extends EventEmitter {
     }
     this.#waiters.clear();
     this.#clearSilence();
-    this.#resolveExited(this.#exitInfo);
-    this.emit("closed", this.#exitInfo);
+    const info = this.#terminalInfo();
+    this.#resolveExited(info);
+    this.emit("closed", info);
+  }
+
+  #terminalInfo() {
+    const spawnFailure = this.#spawnFailure;
+    return Object.freeze({
+      code: spawnFailure !== null ? "RTC_PEER_SPAWN_FAILED" : "RTC_PEER_CLOSED",
+      observedExit: this.#observedExit !== null,
+      exitCode: this.#observedExit?.exitCode ?? null,
+      signal: this.#observedExit?.signal ?? null,
+      spawnFailure,
+      closeAck: this.#closeAck,
+    });
   }
 }

@@ -24,7 +24,11 @@ export const DAVE_DECRYPT_BLOCKED = "DAVE_DECRYPT_BLOCKED";
 export const DEFAULT_FAILURE_TOLERANCE = 36;
 export const DEFAULT_DECRYPT_GRACE_MS = 2_000;
 export const DEFAULT_FAILURE_RUN_GRACE_MS = 2_000;
-const SYSTEM_CLOCK = Object.freeze({ now: () => performance.now() });
+const SYSTEM_CLOCK = Object.freeze({
+  now: () => performance.now(),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (id) => clearTimeout(id),
+});
 
 export class DuplexFault extends Error {
   constructor(code, reason, detail = {}) {
@@ -98,9 +102,12 @@ export function roomOccupancyError(occupants, { ownerId, botId }) {
 
 /** Full DAVE snapshot: the subscribe baseline, gate decision, and ops-log line all use this shape. */
 export function daveSnapshot(state) {
+  const successes = state?.daveDecryptedPackets ?? 0;
+  const failures = state?.decryptFailures ?? 0;
   return {
-    successes: state?.daveDecryptedPackets ?? 0,
-    failures: state?.decryptFailures ?? 0,
+    successes,
+    failures,
+    attempts: state?.nativeStats?.attempts ?? successes + failures,
     passthroughs: state?.unencryptedPassthroughPackets ?? 0,
     consecutiveFailures: state?.wrapper?.consecutiveFailures ?? 0,
     failureTolerance: state?.wrapper?.failureTolerance ?? DEFAULT_FAILURE_TOLERANCE,
@@ -134,7 +141,9 @@ export function createDaveGateState(current) {
     baseline,
     lastSuccesses: baseline.successes,
     lastFailures: baseline.failures,
-    lastPacketAt: null,
+    lastAttempts: baseline.attempts,
+    lastConsecutiveFailures: baseline.consecutiveFailures,
+    lastActivityAt: null,
     flowStartedAt: null,
     flowSuccesses: baseline.successes,
     runStartedAt: null,
@@ -143,9 +152,11 @@ export function createDaveGateState(current) {
 }
 
 /**
- * Stateful gate over dave-observer counters. A new failure run is tolerated when decrypts keep
- * increasing or the run clears; it blocks only once packets keep failing beyond the grace window.
- * A sustained zero-decrypt flow blocks after decryptGraceMs of continuous encrypted packets.
+ * Stateful gate over dave-observer counters. Activity is any delivered AudioData OR counter growth
+ * (attempts/failures/successes/consecutiveFailures), so failed packets that never emit data still
+ * age the run. Genuine silence (no data, no counter growth) never does. A new failure run blocks
+ * only after failureRunGraceMs of continuous activity without decrypt progress; a sustained
+ * zero-decrypt activity flow blocks after decryptGraceMs. Total decryptFailures alone never blocks.
  */
 export function evaluateDaveGate({
   state, current, now, packetFlowing = false,
@@ -156,31 +167,36 @@ export function evaluateDaveGate({
   const snapshot = daveSnapshot(current);
   const next = { ...state };
   const toleratedFailure = snapshot.failures > state.lastFailures;
-  const progressed = snapshot.successes > state.lastSuccesses;
+  const successProgress = snapshot.successes > state.lastSuccesses;
   const counterReset = snapshot.successes < state.lastSuccesses;
-  if (progressed || counterReset) {
-    next.flowStartedAt = now;
-    next.flowSuccesses = snapshot.successes;
-    next.runStartedAt = null;
-  }
+  const counterActivity = snapshot.attempts > state.lastAttempts ||
+    snapshot.failures > state.lastFailures ||
+    snapshot.consecutiveFailures !== state.lastConsecutiveFailures ||
+    successProgress || counterReset;
+  const activity = packetFlowing || counterActivity;
   next.lastSuccesses = snapshot.successes;
   next.lastFailures = snapshot.failures;
-  if (!packetFlowing) {
-    return { reason: null, blockers: [], state: next, toleratedFailure };
-  }
-  if (next.lastPacketAt === null || now - next.lastPacketAt > decryptGraceMs) {
+  next.lastAttempts = snapshot.attempts;
+  next.lastConsecutiveFailures = snapshot.consecutiveFailures;
+  if (successProgress || counterReset) {
     next.flowStartedAt = now;
     next.flowSuccesses = snapshot.successes;
     next.runStartedAt = null;
   }
-  next.lastPacketAt = now;
-  next.packets += 1;
-  if (snapshot.consecutiveFailures > state.baseline.consecutiveFailures && !progressed) {
+  if (!activity) return { reason: null, blockers: [], state: next, toleratedFailure };
+  if (next.lastActivityAt === null || now - next.lastActivityAt > decryptGraceMs) {
+    next.flowStartedAt = now;
+    next.flowSuccesses = snapshot.successes;
+    next.runStartedAt = null;
+  }
+  next.lastActivityAt = now;
+  if (packetFlowing) next.packets += 1;
+  if (snapshot.consecutiveFailures > state.baseline.consecutiveFailures && !successProgress && !counterReset) {
     if (next.runStartedAt === null) next.runStartedAt = now;
     else if (now - next.runStartedAt > failureRunGraceMs) {
       return { reason: "DAVE_FAILURE_RUN_SUSTAINED", blockers: ["DAVE_FAILURE_RUN_SUSTAINED"], state: next, toleratedFailure };
     }
-  } else {
+  } else if (!successProgress && !counterReset) {
     next.runStartedAt = null;
   }
   if (now - next.flowStartedAt > decryptGraceMs && snapshot.successes <= next.flowSuccesses) {
@@ -225,6 +241,7 @@ export async function openDiscordDuplex({
   clock = SYSTEM_CLOCK,
   decryptGraceMs = DEFAULT_DECRYPT_GRACE_MS,
   failureRunGraceMs = DEFAULT_FAILURE_RUN_GRACE_MS,
+  watchdogIntervalMs = 250,
 } = {}) {
   if (daveEncryption !== true) throw new TypeError("discord-duplex requires daveEncryption:true");
   if (selfMute !== false || selfDeaf !== false) {
@@ -245,7 +262,9 @@ export async function openDiscordDuplex({
     await session.close();
     throw new DuplexFault(DAVE_DECRYPT_BLOCKED, "DAVE_SESSION_NOT_READY");
   }
-  return createDiscordDuplex({ session, ownerId, voice, codecFactory, opsLog, clock, decryptGraceMs, failureRunGraceMs });
+  return createDiscordDuplex({
+    session, ownerId, voice, codecFactory, opsLog, clock, decryptGraceMs, failureRunGraceMs, watchdogIntervalMs,
+  });
 }
 
 /** Builds the media adapter over an already-open receive session (mockable without a gateway). */
@@ -253,6 +272,7 @@ export function createDiscordDuplex({
   session, ownerId = session.ownerId, botId, voice = discordVoice, codecFactory = createOpusCodec,
   opsLog = null, clock = SYSTEM_CLOCK,
   decryptGraceMs = DEFAULT_DECRYPT_GRACE_MS, failureRunGraceMs = DEFAULT_FAILURE_RUN_GRACE_MS,
+  watchdogIntervalMs = 250,
 } = {}) {
   const adapter = new EventEmitter();
   const { guildId, channelId, connection, client } = session;
@@ -278,11 +298,11 @@ export function createDiscordDuplex({
   const fenced = new Set();
   const stats = {
     packets: 0, frames: 0, opusPackets: 0, malformedPackets: 0, decodeErrors: 0,
-    streamErrors: 0, freshDecrypts: 0, staleWrites: 0, toleratedFailures: 0,
+    streamErrors: 0, freshDecrypts: 0, staleWrites: 0, toleratedFailures: 0, watchdogChecks: 0,
   };
   let fault = null, closed = false, detached = false, occupied = false;
   let receiveStream = null, streamHandlers = null, currentStream = null, currentGen = -1, activeEpoch = null;
-  let stoppingPlayer = false, outputSequence = 0;
+  let stoppingPlayer = false, outputSequence = 0, watchdogTimer = null;
   let rtpSequence = null, rtpTimestamp = null, firstSsrc = null;
   let pendingPcm = Buffer.alloc(0), pendingTimestamp = 0, pendingSequence = null, pendingSsrc = null;
   let daveGate = createDaveGateState(inspectDaveState(connection, ownerId));
@@ -305,6 +325,7 @@ export function createDiscordDuplex({
   function fail(code, reason, detail = {}) {
     if (fault !== null) return fault;
     fault = new DuplexFault(code, reason, detail);
+    stopWatchdog();
     stopInput();
     stopActivePlayback();
     pendingPcm = Buffer.alloc(0);
@@ -338,6 +359,27 @@ export function createDiscordDuplex({
       adapter.emit("gateOpen", { occupied: true });
     }
     return null;
+  }
+
+  function scheduleWatchdog() {
+    if (closed || fault !== null || watchdogTimer !== null) return;
+    watchdogTimer = clock.setTimeout(() => {
+      watchdogTimer = null;
+      if (closed || fault !== null) return;
+      stats.watchdogChecks += 1;
+      try {
+        checkGates(false);
+      } finally {
+        scheduleWatchdog();
+      }
+    }, watchdogIntervalMs);
+    watchdogTimer?.unref?.();
+  }
+
+  function stopWatchdog() {
+    if (watchdogTimer === null) return;
+    clock.clearTimeout?.(watchdogTimer);
+    watchdogTimer = null;
   }
 
   function stopInput() {
@@ -474,6 +516,7 @@ export function createDiscordDuplex({
     streamHandlers = handlers;
     daveGate = createDaveGateState(inspectDaveState(connection, ownerId));
     logDave("subscribe");
+    scheduleWatchdog();
   }
 
   function onVoiceState(oldState, newState) {
@@ -551,6 +594,7 @@ export function createDiscordDuplex({
   async function close() {
     if (closed) return;
     closed = true;
+    stopWatchdog();
     client?.off?.("voiceStateUpdate", onVoiceState);
     player?.off?.("stateChange", onPlayerState);
     stopInput();

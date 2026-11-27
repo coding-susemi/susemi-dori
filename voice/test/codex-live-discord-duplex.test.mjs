@@ -78,11 +78,32 @@ function voiceState(id, channelId, bot = false) {
 }
 
 function fakeClock() {
-  return {
+  let nextId = 0;
+  const clock = {
     t: 0,
-    now() { return this.t; },
-    advance(ms) { this.t += ms; },
+    timers: new Map(),
+    now() { return clock.t; },
+    setTimeout(fn, ms) {
+      const id = ++nextId;
+      clock.timers.set(id, { fn, at: clock.t + ms });
+      return id;
+    },
+    clearTimeout(id) { clock.timers.delete(id); },
+    advance(ms) {
+      const target = clock.t + ms;
+      for (;;) {
+        const due = [...clock.timers.entries()]
+          .filter(([, timer]) => timer.at <= target)
+          .sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        clock.timers.delete(due[0]);
+        clock.t = due[1].at;
+        due[1].fn();
+      }
+      clock.t = target;
+    },
   };
+  return clock;
 }
 
 function makeHarness({
@@ -98,7 +119,12 @@ function makeHarness({
     protocolVersion,
     session: {
       ready: sessionReady,
-      getDecryptionStats: (userId) => (userId === OWNER_ID ? { ...decryption } : null),
+      getDecryptionStats: (userId) => {
+        if (userId !== OWNER_ID) return null;
+        const snapshot = { ...decryption };
+        snapshot.attempts ??= snapshot.successes + snapshot.failures;
+        return snapshot;
+      },
       canPassthrough: () => passthroughEnabled,
     },
     pendingTransitions: new Map(),
@@ -445,6 +471,41 @@ test("sustained zero-decrypt packet flow blocks after the grace window", async (
   await adapter.close();
 });
 
+test("DAVE failures that never emit receiver data age the watchdog and block both directions", async () => {
+  const h = makeHarness();
+  const adapter = await open(h);
+  assert.equal(adapter.writePcm48({ epoch: "call-1", gen: 1, pcm: makePcm48() }), 1);
+  const frames = [];
+  adapter.on("frames", (batch) => frames.push(...batch));
+  for (let i = 0; i < 40 && adapter.fault === null; i++) {
+    h.decryption.failures = i + 1;
+    h.decryption.attempts = i + 1;
+    h.daveState.consecutiveFailures = i + 1;
+    h.clock.advance(100);
+  }
+  assert.equal(adapter.fault?.code, DAVE_DECRYPT_BLOCKED);
+  assert.equal(adapter.fault?.reason, "DAVE_FAILURE_RUN_SUSTAINED");
+  assert.ok(adapter.stats().watchdogChecks > 0, "the attempt-driven watchdog ran");
+  assert.equal(frames.length, 0, "no receiver data was ever delivered");
+  assert.deepEqual(h.player.stopCalls, [true]);
+  assert.equal(adapter.writePcm48({ epoch: "call-1", gen: 1, pcm: makePcm48() }), 0);
+  h.subscriptions.at(-1).emit("data", new AudioPacket(makeOpus(20), 1, 0, 1111));
+  assert.equal(frames.length, 0);
+  await adapter.close();
+});
+
+test("genuine DAVE silence never trips the failure watchdog", async () => {
+  const h = makeHarness();
+  const adapter = await open(h);
+  h.clock.advance(10_000);
+  assert.equal(adapter.fault, null);
+  assert.ok(adapter.stats().watchdogChecks > 10, "the watchdog polled during silence");
+  assert.equal(adapter.writePcm48({ epoch: "call-1", gen: 1, pcm: makePcm48() }), 1);
+  h.clock.advance(5_000);
+  assert.equal(adapter.fault, null);
+  await adapter.close();
+});
+
 test("DAVE passthrough, enabled passthrough, and stream decrypt errors block at the hard invariants", async () => {
   const h = makeHarness();
   const adapter = await open(h);
@@ -612,10 +673,12 @@ test("pure helpers unwrap RTP counters, classify occupancy, and evaluate the DAV
   const runSustained = evaluateDaveGate({ state: runMid.state, current: { ...base, decryptFailures: 3, wrapper: { ...base.wrapper, consecutiveFailures: 3 } }, now: 3_000, packetFlowing: true });
   assert.equal(runSustained.reason, "DAVE_FAILURE_RUN_SUSTAINED");
 
-  const stalledState = { ...createDaveGateState(base), lastPacketAt: 1_000, flowStartedAt: 0, flowSuccesses: 0 };
+  const stalledState = { ...createDaveGateState(base), lastActivityAt: 1_000, flowStartedAt: 0, flowSuccesses: 0 };
   assert.equal(evaluateDaveGate({ state: stalledState, current: base, now: 2_101, packetFlowing: true }).reason, "DAVE_NO_DECRYPTS");
   const resetState = { ...createDaveGateState(base), lastSuccesses: 5, flowStartedAt: 0, flowSuccesses: 5 };
   assert.equal(evaluateDaveGate({ state: resetState, current: { ...base, daveDecryptedPackets: 1 }, now: 2_101, packetFlowing: true }).reason, null, "a counter reset starts a fresh decrypt window");
+  assert.equal(daveSnapshot({ ...base, nativeStats: { attempts: 7 } }).attempts, 7);
+  assert.equal(daveSnapshot({ ...base, decryptFailures: 2, daveDecryptedPackets: 3 }).attempts, 5);
 
   const packet = normalizeAudioPacket(new AudioPacket(makeOpus(20), 7, 960, 42));
   assert.deepEqual([packet.sequence, packet.timestamp, packet.ssrc], [7, 960, 42]);

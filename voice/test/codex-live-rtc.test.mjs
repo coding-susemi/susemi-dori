@@ -723,6 +723,7 @@ describe("codex live aiortc rtc sidecar", () => {
   it("times out with a typed error naming the last stage and tears the sidecar down", { timeout: 60_000 }, async () => {
     const client = spawnRtcPeer({ python: PYTHON, script: PEER_SCRIPT });
     spawnedPids.add(client.pid);
+    const pid = client.pid;
     await client.waitForReady({ timeoutMs: 20_000 });
     await client.createOffer();
     const logged = [];
@@ -744,13 +745,20 @@ describe("codex live aiortc rtc sidecar", () => {
     assert.equal(error.detail.lastStage, "offer_sdp");
     assert.match(error.message, /last completed stage: offer_sdp/);
     assert.ok(error.detail.stages.stages.some((entry) => entry.stage === "offer_sdp"));
-    assert.equal(error.detail.teardown.exited, true, "teardown must prove the sidecar exit");
-    assert.equal(error.detail.teardown.exitCode, 0);
-    assert.equal(error.detail.teardown.reason, "wait_for_connected_timeout");
-    assert.equal(isAlive(client.pid), false, `sidecar pid ${client.pid} survived the timeout`);
+    const teardown = error.detail.teardown;
+    assert.equal(teardown.observedExit, true, "teardown must prove the observed sidecar exit");
+    assert.equal(teardown.exitCode, 0);
+    assert.equal(teardown.signal, null);
+    assert.equal(teardown.spawnFailure, null);
+    assert.equal(teardown.closeAck, true);
+    assert.equal(teardown.acknowledged, true);
+    assert.equal(teardown.pid, pid);
+    assert.equal(teardown.reason, "wait_for_connected_timeout");
+    assert.equal(isAlive(pid), false, `sidecar pid ${pid} survived the timeout`);
     assert.equal(client.closed, true);
     assert.ok(
-      logged.some((line) => line.startsWith("[rtc-client] teardown ") && line.includes('"exited":true')),
+      logged.some((line) => line.startsWith("[rtc-client] teardown ")
+        && line.includes('"observedExit":true') && line.includes('"closeAck":true')),
       `missing teardown log: ${JSON.stringify(logged.filter((line) => line.includes("teardown")))}`,
     );
   });
@@ -771,7 +779,11 @@ describe("codex live aiortc rtc sidecar", () => {
     assert.ok(error instanceof RtcError);
     assert.equal(error.code, "RTC_TIMEOUT");
     assert.match(error.message, /sidecar ready handshake/);
-    assert.equal(error.detail.teardown.exited, true);
+    assert.equal(error.detail.teardown.observedExit, true);
+    assert.equal(error.detail.teardown.closeAck, false, "a stuck sidecar never acknowledges the close RPC");
+    assert.equal(error.detail.teardown.acknowledged, false);
+    assert.equal(error.detail.teardown.spawnFailure, null);
+    assert.equal(error.detail.teardown.pid, pid);
     assert.equal(error.detail.lastStage, null);
     assert.ok(Date.now() - startedAt < 20_000, "teardown of a stuck sidecar must stay bounded");
     assert.equal(isAlive(pid), false, `python sidecar ${pid} survived teardown`);
@@ -866,13 +878,21 @@ describe("codex live aiortc rtc sidecar", () => {
     const startedAt = Date.now();
     const exited = await client.forceKill();
     assert.equal(exited.code, "RTC_PEER_CLOSED");
+    assert.equal(exited.observedExit, true);
+    assert.equal(exited.spawnFailure, null);
+    assert.equal(exited.closeAck, false);
     const elapsed = Date.now() - startedAt;
     assert.ok(elapsed < 3_000, `rejection took ${elapsed} ms`);
     await assert.rejects(pending, (error) => error instanceof RtcError && error.code === "RTC_PEER_CLOSED");
     await assert.rejects(client.sendEvent({ type: "session.close" }), (error) => error.code === "RTC_PEER_CLOSED");
     assert.equal(client.state, "new");
     assert.equal(isAlive(client.pid), false, `sidecar pid ${client.pid} survived SIGKILL`);
-    await client.close().catch(() => {});
+    const closed = await client.close();
+    assert.equal(closed.observedExit, true);
+    assert.equal(closed.closeAck, false, "SIGKILL leaves no close RPC ack");
+    assert.equal(closed.acknowledged, false, "acknowledged must mean the close RPC, not merely closed");
+    assert.equal(closed.alreadyClosed, true);
+    assert.equal(closed.closed, true);
   });
 
   it("keeps downmix, jitter cap, and silence padding exact in the sidecar module", { timeout: 60_000 }, async () => {
@@ -888,6 +908,34 @@ describe("codex live aiortc rtc sidecar", () => {
     );
   });
 
+  it("reports a failed spawn without inventing a process exit", { timeout: 30_000 }, async () => {
+    const client = spawnRtcPeer({ python: tempRoot, script: PEER_SCRIPT }); // a directory that cannot exec
+    let error;
+    try {
+      await client.ready;
+    } catch (caught) {
+      error = caught;
+    }
+    assert.ok(error instanceof RtcError);
+    assert.equal(error.code, "RTC_PEER_SPAWN_FAILED");
+    assert.equal(client.pid, undefined, "a failed spawn has no pid");
+    assert.equal(client.closed, true);
+    await assert.rejects(
+      client.waitForReady({ timeoutMs: 100 }),
+      (rejection) => rejection instanceof RtcError && rejection.code === "RTC_PEER_SPAWN_FAILED",
+    );
+    const info = await client.close();
+    assert.ok(info.spawnFailure !== null && info.spawnFailure.message.length > 0, "the spawn failure is recorded");
+    assert.equal(info.observedExit, false, "a child error is not a process exit");
+    assert.equal(info.exitCode, null);
+    assert.equal(info.signal, null);
+    assert.equal(info.closeAck, false);
+    assert.equal(info.acknowledged, false);
+    assert.equal(info.alreadyClosed, true);
+    assert.equal(info.closed, true);
+    assert.equal(info.code, "RTC_PEER_SPAWN_FAILED");
+  });
+
   it("keeps the sidecar free of Discord, auth-file, and PiOMO coupling", () => {
     const source = readFileSync(PEER_SCRIPT, "utf8");
     assert.doesNotMatch(source, /^\s*(?:import|from)\s+(?:discord|requests|httpx|websockets|socket)\b/m);
@@ -898,7 +946,14 @@ describe("codex live aiortc rtc sidecar", () => {
     const pair = await startPair();
     const clientExit = await pair.client.close();
     const remoteExit = await pair.remote.close();
+    assert.equal(clientExit.closeAck, true, "the close RPC was acknowledged");
+    assert.equal(clientExit.acknowledged, true);
+    assert.equal(clientExit.observedExit, true, "the exit is a real process event");
     assert.equal(clientExit.exitCode, 0, `sidecar exit ${JSON.stringify(clientExit)} stderr=${pair.client.stderr.slice(-1_500)}`);
+    assert.equal(clientExit.signal, null);
+    assert.equal(clientExit.spawnFailure, null);
+    assert.equal(clientExit.alreadyClosed, false);
+    assert.equal(clientExit.closed, true);
     assert.equal(remoteExit, 0, `remote peer exit ${remoteExit}`);
   });
 });

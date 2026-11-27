@@ -56,6 +56,14 @@ const GATE_CONDITION_STAGE = Object.freeze({
   "data-channel": "data-channel",
 });
 const REALTIME_VERSION = "v3";
+
+function defaultMonotonicNowMs() {
+  return Number(process.hrtime.bigint()) / 1_000_000;
+}
+
+function defaultWallNowMs() {
+  return Date.now();
+}
 const EXECUTION_ITEM_TYPES = Object.freeze([
   "commandExecution",
   "fileChange",
@@ -187,17 +195,36 @@ export class LiveOpenGate {
    *   label?: string,
    *   onStage?: (payload: { stage: string, snapshot: object }) => void,
    *   onFail?: (snapshot: object) => void,
+   *   monotonicNow?: () => number,
+   *   wallNow?: () => number,
    * }} options
    */
   constructor(options) {
-    const { threadId, timeoutMs = 0, label = "realtime", onStage = null, onFail = null } = options;
+    const {
+      threadId,
+      timeoutMs = 0,
+      label = "realtime",
+      onStage = null,
+      onFail = null,
+      monotonicNow = defaultMonotonicNowMs,
+      wallNow = defaultWallNowMs,
+    } = options;
     if (typeof threadId !== "string" || threadId.length === 0) throw new TypeError("LiveOpenGate needs a threadId");
+    if (typeof monotonicNow !== "function" || typeof wallNow !== "function") {
+      throw new TypeError("LiveOpenGate clocks must be functions");
+    }
     this.threadId = threadId;
     this.label = label;
     this.timeoutMs = timeoutMs;
-    this.openedAt = Date.now();
+    this.monotonicNow = monotonicNow;
+    this.wallNow = wallNow;
+    this.openedMonoMs = monotonicNow();
+    this.openedAt = new Date(wallNow()).toISOString();
+    this.settledMonoMs = null;
+    this.settledWallMs = null;
     this.received = new Set();
     this.stageRecords = [];
+    this._stageMono = new Map();
     this.answerSdp = null;
     this.error = null;
     this.settled = false;
@@ -237,20 +264,25 @@ export class LiveOpenGate {
     if (this.settled) return false;
     if (typeof stage !== "string" || stage.length === 0) throw new TypeError("LiveOpenGate.mark needs a stage");
     if (this.stageRecords.some((record) => record.stage === stage)) return false;
-    const at = Date.now();
-    const previousAt = this.stageRecords.length > 0 ? Date.parse(this.stageRecords.at(-1).at) : this.openedAt;
+    const monoMs = this.monotonicNow();
+    const wallMs = this.wallNow();
+    const previousStage = this.stageRecords.at(-1)?.stage ?? null;
+    const previousMonoMs = previousStage === null ? this.openedMonoMs : this._stageMono.get(previousStage);
     const record = {
       stage,
-      at: new Date(at).toISOString(),
-      elapsedMs: Math.max(0, at - this.openedAt),
-      sincePreviousMs: Math.max(0, at - previousAt),
+      at: new Date(wallMs).toISOString(),
+      elapsedMs: Math.max(0, Math.round(monoMs - this.openedMonoMs)),
+      sincePreviousMs: Math.max(0, Math.round(monoMs - previousMonoMs)),
       ...(detail ? { detail } : {}),
     };
     this.stageRecords.push(record);
+    this._stageMono.set(stage, monoMs);
     if (condition) this.received.add(condition);
     if (this.received.size === GATE_CONDITIONS.length) {
       this.state = "open";
       this.settled = true;
+      this.settledMonoMs = monoMs;
+      this.settledWallMs = wallMs;
       this._clearTimer();
       this._resolve(this._doneWaiters, { sdp: this.answerSdp, missing: [] });
     }
@@ -308,40 +340,54 @@ export class LiveOpenGate {
    *   timeoutMs: number,
    *   openedAt: string,
    *   now: string,
-   *   elapsedMs: number,
+   *   totalElapsedMs: number,
    *   lastCompletedStage: string | null,
    *   pendingStage: string | null,
    *   pendingStages: string[],
    *   pendingElapsedMs: number,
+   *   pendingSinceStage: string | null,
    *   stages: Array<{ stage: string, at: string, elapsedMs: number, sincePreviousMs: number, detail?: object }>,
    *   error: { code: string, message: string } | null,
    * }}
    */
   snapshot() {
-    const now = Date.now();
+    const wallMs = this.settledWallMs ?? this.wallNow();
+    const monoMs = this.settledMonoMs ?? this.monotonicNow();
     const last = this.stageRecords.at(-1) ?? null;
     const pending = this.pendingStages;
-    return {
+    const pendingBase = pending.length > 0 ? this._pendingBaseMono() : { monoMs, stage: null };
+    const snapshot = {
       threadId: this.threadId,
       label: this.label,
       state: this.state,
       timeoutMs: this.timeoutMs,
-      openedAt: new Date(this.openedAt).toISOString(),
-      now: new Date(now).toISOString(),
-      elapsedMs: Math.max(0, now - this.openedAt),
+      openedAt: this.openedAt,
+      now: new Date(wallMs).toISOString(),
+      totalElapsedMs: Math.max(0, Math.round(monoMs - this.openedMonoMs)),
       lastCompletedStage: last?.stage ?? null,
       pendingStage: pending[0] ?? null,
       pendingStages: pending,
-      pendingElapsedMs: Math.max(0, now - this.openedAt),
+      pendingElapsedMs: pending.length > 0 ? Math.max(0, Math.round(monoMs - pendingBase.monoMs)) : 0,
+      pendingSinceStage: pendingBase.stage,
       stages: this.stageRecords.map((record) => ({ ...record })),
       error: this.error ? { code: this.error.code, message: this.error.message } : null,
     };
+    // Compatibility accessor for the in-process ops logger (out-of-scope consumer); serialized
+    // snapshots expose only the canonical totalElapsedMs, never a second total-age field.
+    Object.defineProperty(snapshot, "elapsedMs", {
+      value: snapshot.totalElapsedMs,
+      enumerable: false,
+      configurable: true,
+    });
+    return snapshot;
   }
 
   fail(error) {
     if (this.settled) return;
     this.settled = true;
     this.state = "failed";
+    this.settledMonoMs = this.monotonicNow();
+    this.settledWallMs = this.wallNow();
     this.error = error;
     const snapshot = this.snapshot();
     if (error instanceof LiveError) {
@@ -350,6 +396,9 @@ export class LiveOpenGate {
       error.detail.lastCompletedElapsedMs ??= snapshot.stages.at(-1)?.elapsedMs ?? null;
       error.detail.pendingStage ??= snapshot.pendingStage;
       error.detail.pendingStages ??= snapshot.pendingStages;
+      error.detail.totalElapsedMs ??= snapshot.totalElapsedMs;
+      error.detail.pendingElapsedMs ??= snapshot.pendingElapsedMs;
+      error.detail.pendingSinceStage ??= snapshot.pendingSinceStage;
       error.detail.stages ??= snapshot.stages;
     }
     this._clearTimer();
@@ -379,30 +428,42 @@ export class LiveOpenGate {
   }
 
   _timeoutFailure(timeoutMs) {
-    const now = Date.now();
+    const monoMs = this.monotonicNow();
     const last = this.stageRecords.at(-1) ?? null;
     const pending = this.pendingStages;
     const pendingStage = pending[0] ?? null;
-    const waitedMs = Math.max(0, now - this.openedAt);
+    const totalElapsedMs = Math.max(0, Math.round(monoMs - this.openedMonoMs));
+    const pendingBase = pendingStage === null ? { monoMs, stage: null } : this._pendingBaseMono();
+    const pendingElapsedMs = pendingStage === null ? 0 : Math.max(0, Math.round(monoMs - pendingBase.monoMs));
     const stagesText = this.stageRecords.map((record) => `${record.stage}@${record.elapsedMs}ms`).join(", ") || "none";
     const pendingText = pendingStage === null
       ? "pending stage=none"
-      : `pending stage=${pendingStage} (waited ${waitedMs}ms${pending.length > 1 ? `; also pending: ${pending.slice(1).join(", ")}` : ""})`;
-    const summary = `last completed stage=${last?.stage ?? "none"}${last ? ` (elapsed ${last.elapsedMs}ms)` : ""}; ${pendingText}; stages=${stagesText}`;
+      : `pending stage=${pendingStage} (waiting ${pendingElapsedMs}ms from ${pendingBase.stage}${pending.length > 1 ? `; also pending: ${pending.slice(1).join(", ")}` : ""})`;
+    const summary = `last completed stage=${last?.stage ?? "none"}${last ? ` (elapsed ${last.elapsedMs}ms)` : ""}; ${pendingText}; total=${totalElapsedMs}ms; stages=${stagesText}`;
     return {
       summary,
       detail: {
         threadId: this.threadId,
         timeoutMs,
-        elapsedMs: waitedMs,
+        totalElapsedMs,
         lastCompletedStage: last?.stage ?? null,
         lastCompletedElapsedMs: last?.elapsedMs ?? null,
         pendingStage,
         pendingStages: pending,
-        pendingElapsedMs: waitedMs,
+        pendingElapsedMs,
+        pendingSinceStage: pendingBase.stage,
         stages: this.stageRecords.map((record) => ({ ...record })),
       },
     };
+  }
+
+  _pendingBaseMono() {
+    const pendingCondition = this.missing[0] ?? null;
+    if (pendingCondition === null) return { monoMs: this.settledMonoMs ?? this.monotonicNow(), stage: null };
+    const index = GATE_CONDITIONS.indexOf(pendingCondition);
+    if (index <= 0) return { monoMs: this.openedMonoMs, stage: "gate-start" };
+    const stage = GATE_CONDITION_STAGE[GATE_CONDITIONS[index - 1]];
+    return { monoMs: this._stageMono.get(stage) ?? this.openedMonoMs, stage };
   }
 
   _clearTimer() {
@@ -924,8 +985,13 @@ export class CodexAppServer extends EventEmitter {
    * Stage snapshot for the ops log (another unit wires this into opsLog).
    *
    * Shape: `{ threadId, label, state: "pending"|"open"|"failed", timeoutMs, openedAt, now,
-   * elapsedMs, lastCompletedStage, pendingStage, pendingStages, pendingElapsedMs, stages:
-   * [{ stage, at, elapsedMs, sincePreviousMs, detail? }], error: { code, message }|null }`.
+   * totalElapsedMs, lastCompletedStage, pendingStage, pendingStages, pendingElapsedMs,
+   * pendingSinceStage, stages: [{ stage, at, elapsedMs, sincePreviousMs, detail? }],
+   * error: { code, message }|null }`. `totalElapsedMs` is the whole gate age; stage
+   * `elapsedMs` is since gate start; `sincePreviousMs` is since the previous stage; and
+   * `pendingElapsedMs` is the pending stage's wait measured from its predecessor's completion
+   * (or `gate-start`), not the total gate age. Durations are monotonic; `at`/`openedAt`/`now`
+   * are wall-clock ISO labels.
    * `stage` is one of `start-rpc-sent`, `start-ack`, `started`, `sdp-answer`, `peer`,
    * `data-channel`, or `failed` in the event stream. Returns null before any realtime start.
    */
