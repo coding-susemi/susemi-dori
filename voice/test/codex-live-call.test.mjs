@@ -1099,13 +1099,13 @@ describe("codex-discord CLI", () => {
     const opsLog = { line: (message) => lines.push(message), fail: () => {}, close: () => {} };
     registerCallLogging(call, opsLog);
     const tokenish = "Zx9Qm2Lp7Vt4Rw8Ns1Kd6Hf3Gb5Jc0Ya";
-    call.emit("delegation-result", { disposition: tokenish, code: "arbitrarylowercase" });
+    call.emit("delegation-result", { disposition: tokenish, code: "ZZZ_UNKNOWN_CODE_1" });
     call.emit("backing-turn-started", { turnId: tokenish });
     call.emit("backing-turn-completed", { turnId: "3f2504e0-4f89-11d3-9a0c-0305e82c3301", status: "interrupted", items: 0 });
     assert.equal(lines[0], "call: delegation-result disposition=unknown code=none");
     assert.match(lines[1], /^call: backing-turn started id=sha256:[0-9a-f]{8}$/u);
     assert.equal(lines[2], "call: backing-turn completed id=3f2504e0-4f89-11d3-9a0c-0305e82c3301 status=interrupted items=0");
-    for (const line of lines) assert.doesNotMatch(line, /Zx9Qm2Lp|arbitrarylowercase/u, `arbitrary token reached the log: ${line}`);
+    for (const line of lines) assert.doesNotMatch(line, /Zx9Qm2Lp|ZZZ_UNKNOWN_CODE_1/u, `arbitrary token reached the log: ${line}`);
   });
 
   it("logs transcript metadata only by default, so no spoken text can reach the ops log", () => {
