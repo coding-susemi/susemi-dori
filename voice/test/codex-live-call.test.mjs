@@ -1004,6 +1004,8 @@ describe("Korean realtime call lifecycle", () => {
     assert.equal(sanitized.pendingStage, "unknown");
     assert.deepEqual(sanitized.pendingStages, ["peer"]);
     assert.deepEqual(sanitized.teardown, { stopAttempted: true, childExited: false });
+    const teardownOnly = safeDetail({ teardown: { REVIEW_SENTINEL: true, stopAttempted: true, childExited: "text" } });
+    assert.deepEqual(teardownOnly, { teardown: { stopAttempted: true } }, "unknown teardown keys are dropped");
     assert.equal(sanitized.error.code, "none");
     assert.match(sanitized.error.message, /^length=\d+$/u);
     assert.equal(sanitized.stageSnapshot.stages[0].stage, "started");

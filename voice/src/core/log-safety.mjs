@@ -79,6 +79,9 @@ const SAFE_DETAIL_KEYS = new Set([
 ]);
 const STAGE_VALUE_KEYS = new Set(["lastCompletedStage", "pendingStage", "stage", "pendingSinceStage"]);
 const TIME_KEYS = new Set(["at", "openedAt", "now"]);
+const TEARDOWN_FLAGS = new Set([
+  "stopAttempted", "stopAcknowledged", "appServerClosed", "childExited", "cwdRemoved",
+]);
 const NESTED_KEYS = new Set(["stages", "stageSnapshot", "error"]);
 
 export function safeDetail(value, depth = 0) {
@@ -93,7 +96,7 @@ export function safeDetail(value, depth = 0) {
     if (!SAFE_DETAIL_KEYS.has(key)) continue;
     if (key === "teardown") {
       out[key] = entry && typeof entry === "object"
-        ? Object.fromEntries(Object.entries(entry).filter(([, flag]) => typeof flag === "boolean"))
+        ? Object.fromEntries(Object.entries(entry).filter(([flag, value]) => TEARDOWN_FLAGS.has(flag) && typeof value === "boolean"))
         : {};
     } else if (STAGE_VALUE_KEYS.has(key)) {
       out[key] = STAGE_NAMES.has(String(entry)) ? String(entry) : "unknown";
