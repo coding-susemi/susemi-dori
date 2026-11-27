@@ -268,6 +268,48 @@ describe("realtime V3 start and five-condition open gate", () => {
     assert.equal(params.params.model, "gpt-live-1-codex");
   });
 
+  it("records per-stage timestamps for the five gate conditions", { timeout: 20_000 }, async () => {
+    const context = await bootThread();
+    const emitted = [];
+    const callbackStages = [];
+    context.app.on("realtime-stage", ({ stage, snapshot }) => emitted.push({ stage, state: snapshot.state }));
+    const opened = await openRealtime(context.app, {
+      onStage: ({ stage }) => callbackStages.push(stage),
+      mediaReady: async (answer, reportStage) => {
+        assert.match(answer, /^v=0/);
+        assert.equal(reportStage("peer-connected"), true);
+        assert.equal(reportStage("data-channel-open"), true);
+        return true;
+      },
+    });
+    const snapshot = context.app.realtimeStageSnapshot();
+    assert.equal(snapshot.state, "open");
+    assert.deepEqual(snapshot.stages.map((stage) => stage.stage), [
+      "start-rpc-sent",
+      "start-ack",
+      "started",
+      "sdp-answer",
+      "peer",
+      "data-channel",
+    ]);
+    assert.equal(snapshot.lastCompletedStage, "data-channel");
+    assert.deepEqual(snapshot.pendingStages, []);
+    for (const stage of snapshot.stages) {
+      assert.ok(Number.isInteger(stage.elapsedMs) && stage.elapsedMs >= 0, stage.stage);
+      assert.ok(Number.isInteger(stage.sincePreviousMs) && stage.sincePreviousMs >= 0, stage.stage);
+      assert.ok(Number.isFinite(Date.parse(stage.at)), stage.stage);
+    }
+    assert.equal(opened.stageSnapshot.state, "open");
+    assert.deepEqual(callbackStages, snapshot.stages.map((stage) => stage.stage));
+    assert.ok(emitted.some((event) => event.stage === "data-channel" && event.state === "open"));
+  });
+
+  it("defaults the realtime start budget to 45 seconds", () => {
+    const app = new CodexAppServer({ env: process.env });
+    assert.equal(app.timeouts.sdpMs, 45_000);
+    assert.equal(app.realtimeStageSnapshot(), null);
+  });
+
   it("opens when the server notifications arrive before the start acknowledgement", { timeout: 20_000 }, async () => {
     const context = await bootThread({ FAKE_CODEX_REALTIME_ORDER: "before" });
     const opened = await openRealtime(context.app);
@@ -290,6 +332,40 @@ describe("realtime V3 start and five-condition open gate", () => {
     const context = await bootThread({ FAKE_CODEX_REALTIME_MODE: "no-sdp" }, { sdpMs: 150 });
     await expectLiveError(openRealtime(context.app), "LIVE_TIMEOUT");
     assertStoppedAndCleaned(context.app, context.logPath);
+  });
+
+  it("names the last completed and pending stage and confirms teardown on timeout", { timeout: 20_000 }, async () => {
+    const context = await bootThread({ FAKE_CODEX_REALTIME_MODE: "no-sdp" }, { sdpMs: 220 });
+    const teardownEvent = nextEvent(context.app, "realtime-teardown");
+    const error = await expectLiveError(openRealtime(context.app), "LIVE_TIMEOUT");
+    assert.match(error.message, /within 220ms/);
+    assert.match(error.message, /last completed stage=started/);
+    assert.match(error.message, /pending stage=sdp-answer/);
+    assert.match(error.message, /stages=start-rpc-sent@\d+ms, start-ack@\d+ms, started@\d+ms/);
+    assert.match(error.message, /teardown=stop:acked,child:exited,cwd:removed/);
+
+    assert.equal(error.detail.timeoutMs, 220);
+    assert.equal(error.detail.lastCompletedStage, "started");
+    assert.equal(error.detail.pendingStage, "sdp-answer");
+    assert.deepEqual(error.detail.pendingStages, ["sdp-answer", "peer", "data-channel"]);
+    assert.equal(error.detail.stageSnapshot.state, "failed");
+    assert.equal(error.detail.teardown.stopAcknowledged, true);
+
+    const snapshot = context.app.realtimeStageSnapshot();
+    assert.equal(snapshot.state, "failed");
+    assert.equal(snapshot.lastCompletedStage, "started");
+    assert.equal(snapshot.error.code, "LIVE_TIMEOUT");
+
+    const [teardown] = await withDeadline(teardownEvent, 2_000, "teardown event");
+    assert.equal(teardown.stopAttempted, true);
+    assert.equal(teardown.stopAcknowledged, true);
+    assert.equal(teardown.appServerClosed, true);
+    assert.equal(teardown.childExited, true);
+    assert.equal(teardown.cwdRemoved, true);
+    assert.equal(teardown.stageSnapshot.state, "failed");
+    assert.equal(context.app.exited, true);
+    assert.equal(existsSync(context.app.cwd), false);
+    assert.equal(clientRequests(context.logPath, "thread/realtime/stop").length, 1);
   });
 
   it("blocks a second SDP answer with LIVE_UNSAFE", { timeout: 20_000 }, async () => {

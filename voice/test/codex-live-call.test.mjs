@@ -11,7 +11,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { FRAME_BYTES } from "../src/core/pcm.mjs";
 import { LiveError } from "../src/adapters/codex-live/errors.mjs";
-import { createCodexDiscordCall } from "../src/front/codex-discord-call.mjs";
+import { DEFAULT_READY_TIMEOUT_MS, createCodexDiscordCall } from "../src/front/codex-discord-call.mjs";
 import {
   AGENT_INSTR_SKIP,
   buildBackingThreadInstructions,
@@ -131,9 +131,59 @@ function fakeRtc() {
   return { rtc, calls, emit: (...args) => bus.emit(...args) };
 }
 
-function fakeAppServer({ guard, guardAbsent = false } = {}) {
+function createMemoryLog() {
+  const lines = [];
+  const fails = [];
+  return {
+    lines,
+    fails,
+    line(message) { lines.push(message); },
+    fail(message) { fails.push(message); },
+  };
+}
+
+function fakeAppServer({ guard, guardAbsent = false, startRealtime } = {}) {
   const bus = new EventEmitter();
-  const calls = { start: 0, startThread: 0, startRealtime: 0, close: 0, confirmBackingGuard: 0, params: null, threadOptions: null };
+  const calls = {
+    start: 0, startThread: 0, startRealtime: 0, close: 0, confirmBackingGuard: 0,
+    params: null, threadOptions: null, stages: [], lastStageSnapshot: null,
+  };
+  const gateStages = ["start-ack", "started", "sdp-answer", "peer", "data-channel"];
+  const openedAt = Date.UTC(2026, 10, 28, 0, 0, 0);
+  const stageRecords = [];
+  const emitStage = (stage, onStage = null) => {
+    if (stageRecords.some((record) => record.stage === stage)) return false;
+    const sequence = stageRecords.length + 1;
+    const record = {
+      stage,
+      at: new Date(openedAt + sequence * 1_000).toISOString(),
+      elapsedMs: sequence * 1_000,
+      sincePreviousMs: 1_000,
+    };
+    stageRecords.push(record);
+    const received = new Set(stageRecords.map((row) => row.stage).filter((name) => gateStages.includes(name)));
+    const pending = gateStages.filter((name) => !received.has(name));
+    const snapshot = {
+      threadId: "thread-1",
+      label: "thread/realtime/start",
+      state: pending.length === 0 ? "open" : "pending",
+      timeoutMs: 45_000,
+      openedAt: new Date(openedAt).toISOString(),
+      now: record.at,
+      elapsedMs: sequence * 1_000,
+      lastCompletedStage: stage,
+      pendingStage: pending[0] ?? null,
+      pendingStages: pending,
+      pendingElapsedMs: sequence * 1_000,
+      stages: stageRecords.map((row) => ({ ...row })),
+      error: null,
+    };
+    calls.stages.push(stage);
+    calls.lastStageSnapshot = snapshot;
+    bus.emit("realtime-stage", { stage, snapshot });
+    onStage?.({ stage, snapshot });
+    return snapshot;
+  };
   const app = {
     closed: false,
     on: (...args) => bus.on(...args),
@@ -150,8 +200,31 @@ function fakeAppServer({ guard, guardAbsent = false } = {}) {
     async startRealtime(options) {
       calls.startRealtime += 1;
       calls.params = options;
-      await options.mediaReady("answer-sdp");
-      return { answerSdp: "answer-sdp", threadId: "thread-1", realtimeSessionId: "rt-1" };
+      if (typeof startRealtime === "function") {
+        return startRealtime(options, { app, calls, emitStage, gateStages, openedAt, emit: (...args) => bus.emit(...args) });
+      }
+      emitStage("start-rpc-sent", options.onStage);
+      emitStage("start-ack", options.onStage);
+      emitStage("started", options.onStage);
+      emitStage("sdp-answer", options.onStage);
+      const reportStage = (marker) => {
+        const stage = marker === "peer-connected" || marker === "ice-connected"
+          ? "peer"
+          : marker === "data-channel-open" || marker === "oai-events-open"
+            ? "data-channel"
+            : marker;
+        return emitStage(stage, options.onStage) !== false;
+      };
+      await options.mediaReady("answer-sdp", reportStage);
+      return {
+        answerSdp: "answer-sdp",
+        threadId: "thread-1",
+        realtimeSessionId: "rt-1",
+        stageSnapshot: calls.lastStageSnapshot,
+      };
+    },
+    realtimeStageSnapshot() {
+      return calls.lastStageSnapshot;
     },
     async confirmBackingGuard() {
       calls.confirmBackingGuard += 1;
@@ -201,9 +274,14 @@ function fakeHandoff({ result = { disposition: "delivered", clientMessageId: "vo
 
 function harness(overrides = {}) {
   const order = overrides.order ?? [];
+  const log = overrides.log ?? createMemoryLog();
   const duplex = fakeDuplex();
   const rtc = fakeRtc();
-  const app = fakeAppServer({ guard: overrides.guard, guardAbsent: overrides.guardAbsent });
+  const app = fakeAppServer({
+    guard: overrides.guard,
+    guardAbsent: overrides.guardAbsent,
+    startRealtime: overrides.startRealtime,
+  });
   const handoff = fakeHandoff({ ...(overrides.handoff ?? {}), order });
   const calls = { stack: 0, run: 0, tone: 0, notice: 0 };
   const connectBody = async () => ({ client: {}, socket: {}, generation: Symbol("body") });
@@ -253,9 +331,10 @@ function harness(overrides = {}) {
       ...overrides.adapters,
     },
     fallback: { voiceDir: VOICE_ROOT, env: {} },
-    timeouts: { closeMs: 1_000, stateMs: 2_000, readyMs: 2_000 },
+    log,
+    timeouts: overrides.timeouts ?? { closeMs: 1_000, stateMs: 2_000, readyMs: 2_000 },
   });
-  return { call, duplex, rtc, app, handoff, calls, order, connectBody, expectedSteerBuild, confirmation };
+  return { call, duplex, rtc, app, handoff, calls, order, log, connectBody, expectedSteerBuild, confirmation };
 }
 
 describe("Korean realtime call lifecycle", () => {
@@ -291,6 +370,92 @@ describe("Korean realtime call lifecycle", () => {
     assert.equal(h.calls.run, 0);
     assert.equal(h.call.snapshot().live.threadId, "thread-1");
     assert.equal(h.call.snapshot().live.realtimeSessionId, "rt-1");
+  });
+
+  it("logs the realtime stage sequence with timestamps during a normal open", async () => {
+    const h = harness();
+    const summary = await h.call.start();
+    assert.equal(summary.state, "LIVE");
+    const stageLines = h.log.lines.filter((message) => message.startsWith("realtime-stage "));
+    const stages = stageLines.map((message) => /stage=([^ ]+)/u.exec(message)?.[1]);
+    assert.deepEqual(stages, ["start-rpc-sent", "start-ack", "started", "sdp-answer", "peer", "data-channel"]);
+    for (const message of stageLines) {
+      assert.match(message, /at=\d{4}-\d{2}-\d{2}T[\d:.]+Z/u);
+      assert.match(message, /elapsedMs=\d+/u);
+      assert.match(message, /last=\S+/u);
+      assert.match(message, /pending=\S+/u);
+    }
+    assert.deepEqual(h.app.calls.stages, ["start-rpc-sent", "start-ack", "started", "sdp-answer", "peer", "data-channel"]);
+  });
+
+  it("writes the last completed stage and teardown to ops log and stopReason on an SDP timeout", async () => {
+    const teardown = {
+      stopAttempted: true,
+      stopAcknowledged: true,
+      appServerClosed: true,
+      childExited: true,
+      cwdRemoved: true,
+    };
+    const h = harness({
+      startRealtime: async (options, fake) => {
+        fake.emitStage("start-rpc-sent", options.onStage);
+        fake.emitStage("start-ack", options.onStage);
+        fake.emitStage("started", options.onStage);
+        const failedSnapshot = {
+          ...fake.calls.lastStageSnapshot,
+          state: "failed",
+          now: new Date(fake.openedAt + 45_000).toISOString(),
+          elapsedMs: 45_000,
+          lastCompletedStage: "started",
+          pendingStage: "sdp-answer",
+          pendingStages: ["sdp-answer", "peer", "data-channel"],
+          pendingElapsedMs: 45_000,
+          error: { code: "LIVE_TIMEOUT", message: "gate did not open within 45000ms" },
+        };
+        fake.calls.lastStageSnapshot = failedSnapshot;
+        fake.emit("realtime-stage", { stage: "failed", snapshot: failedSnapshot });
+        options.onStage?.({ stage: "failed", snapshot: failedSnapshot });
+        throw new LiveError(
+          "LIVE_TIMEOUT",
+          "thread/realtime/start: gate did not open within 45000ms; last completed stage=started (elapsed 3000ms); pending stage=sdp-answer; stages=start-rpc-sent@1000ms, start-ack@2000ms, started@3000ms; teardown=stop:acked,child:exited,cwd:removed",
+          {
+            stageSnapshot: failedSnapshot,
+            lastCompletedStage: "started",
+            lastCompletedElapsedMs: 3_000,
+            pendingStage: "sdp-answer",
+            pendingStages: ["sdp-answer", "peer", "data-channel"],
+            stages: failedSnapshot.stages,
+            teardown,
+          },
+        );
+      },
+    });
+    const summary = await h.call.start();
+    assert.equal(summary.state, "CLOSED");
+    assert.equal(summary.code, "LIVE_TIMEOUT");
+    assert.equal(summary.stopReason.code, "LIVE_TIMEOUT");
+    assert.equal(summary.stopReason.detail.lastCompletedStage, "started");
+    assert.equal(summary.stopReason.detail.pendingStage, "sdp-answer");
+    assert.deepEqual(summary.stopReason.detail.pendingStages, ["sdp-answer", "peer", "data-channel"]);
+    assert.deepEqual(summary.stopReason.detail.teardown, teardown);
+    assert.ok(summary.stopReason.detail.stageSnapshot.stages.length >= 3);
+    assert.ok(summary.stopReason.detail.stageSnapshot.stages.every((row) => Number.isFinite(row.elapsedMs)));
+
+    const failureLine = h.log.fails.find((message) => message.startsWith("realtime-stage-failure: "));
+    assert.ok(failureLine, "ops log has the realtime-stage-failure line");
+    const failure = JSON.parse(failureLine.slice("realtime-stage-failure: ".length));
+    assert.equal(failure.context, "start-failure");
+    assert.equal(failure.code, "LIVE_TIMEOUT");
+    assert.equal(failure.detail.lastCompletedStage, "started");
+    assert.equal(failure.detail.pendingStage, "sdp-answer");
+    assert.deepEqual(failure.detail.teardown, teardown);
+    assert.ok(failure.detail.stageSnapshot.stages.some((row) => row.stage === "started"));
+    assert.equal(h.calls.stack, 0);
+    assert.equal(h.calls.run, 0);
+  });
+
+  it("uses a 45 s ready budget", () => {
+    assert.equal(DEFAULT_READY_TIMEOUT_MS, 45_000);
   });
 
   it("cuts only the matching playback generation on barge-in and never cancels body work", async () => {

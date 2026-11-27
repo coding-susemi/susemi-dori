@@ -12,7 +12,9 @@ import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { FRAME_BYTES } from "../src/core/pcm.mjs";
 import {
+  DEFAULT_OPEN_TIMEOUT_MS,
   DEFAULT_TURN_SILENCE_MS,
+  RTC_STAGES,
   RtcError,
   spawnRtcPeer,
 } from "../src/adapters/codex-live/rtc-client.mjs";
@@ -552,6 +554,22 @@ function isAlive(pid) {
   }
 }
 
+/** Process-table probe: proves no python interpreter still runs the given script. */
+async function pythonCommandLines() {
+  const [command, args] = process.platform === "win32"
+    ? ["powershell", ["-NoProfile", "-NonInteractive", "-Command",
+      "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Select-Object -ExpandProperty CommandLine"]]
+    : ["ps", ["-eo", "pid=,args="]];
+  return new Promise((resolveLines, rejectLines) => {
+    const child = spawn(command, args, { shell: false, windowsHide: true });
+    let stdout = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.on("error", rejectLines);
+    child.on("close", () => resolveLines(stdout.split(/\r?\n/)));
+  });
+}
+
 describe("codex live aiortc rtc sidecar", () => {
   it("negotiates loopback, relays oai-events, and carries 48k PCM both ways", { timeout: 90_000 }, async () => {
     const pair = await startPair({
@@ -671,6 +689,95 @@ describe("codex live aiortc rtc sidecar", () => {
     } finally {
       await stopPair(pair);
     }
+  });
+
+  it("reports open-stage timings in causal order on a loopback negotiation", { timeout: 90_000 }, async () => {
+    assert.equal(DEFAULT_OPEN_TIMEOUT_MS, 45_000);
+    const pair = await startPair();
+    try {
+      const snapshot = pair.client.stageTimings();
+      assert.equal(snapshot.clock, "monotonic");
+      assert.equal(snapshot.lastStage, "first_inbound_frame");
+      assert.deepEqual(
+        snapshot.stages.map((entry) => entry.stage),
+        [...RTC_STAGES],
+        `observed stage order: ${JSON.stringify(snapshot.stages)}`,
+      );
+      for (let index = 0; index < snapshot.stages.length; index += 1) {
+        const entry = snapshot.stages[index];
+        assert.ok(entry.atMs >= 0, `${entry.stage} has a negative offset`);
+        if (index === 0) continue;
+        const previous = snapshot.stages[index - 1];
+        assert.ok(entry.atMs >= previous.atMs, `${entry.stage} recorded before ${previous.stage}`);
+        assert.equal(entry.sincePreviousMs, Math.round((entry.atMs - previous.atMs) * 10) / 10);
+      }
+      assert.ok(snapshot.elapsedMs >= snapshot.stages.at(-1).atMs);
+      assert.equal(Object.isFrozen(snapshot), true);
+      assert.equal(Object.isFrozen(snapshot.stages), true);
+      assert.equal(pair.client.lastStage, "first_inbound_frame");
+    } finally {
+      await stopPair(pair);
+    }
+  });
+
+  it("times out with a typed error naming the last stage and tears the sidecar down", { timeout: 60_000 }, async () => {
+    const client = spawnRtcPeer({ python: PYTHON, script: PEER_SCRIPT });
+    spawnedPids.add(client.pid);
+    await client.waitForReady({ timeoutMs: 20_000 });
+    await client.createOffer();
+    const logged = [];
+    const originalWrite = process.stderr.write;
+    process.stderr.write = function captureWrite(chunk, ...rest) {
+      logged.push(String(chunk));
+      return originalWrite.call(process.stderr, chunk, ...rest);
+    };
+    let error;
+    try {
+      await client.waitForConnected({ timeoutMs: 400 });
+    } catch (caught) {
+      error = caught;
+    } finally {
+      process.stderr.write = originalWrite;
+    }
+    assert.ok(error instanceof RtcError, "waitForConnected must reject with RtcError");
+    assert.equal(error.code, "RTC_TIMEOUT");
+    assert.equal(error.detail.lastStage, "offer_sdp");
+    assert.match(error.message, /last completed stage: offer_sdp/);
+    assert.ok(error.detail.stages.stages.some((entry) => entry.stage === "offer_sdp"));
+    assert.equal(error.detail.teardown.exited, true, "teardown must prove the sidecar exit");
+    assert.equal(error.detail.teardown.exitCode, 0);
+    assert.equal(error.detail.teardown.reason, "wait_for_connected_timeout");
+    assert.equal(isAlive(client.pid), false, `sidecar pid ${client.pid} survived the timeout`);
+    assert.equal(client.closed, true);
+    assert.ok(
+      logged.some((line) => line.startsWith("[rtc-client] teardown ") && line.includes('"exited":true')),
+      `missing teardown log: ${JSON.stringify(logged.filter((line) => line.includes("teardown")))}`,
+    );
+  });
+
+  it("kills an unresponsive sidecar and leaves no python process behind", { timeout: 60_000 }, async () => {
+    const stuckScript = join(tempRoot, "stuck-sidecar.py");
+    writeFileSync(stuckScript, "import sys, time\nsys.stdin.buffer.read(1)\ntime.sleep(120)\n");
+    const client = spawnRtcPeer({ python: PYTHON, script: stuckScript });
+    spawnedPids.add(client.pid);
+    const pid = client.pid;
+    const startedAt = Date.now();
+    let error;
+    try {
+      await client.waitForReady({ timeoutMs: 300 });
+    } catch (caught) {
+      error = caught;
+    }
+    assert.ok(error instanceof RtcError);
+    assert.equal(error.code, "RTC_TIMEOUT");
+    assert.match(error.message, /sidecar ready handshake/);
+    assert.equal(error.detail.teardown.exited, true);
+    assert.equal(error.detail.lastStage, null);
+    assert.ok(Date.now() - startedAt < 20_000, "teardown of a stuck sidecar must stay bounded");
+    assert.equal(isAlive(pid), false, `python sidecar ${pid} survived teardown`);
+    const leftovers = (await pythonCommandLines()).filter((line) => line.includes(stuckScript));
+    assert.deepEqual(leftovers, [], `orphaned python processes: ${JSON.stringify(leftovers)}`);
+    assert.equal(client.closed, true);
   });
 
   it("drops flushed and stale-generation audio but keeps the new generation", { timeout: 90_000 }, async () => {

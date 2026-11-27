@@ -1,5 +1,6 @@
 // allow: SIZE_OK - one IPC protocol state machine (frame codec, request correlation, oai-events
-// normalization, and the turn-silence fallback) that later call units consume as a single contract.
+// normalization, open-stage timing, and the turn-silence fallback) that later call units consume
+// as a single contract.
 // Node-side client for the aiortc WebRTC sidecar (plan Todo 3). It speaks length-framed
 // messages to rtc-peer.py over stdio, exposes one typed command surface, and normalizes the
 // Realtime V3 "oai-events" DataChannel stream. It never owns a Discord token or auth file.
@@ -15,7 +16,18 @@ export const KIND_AUDIO_IN = 2;
 export const KIND_AUDIO_OUT = 3;
 export const MAX_FRAME_BYTES = 1 << 20;
 export const DEFAULT_TURN_SILENCE_MS = 3_000;
+export const DEFAULT_OPEN_TIMEOUT_MS = 45_000;
 export const SILENCE_RMS = 0.01;
+/** Canonical open sequence, in causal order; stageTimings() reports the observed order. */
+export const RTC_STAGES = Object.freeze([
+  "sidecar_ready",
+  "create_offer_sent",
+  "offer_sdp",
+  "set_answer_sent",
+  "peer_connected",
+  "channel_open",
+  "first_inbound_frame",
+]);
 export const FORBIDDEN_EVENTS = Object.freeze(["output_audio.truncate", "response.cancel"]);
 export const RTC_ERROR_CODES = Object.freeze([
   "RTC_PEER_CLOSED",
@@ -77,6 +89,17 @@ function defaultPythonPath() {
     : join(VOICE_ROOT, ".venv-webrtc", "bin", "python");
 }
 
+const COMMAND_STAGES = Object.freeze({ create_offer: "create_offer_sent", set_answer: "set_answer_sent" });
+
+function millisecondsSince(startedAt) {
+  return Math.round((performance.now() - startedAt) * 10) / 10;
+}
+
+/** Deliver the original failure only after the teardown proof settled; teardown errors never mask it. */
+function rejectAfterTeardown(teardown, error, reject) {
+  void teardown.then(() => reject(error), () => reject(error));
+}
+
 function sanitizedEnvironment(overrides) {
   const env = { ...process.env, ...overrides, PYTHONUNBUFFERED: "1" };
   for (const key of SECRET_ENV_KEYS) delete env[key];
@@ -115,6 +138,11 @@ export class RtcPeerClient extends EventEmitter {
   #turnSilenceMs;
   #silenceTimer = null;
   #turnId = null;
+  #startedAt = performance.now();
+  #stages = [];
+  #stageNames = new Set();
+  #lastStage = null;
+  #closePromise = null;
   #resolveReady;
   #rejectReady;
   #resolveExited;
@@ -142,15 +170,37 @@ export class RtcPeerClient extends EventEmitter {
   get generation() { return this.#generation; }
   get info() { return this.#readyInfo; }
   get stderr() { return this.#stderr; }
+  get closed() { return this.#closed; }
+  get lastStage() { return this.#lastStage; }
+
+  /** Monotonic open-stage snapshot: what the caller logs when a live start stalls. */
+  stageTimings() {
+    return Object.freeze({
+      clock: "monotonic",
+      elapsedMs: millisecondsSince(this.#startedAt),
+      lastStage: this.#lastStage,
+      stages: Object.freeze(this.#stages.map((entry) => Object.freeze({ ...entry }))),
+    });
+  }
 
   async createOffer({ timeoutMs = 15_000 } = {}) {
-    const result = await this.#request("create_offer", {}, timeoutMs);
+    let result;
+    try {
+      result = await this.#request("create_offer", {}, timeoutMs);
+    } catch (error) {
+      throw await this.#failWithTeardown(error, "create_offer_timeout");
+    }
+    this.#record("offer_sdp");
     return { type: result.type, sdp: result.sdp };
   }
 
   async setAnswer(answer, { timeoutMs = 15_000 } = {}) {
     if (!answer || typeof answer.sdp !== "string") throw new RtcError("RTC_BAD_ARGUMENT", "setAnswer needs { sdp }");
-    return this.#request("set_answer", { sdp: answer.sdp, type: answer.type ?? "answer" }, timeoutMs);
+    try {
+      return await this.#request("set_answer", { sdp: answer.sdp, type: answer.type ?? "answer" }, timeoutMs);
+    } catch (error) {
+      throw await this.#failWithTeardown(error, "set_answer_timeout");
+    }
   }
 
   sendAudio(pcm, { gen } = {}) {
@@ -188,7 +238,7 @@ export class RtcPeerClient extends EventEmitter {
     return this.#request("stats", {}, timeoutMs);
   }
 
-  waitForConnected({ timeoutMs = 20_000 } = {}) {
+  waitForConnected({ timeoutMs = DEFAULT_OPEN_TIMEOUT_MS } = {}) {
     if (this.#closed) return Promise.reject(new RtcError("RTC_PEER_CLOSED", "sidecar is closed"));
     if (this.#state === "connected" && this.#channel === "open") {
       return Promise.resolve({ state: this.#state, channel: this.#channel });
@@ -197,14 +247,39 @@ export class RtcPeerClient extends EventEmitter {
       const waiter = { resolve: resolveConnected, reject: rejectConnected, timer: null };
       waiter.timer = setTimeout(() => {
         this.#waiters.delete(waiter);
-        rejectConnected(new RtcError("RTC_TIMEOUT", "timed out waiting for WebRTC connected and oai-events open"));
+        const error = this.#stageTimeout("WebRTC connected and oai-events open", timeoutMs);
+        rejectAfterTeardown(this.#failWithTeardown(error, "wait_for_connected_timeout"), error, rejectConnected);
       }, timeoutMs);
       this.#waiters.add(waiter);
     });
   }
 
+  /** Await the sidecar ready handshake with a typed, stage-naming timeout. */
+  waitForReady({ timeoutMs = DEFAULT_OPEN_TIMEOUT_MS } = {}) {
+    if (this.#readyInfo !== null) return Promise.resolve(this.#readyInfo);
+    if (this.#closed) return Promise.reject(new RtcError("RTC_PEER_CLOSED", "sidecar is closed"));
+    return new Promise((resolveReady, rejectReady) => {
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        const error = this.#stageTimeout("the sidecar ready handshake", timeoutMs);
+        rejectAfterTeardown(this.#failWithTeardown(error, "ready_timeout"), error, rejectReady);
+      }, timeoutMs);
+      timer.unref?.();
+      this.ready.then(
+        (info) => { if (timedOut) return; clearTimeout(timer); resolveReady(info); },
+        (error) => { if (timedOut) return; clearTimeout(timer); rejectReady(error); },
+      );
+    });
+  }
+
   async close({ timeoutMs = 5_000 } = {}) {
     if (this.#closed) return { ...this.#exitInfo, acknowledged: true };
+    if (this.#closePromise === null) this.#closePromise = this.#performClose(timeoutMs);
+    return this.#closePromise;
+  }
+
+  async #performClose(timeoutMs) {
     let acknowledged = true;
     try {
       await this.#request("close", {}, 2_000);
@@ -235,7 +310,11 @@ export class RtcPeerClient extends EventEmitter {
     return new Promise((resolveRequest, rejectRequest) => {
       const timer = setTimeout(() => {
         this.#pending.delete(id);
-        rejectRequest(new RtcError("RTC_TIMEOUT", `${command} timed out after ${timeoutMs} ms`, {
+        rejectRequest(new RtcError("RTC_TIMEOUT", `${command} timed out after ${timeoutMs} ms; last completed stage: ${this.#lastStage ?? "none"}`, {
+          command,
+          timeoutMs,
+          lastStage: this.#lastStage,
+          stages: this.stageTimings(),
           state: this.#state,
           channel: this.#channel,
           pid: this.#child.pid,
@@ -244,6 +323,8 @@ export class RtcPeerClient extends EventEmitter {
       }, timeoutMs);
       this.#pending.set(id, { resolve: resolveRequest, reject: rejectRequest, timer, command });
       this.#write(KIND_CONTROL, Buffer.from(JSON.stringify({ id, command, params }), "utf8"));
+      const stage = COMMAND_STAGES[command];
+      if (stage) this.#record(stage);
     });
   }
 
@@ -301,6 +382,7 @@ export class RtcPeerClient extends EventEmitter {
         this.#protocolError(error.message);
         return;
       }
+      this.#record("first_inbound_frame");
       if (rms(frame) > SILENCE_RMS) this.#resetSilence();
       this.emit("frame", frame);
       return;
@@ -312,6 +394,7 @@ export class RtcPeerClient extends EventEmitter {
     switch (message?.type) {
       case "ready":
         this.#readyInfo = message;
+        this.#record("sidecar_ready");
         this.#resolveReady(message);
         this.emit("ready", message);
         break;
@@ -326,11 +409,13 @@ export class RtcPeerClient extends EventEmitter {
       }
       case "state":
         this.#state = message.state;
+        if (message.state === "connected") this.#record("peer_connected");
         this.emit("state", message.state);
         this.#settleWaiters();
         break;
       case "channel":
         this.#channel = message.state;
+        if (message.state === "open") this.#record("channel_open");
         this.emit("channel", { label: message.label ?? "oai-events", state: message.state });
         this.#settleWaiters();
         break;
@@ -390,11 +475,17 @@ export class RtcPeerClient extends EventEmitter {
 
   #settleWaiters() {
     if (this.#state === "failed" || this.#state === "closed") {
+      const error = new RtcError("RTC_CONNECTION_FAILED", `connection state ${this.#state}; last completed stage: ${this.#lastStage ?? "none"}`, {
+        state: this.#state,
+        lastStage: this.#lastStage,
+        stages: this.stageTimings(),
+      });
       for (const waiter of this.#waiters) {
         clearTimeout(waiter.timer);
-        waiter.reject(new RtcError("RTC_CONNECTION_FAILED", `connection state ${this.#state}`));
+        waiter.reject(error);
       }
       this.#waiters.clear();
+      if (this.#state === "failed") void this.#confirmTeardown(`connection_${this.#state}`).catch(() => {});
       return;
     }
     if (this.#state !== "connected" || this.#channel !== "open") return;
@@ -403,6 +494,57 @@ export class RtcPeerClient extends EventEmitter {
       waiter.resolve({ state: this.#state, channel: this.#channel });
     }
     this.#waiters.clear();
+  }
+
+  #record(stage) {
+    if (this.#stageNames.has(stage)) return;
+    this.#stageNames.add(stage);
+    const atMs = millisecondsSince(this.#startedAt);
+    const sincePreviousMs = Math.round((atMs - (this.#stages.at(-1)?.atMs ?? 0)) * 10) / 10;
+    this.#stages.push(Object.freeze({ stage, atMs, sincePreviousMs }));
+    this.#lastStage = stage;
+  }
+
+  #stageTimeout(what, timeoutMs) {
+    return new RtcError("RTC_TIMEOUT", `timed out after ${timeoutMs} ms waiting for ${what}; last completed stage: ${this.#lastStage ?? "none"}`, {
+      timeoutMs,
+      lastStage: this.#lastStage,
+      stages: this.stageTimings(),
+      state: this.#state,
+      channel: this.#channel,
+      pid: this.#child.pid,
+    });
+  }
+
+  async #failWithTeardown(error, reason) {
+    if (!(error instanceof RtcError) || error.code !== "RTC_TIMEOUT") return error;
+    const confirmation = await this.#confirmTeardown(reason);
+    error.detail = Object.freeze({ ...error.detail, teardown: confirmation });
+    return error;
+  }
+
+  /** Close the sidecar and prove the exit; never leave a python child behind. */
+  async #confirmTeardown(reason) {
+    const pid = this.#child.pid ?? null;
+    let info;
+    try {
+      info = await this.close();
+    } catch (error) {
+      info = { ...(this.#exitInfo ?? {}), acknowledged: false, teardownError: error instanceof Error ? error.message : String(error) };
+    }
+    const confirmation = Object.freeze({
+      reason,
+      pid,
+      exited: this.#closed === true,
+      exitCode: info?.exitCode ?? null,
+      signal: info?.signal ?? null,
+      acknowledged: info?.acknowledged === true,
+      lastStage: this.#lastStage,
+      elapsedMs: millisecondsSince(this.#startedAt),
+    });
+    this.emit("teardown", confirmation);
+    process.stderr.write(`[rtc-client] teardown ${JSON.stringify(confirmation)}\n`);
+    return confirmation;
   }
 
   #protocolError(message) {

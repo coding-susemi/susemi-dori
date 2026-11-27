@@ -46,7 +46,7 @@ export const FALLBACK_TRIGGER_CODES = Object.freeze(["LIVE_SIN_QUOTA", "LIVE_UNA
 export const TERMINAL_FAULT_CODES = Object.freeze(["LIVE_UNSAFE", "PRIVACY_GATE_VIOLATION", "DAVE_DECRYPT_BLOCKED"]);
 export const BARGE_IN_RMS = 0.04;
 const DEFAULT_CLOSE_TIMEOUT_MS = 8_000;
-const DEFAULT_READY_TIMEOUT_MS = 20_000;
+export const DEFAULT_READY_TIMEOUT_MS = 45_000;
 const LOCAL_USAGE_UNKNOWN = null;
 
 const ALLOWED_TRANSITIONS = Object.freeze({
@@ -187,6 +187,66 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   const line = typeof log?.line === "function" ? (message) => log.line(message) : () => {};
   const fail = typeof log?.fail === "function" ? (message) => log.fail(message) : () => {};
   const logAdapter = { line, fail };
+  const stageSnapshotsLogged = new WeakSet();
+  let lastStageSnapshot = null;
+  let lastFailureDetail = null;
+
+  /** One ops-log line per realtime marker; the event and onStage copies share the snapshot. */
+  function recordRealtimeStage(payload, source) {
+    const snapshot = payload?.snapshot;
+    if (snapshot !== null && typeof snapshot === "object") {
+      if (stageSnapshotsLogged.has(snapshot)) return;
+      stageSnapshotsLogged.add(snapshot);
+      lastStageSnapshot = snapshot;
+    }
+    const stage = typeof payload?.stage === "string" ? payload.stage : "unknown";
+    const records = Array.isArray(snapshot?.stages) ? snapshot.stages : [];
+    const record = records.at(-1) ?? null;
+    const at = stage === "failed"
+      ? (snapshot?.now ?? new Date().toISOString())
+      : (record?.at ?? snapshot?.now ?? new Date().toISOString());
+    const elapsedMs = stage === "failed" && Number.isFinite(snapshot?.elapsedMs)
+      ? snapshot.elapsedMs
+      : (Number.isFinite(record?.elapsedMs)
+        ? record.elapsedMs
+        : (Number.isFinite(snapshot?.elapsedMs) ? snapshot.elapsedMs : null));
+    const sincePreviousMs = Number.isFinite(record?.sincePreviousMs) ? record.sincePreviousMs : null;
+    const last = snapshot?.lastCompletedStage ?? "none";
+    const pending = Array.isArray(snapshot?.pendingStages) && snapshot.pendingStages.length > 0
+      ? snapshot.pendingStages.join(",")
+      : "none";
+    line(`realtime-stage stage=${stage} at=${at} elapsedMs=${elapsedMs ?? "unknown"} sincePreviousMs=${sincePreviousMs ?? "unknown"} last=${last} pending=${pending} source=${source}`);
+  }
+
+  function currentStageSnapshot() {
+    try {
+      const snapshot = appServer?.realtimeStageSnapshot?.();
+      if (snapshot !== null && typeof snapshot === "object") return snapshot;
+    } catch (error) { // no-excuse-ok: catch - stage evidence must never replace the start failure.
+      events.emit("stage-snapshot-error", { code: codeOf(error), message: messageOf(error) });
+    }
+    return lastStageSnapshot;
+  }
+
+  /** Full stage + teardown context for a start failure; includes the broker's error detail. */
+  function stageFailureDetail(error) {
+    const stageSnapshot = currentStageSnapshot() ?? (error?.detail?.stageSnapshot ?? null);
+    const detail = { ...(error?.detail ?? {}) };
+    if (stageSnapshot !== null) {
+      detail.stageSnapshot = stageSnapshot;
+      detail.lastCompletedStage ??= stageSnapshot.lastCompletedStage ?? null;
+      detail.pendingStage ??= stageSnapshot.pendingStage ?? null;
+      detail.pendingStages ??= stageSnapshot.pendingStages ?? [];
+    }
+    if (error?.detail?.teardown !== undefined) detail.teardown = error.detail.teardown;
+    return Object.keys(detail).length > 0 ? detail : null;
+  }
+
+  function logStageFailure(context, code, message, detail) {
+    if (detail === null) return;
+    fail(`realtime-stage-failure: ${JSON.stringify({ context, code, message, detail })}`);
+  }
+
   const events = new EventEmitter();
   const listeners = [];
   const epoch = randomUUID();
@@ -292,7 +352,11 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         disposition: record.disposition,
         clientMessageId: record.clientMessageId,
       })),
-      stopReason: stopReason === null ? null : { code: stopReason.code, reason: stopReason.reason },
+      stopReason: stopReason === null ? null : {
+        code: stopReason.code,
+        reason: stopReason.reason,
+        ...(stopReason.detail ? { detail: stopReason.detail } : {}),
+      },
     };
   }
 
@@ -353,6 +417,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   }
 
   function attachAppServer(instance) {
+    on(instance, "realtime-stage", (payload) => recordRealtimeStage(payload, "event"));
     on(instance, "realtime-error", (payload) => {
       void handleLiveError(payload?.error ?? payload).catch((error) => {
         void closeObserved({ code: codeOf(error), reason: messageOf(error), terminal: true });
@@ -616,14 +681,21 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   }
 
   async function handleStartFailure(error) {
-    lastError = { code: codeOf(error), message: messageOf(error) };
-    if (TERMINAL_FAULT_CODES.includes(lastError.code)) {
-      return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
+    const code = codeOf(error);
+    const message = messageOf(error);
+    const detail = stageFailureDetail(error);
+    lastError = { code, message, ...(detail === null ? {} : { detail }) };
+    if (detail !== null) {
+      lastFailureDetail = detail;
+      logStageFailure("start-failure", code, message, detail);
     }
-    if (FALLBACK_TRIGGER_CODES.includes(lastError.code) && (state === "LIVE_STARTING" || state === "LIVE")) {
-      return triggerFallback({ code: lastError.code, message: lastError.message });
+    if (TERMINAL_FAULT_CODES.includes(code)) {
+      return closeInternal({ code, reason: message, terminal: true, ...(detail === null ? {} : { detail }) });
     }
-    return closeInternal({ code: lastError.code, reason: lastError.message, terminal: true });
+    if (FALLBACK_TRIGGER_CODES.includes(code) && (state === "LIVE_STARTING" || state === "LIVE")) {
+      return triggerFallback({ code, message });
+    }
+    return closeInternal({ code, reason: message, terminal: true, ...(detail === null ? {} : { detail }) });
   }
 
   async function start() {
@@ -667,11 +739,17 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         model: startInfo.model,
         prompt: startInfo.prompt,
         realtimeStartInstructions: startInfo.realtimeStartInstructions,
-        mediaReady: async (answerSdp) => {
+        onStage: (payload) => recordRealtimeStage(payload, "onStage"),
+        mediaReady: async (answerSdp, reportStage) => {
           if (token !== liveToken || state !== "LIVE_STARTING") return false;
           await rtc.setAnswer({ sdp: answerSdp, type: "answer" });
+          reportStage?.("peer-connected");
           const connected = await rtc.waitForConnected({ timeoutMs: timing.readyMs });
-          return connected?.state === "connected" && connected?.channel === "open";
+          if (connected?.state === "connected" && connected?.channel === "open") {
+            reportStage?.("data-channel-open");
+            return true;
+          }
+          return false;
         },
       });
       // A quota or close may have won the race while the SDP answer was in flight; a late
@@ -945,20 +1023,26 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     if (state !== "LIVE" && state !== "LIVE_STARTING") return;
     if (closing) return;
     const code = codeOf(error);
-    lastError = { code, message: messageOf(error) };
+    const message = messageOf(error);
+    const detail = stageFailureDetail(error);
+    lastError = { code, message, ...(detail === null ? {} : { detail }) };
+    if ((state === "LIVE_STARTING" || code === "LIVE_TIMEOUT") && detail !== null) {
+      lastFailureDetail = detail;
+      logStageFailure("live-error", code, message, detail);
+    }
     if (TERMINAL_FAULT_CODES.includes(code)) {
-      await closeInternal({ code, reason: lastError.message, terminal: true });
+      await closeInternal({ code, reason: message, terminal: true, ...(detail === null ? {} : { detail }) });
       return;
     }
     if (FALLBACK_TRIGGER_CODES.includes(code)) {
-      triggerFallback({ code, message: lastError.message });
+      triggerFallback({ code, message });
       return;
     }
     // Generic failures (an ordinary HTTP 429, a start/protocol failure) never switch engines.
-    await closeInternal({ code, reason: lastError.message, terminal: true });
+    await closeInternal({ code, reason: message, terminal: true, ...(detail === null ? {} : { detail }) });
   }
 
-  function closeInternal({ code, reason, terminal }) {
+  function closeInternal({ code, reason, terminal, detail = null }) {
     if (closePromise !== null) return closePromise;
     closing = true;
     liveToken += 1;
@@ -966,8 +1050,9 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     playbackActive = false;
     acceptOutbound = false;
     activeGen = null;
-    stopReason = { code, reason };
-    lastError = { code, message: reason };
+    const resolvedDetail = detail ?? lastFailureDetail;
+    stopReason = resolvedDetail === null ? { code, reason } : { code, reason, detail: resolvedDetail };
+    lastError = resolvedDetail === null ? { code, message: reason } : { code, message: reason, detail: resolvedDetail };
     closePromise = (async () => {
       if (closingGen !== null) {
         try {

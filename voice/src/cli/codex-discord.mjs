@@ -273,7 +273,7 @@ async function createAdapters({ options, io, controller, opsLog }) {
 
   const adapters = {
     async openDuplex(target) {
-      const duplex = await openDiscordDuplex({ ...target, token: auth.token });
+      const duplex = await openDiscordDuplex({ ...target, token: auth.token, opsLog });
       try {
         const channel = await duplex.session.client.channels.fetch(options.confirmChannelId);
         confirmMetadata = channelMetadataOf(channel);

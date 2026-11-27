@@ -10,7 +10,7 @@
 // caller's delegated body may only be released after an observed interrupted settlement.
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -40,7 +40,7 @@ const LIVE_ENV_KEYS_STRIPPED = Object.freeze([
 
 const DEFAULT_TIMEOUTS = Object.freeze({
   rpcMs: 25_000,
-  sdpMs: 20_000,
+  sdpMs: 45_000,
   settlementMs: 2_000,
   interruptMs: 8_000,
   stopMs: 2_000,
@@ -48,6 +48,13 @@ const DEFAULT_TIMEOUTS = Object.freeze({
 });
 
 const GATE_CONDITIONS = Object.freeze(["start-ack", "started", "sdp", "peer", "data-channel"]);
+const GATE_CONDITION_STAGE = Object.freeze({
+  "start-ack": "start-ack",
+  started: "started",
+  sdp: "sdp-answer",
+  peer: "peer",
+  "data-channel": "data-channel",
+});
 const REALTIME_VERSION = "v3";
 const EXECUTION_ITEM_TYPES = Object.freeze([
   "commandExecution",
@@ -149,29 +156,62 @@ function verifyThreadStart(result, expectedCwd) {
   return problems;
 }
 
+const PEER_STAGE_MARKERS = Object.freeze(["peer", "peer-connected", "peer_connected", "ice-connected", "ice_connected"]);
+const DATA_CHANNEL_STAGE_MARKERS = Object.freeze([
+  "data-channel",
+  "data-channel-open",
+  "data_channel_open",
+  "oai-events",
+  "oai-events-open",
+  "oai_events_open",
+]);
+
+function normalizeStageMarker(marker) {
+  const value = String(marker ?? "").trim().toLowerCase();
+  if (PEER_STAGE_MARKERS.includes(value)) return "peer";
+  if (DATA_CHANNEL_STAGE_MARKERS.includes(value)) return "data-channel";
+  return null;
+}
+
 /**
  * The five-condition call-open gate. Conditions may arrive in any order; the gate opens only
- * when all five valid signals are present and seals on the first invalid signal.
+ * when all five valid signals are present and seals on the first invalid signal. Every marker is
+ * timestamped so a failed start can name the last completed stage, the pending stage, and the
+ * elapsed time at each stage.
  */
 export class LiveOpenGate {
-  /** @param {{ threadId: string, timeoutMs?: number, label?: string }} options */
+  /**
+   * @param {{
+   *   threadId: string,
+   *   timeoutMs?: number,
+   *   label?: string,
+   *   onStage?: (payload: { stage: string, snapshot: object }) => void,
+   *   onFail?: (snapshot: object) => void,
+   * }} options
+   */
   constructor(options) {
-    const { threadId, timeoutMs = 0, label = "realtime" } = options;
+    const { threadId, timeoutMs = 0, label = "realtime", onStage = null, onFail = null } = options;
     if (typeof threadId !== "string" || threadId.length === 0) throw new TypeError("LiveOpenGate needs a threadId");
     this.threadId = threadId;
     this.label = label;
+    this.timeoutMs = timeoutMs;
+    this.openedAt = Date.now();
     this.received = new Set();
+    this.stageRecords = [];
     this.answerSdp = null;
     this.error = null;
     this.settled = false;
+    this.state = "pending";
+    this.onStage = onStage;
+    this.onFail = onFail;
     this._answerWaiters = [];
     this._doneWaiters = [];
     this._timer = null;
     if (timeoutMs > 0) {
       this._timer = setTimeout(() => {
-        this.fail(new LiveError("LIVE_TIMEOUT", `${label}: gate did not open within ${timeoutMs}ms`, {
-          missing: this.missing,
-        }));
+        if (this.settled) return;
+        const failure = this._timeoutFailure(timeoutMs);
+        this.fail(new LiveError("LIVE_TIMEOUT", `${label}: gate did not open within ${timeoutMs}ms; ${failure.summary}`, failure.detail));
       }, timeoutMs);
       this._timer.unref?.();
     }
@@ -185,14 +225,46 @@ export class LiveOpenGate {
     return GATE_CONDITIONS.filter((condition) => !this.received.has(condition));
   }
 
+  get pendingStages() {
+    return this.missing.map((condition) => GATE_CONDITION_STAGE[condition]);
+  }
+
+  /**
+   * Record one stage timestamp. `start-rpc-sent` is the only non-condition marker.
+   * Public so the broker can timestamp the request write and clients can report media markers.
+   */
+  mark(stage, detail = null, condition = null) {
+    if (this.settled) return false;
+    if (typeof stage !== "string" || stage.length === 0) throw new TypeError("LiveOpenGate.mark needs a stage");
+    if (this.stageRecords.some((record) => record.stage === stage)) return false;
+    const at = Date.now();
+    const previousAt = this.stageRecords.length > 0 ? Date.parse(this.stageRecords.at(-1).at) : this.openedAt;
+    const record = {
+      stage,
+      at: new Date(at).toISOString(),
+      elapsedMs: Math.max(0, at - this.openedAt),
+      sincePreviousMs: Math.max(0, at - previousAt),
+      ...(detail ? { detail } : {}),
+    };
+    this.stageRecords.push(record);
+    if (condition) this.received.add(condition);
+    if (this.received.size === GATE_CONDITIONS.length) {
+      this.state = "open";
+      this.settled = true;
+      this._clearTimer();
+      this._resolve(this._doneWaiters, { sdp: this.answerSdp, missing: [] });
+    }
+    if (typeof this.onStage === "function") this.onStage({ stage, snapshot: this.snapshot() });
+    return true;
+  }
+
   /** @param {{ type: string, threadId?: string, version?: string, sdp?: string }} event */
   observe(event) {
     if (this.settled) return false;
     if (!event || typeof event.type !== "string") return false;
     switch (event.type) {
       case "start-ack":
-        this.received.add("start-ack");
-        break;
+        return this.mark("start-ack", null, "start-ack");
       case "started":
         if (event.threadId !== this.threadId) return false;
         if (event.version !== REALTIME_VERSION) {
@@ -201,8 +273,7 @@ export class LiveOpenGate {
           }));
           return false;
         }
-        this.received.add("started");
-        break;
+        return this.mark("started", { version: event.version }, "started");
       case "sdp":
         if (event.threadId !== this.threadId) return false;
         if (typeof event.sdp !== "string" || event.sdp.length === 0) {
@@ -213,34 +284,78 @@ export class LiveOpenGate {
           this.fail(new LiveError("LIVE_UNSAFE", "realtime sent a second SDP answer"));
           return false;
         }
-        this.received.add("sdp");
         this.answerSdp = event.sdp;
         this._resolve(this._answerWaiters, event.sdp);
-        break;
+        return this.mark("sdp-answer", { sdpLength: event.sdp.length }, "sdp");
       case "peer":
-        this.received.add("peer");
-        break;
+        return this.mark("peer", null, "peer");
       case "data-channel":
-        this.received.add("data-channel");
-        break;
+        return this.mark("data-channel", null, "data-channel");
       default:
         throw new TypeError(`unknown open-gate event: ${event.type}`);
     }
-    if (this.received.size === GATE_CONDITIONS.length) {
-      this.settled = true;
-      this._clearTimer();
-      this._resolve(this._doneWaiters, { sdp: this.answerSdp, missing: [] });
-    }
-    return true;
+  }
+
+  /**
+   * Ops-log shape for the current gate. The orchestrator can call this on the app server at any
+   * time; it is also emitted as `realtime-stage { stage, snapshot }` on every marker and as
+   * `realtime-stage { stage: "failed", snapshot }` on a seal.
+   *
+   * @returns {{
+   *   threadId: string,
+   *   label: string,
+   *   state: "pending" | "open" | "failed",
+   *   timeoutMs: number,
+   *   openedAt: string,
+   *   now: string,
+   *   elapsedMs: number,
+   *   lastCompletedStage: string | null,
+   *   pendingStage: string | null,
+   *   pendingStages: string[],
+   *   pendingElapsedMs: number,
+   *   stages: Array<{ stage: string, at: string, elapsedMs: number, sincePreviousMs: number, detail?: object }>,
+   *   error: { code: string, message: string } | null,
+   * }}
+   */
+  snapshot() {
+    const now = Date.now();
+    const last = this.stageRecords.at(-1) ?? null;
+    const pending = this.pendingStages;
+    return {
+      threadId: this.threadId,
+      label: this.label,
+      state: this.state,
+      timeoutMs: this.timeoutMs,
+      openedAt: new Date(this.openedAt).toISOString(),
+      now: new Date(now).toISOString(),
+      elapsedMs: Math.max(0, now - this.openedAt),
+      lastCompletedStage: last?.stage ?? null,
+      pendingStage: pending[0] ?? null,
+      pendingStages: pending,
+      pendingElapsedMs: Math.max(0, now - this.openedAt),
+      stages: this.stageRecords.map((record) => ({ ...record })),
+      error: this.error ? { code: this.error.code, message: this.error.message } : null,
+    };
   }
 
   fail(error) {
     if (this.settled) return;
     this.settled = true;
+    this.state = "failed";
     this.error = error;
+    const snapshot = this.snapshot();
+    if (error instanceof LiveError) {
+      error.detail.stageSnapshot ??= snapshot;
+      error.detail.lastCompletedStage ??= snapshot.lastCompletedStage;
+      error.detail.lastCompletedElapsedMs ??= snapshot.stages.at(-1)?.elapsedMs ?? null;
+      error.detail.pendingStage ??= snapshot.pendingStage;
+      error.detail.pendingStages ??= snapshot.pendingStages;
+      error.detail.stages ??= snapshot.stages;
+    }
     this._clearTimer();
     this._reject(this._answerWaiters, error);
     this._reject(this._doneWaiters, error);
+    if (typeof this.onFail === "function") this.onFail(snapshot);
   }
 
   answer() {
@@ -261,6 +376,33 @@ export class LiveOpenGate {
 
   dispose(reason = new LiveError("LIVE_UNAVAILABLE", "realtime open gate disposed")) {
     this.fail(reason);
+  }
+
+  _timeoutFailure(timeoutMs) {
+    const now = Date.now();
+    const last = this.stageRecords.at(-1) ?? null;
+    const pending = this.pendingStages;
+    const pendingStage = pending[0] ?? null;
+    const waitedMs = Math.max(0, now - this.openedAt);
+    const stagesText = this.stageRecords.map((record) => `${record.stage}@${record.elapsedMs}ms`).join(", ") || "none";
+    const pendingText = pendingStage === null
+      ? "pending stage=none"
+      : `pending stage=${pendingStage} (waited ${waitedMs}ms${pending.length > 1 ? `; also pending: ${pending.slice(1).join(", ")}` : ""})`;
+    const summary = `last completed stage=${last?.stage ?? "none"}${last ? ` (elapsed ${last.elapsedMs}ms)` : ""}; ${pendingText}; stages=${stagesText}`;
+    return {
+      summary,
+      detail: {
+        threadId: this.threadId,
+        timeoutMs,
+        elapsedMs: waitedMs,
+        lastCompletedStage: last?.stage ?? null,
+        lastCompletedElapsedMs: last?.elapsedMs ?? null,
+        pendingStage,
+        pendingStages: pending,
+        pendingElapsedMs: waitedMs,
+        stages: this.stageRecords.map((record) => ({ ...record })),
+      },
+    };
   }
 
   _clearTimer() {
@@ -557,6 +699,7 @@ export class CodexAppServer extends EventEmitter {
     this.threadInfo = null;
     this.startInfo = null;
     this.session = null;
+    this.lastRealtimeStageSnapshot = null;
     this.unsafeError = null;
     this.guard = null;
     this.exited = false;
@@ -668,9 +811,17 @@ export class CodexAppServer extends EventEmitter {
    * answer and must resolve only after the RTCPeerConnection is connected with negotiated audio
    * and the "oai-events" data channel is open (conditions 4 and 5 of the open gate). Resolve
    * with `false` (or reject) to refuse the call.
+   *
+   * `mediaReady` receives a second argument, `reportStage(marker)`, so the WebRTC adapter can
+   * timestamp `peer`/`data-channel` markers as they happen instead of only at the end. Accepted
+   * aliases are `peer-connected`/`ice-connected` and `data-channel-open`/`oai-events-open`.
+   *
+   * `onStage({ stage, snapshot })` is optional per-call instrumentation for the ops log. The same
+   * snapshots are emitted as `realtime-stage` events and are readable at any time through
+   * `realtimeStageSnapshot()`.
    */
   async startRealtime(options = {}) {
-    const { sdp, voice = null, prompt = null, realtimeStartInstructions = null, model = null, mediaReady } = options;
+    const { sdp, voice = null, prompt = null, realtimeStartInstructions = null, model = null, mediaReady, onStage = null } = options;
     if (this.closing || this.closed) throw new LiveError("LIVE_UNAVAILABLE", "codex app-server is closed");
     if (this.unsafeError) throw this.unsafeError;
     if (!this.threadId) throw new LiveError("LIVE_UNSAFE", "thread/start must complete before realtime start");
@@ -680,9 +831,25 @@ export class CodexAppServer extends EventEmitter {
       throw new TypeError("startRealtime needs mediaReady (function or promise) covering the peer and data-channel gate");
     }
     const threadId = this.threadId;
-    const gate = new LiveOpenGate({ threadId, timeoutMs: this.timeouts.sdpMs, label: "thread/realtime/start" });
-    const session = { threadId, gate, stopped: false, answerSdp: null, realtimeSessionId: null };
+    const gate = new LiveOpenGate({
+      threadId,
+      timeoutMs: this.timeouts.sdpMs,
+      label: "thread/realtime/start",
+      onStage: ({ stage, snapshot }) => this._recordRealtimeStage(stage, snapshot, onStage),
+      onFail: (snapshot) => this._recordRealtimeStage("failed", snapshot, onStage),
+    });
+    const session = {
+      threadId,
+      gate,
+      stopped: false,
+      stopAttempted: false,
+      stopAcknowledged: false,
+      answerSdp: null,
+      realtimeSessionId: null,
+      stageSnapshot: null,
+    };
     this.session = session;
+    gate.mark("start-rpc-sent");
     const params = {
       threadId,
       version: REALTIME_VERSION,
@@ -709,9 +876,13 @@ export class CodexAppServer extends EventEmitter {
     });
     const mediaPromise = (async () => {
       const answerSdp = await gate.answer();
+      const reportStage = (marker) => {
+        const type = normalizeStageMarker(marker);
+        return type === null ? false : gate.observe({ type });
+      };
       let ready;
       try {
-        ready = typeof mediaReady === "function" ? await mediaReady(answerSdp) : await mediaReady;
+        ready = typeof mediaReady === "function" ? await mediaReady(answerSdp, reportStage) : await mediaReady;
       } catch (error) {
         gate.fail(toLiveError(error, "LIVE_START_FAILED", "WebRTC media negotiation failed"));
         return;
@@ -729,20 +900,37 @@ export class CodexAppServer extends EventEmitter {
       const opened = await gate.wait();
       await Promise.all([startPromise, mediaPromise]);
       session.answerSdp = opened.sdp;
+      session.stageSnapshot = gate.snapshot();
       const result = {
         answerSdp: opened.sdp,
         realtimeSessionId: session.realtimeSessionId,
         threadId,
         version: REALTIME_VERSION,
         userAgent: this.startInfo?.userAgent ?? null,
+        stageSnapshot: session.stageSnapshot,
       };
       this.emit("realtime-open", result);
       return result;
     } catch (error) {
       const liveError = toLiveError(error, "LIVE_START_FAILED", "thread/realtime/start failed");
+      const snapshot = session.gate.snapshot();
+      liveError.detail.stageSnapshot ??= snapshot;
       await this._abortSession(session, liveError);
       throw liveError;
     }
+  }
+
+  /**
+   * Stage snapshot for the ops log (another unit wires this into opsLog).
+   *
+   * Shape: `{ threadId, label, state: "pending"|"open"|"failed", timeoutMs, openedAt, now,
+   * elapsedMs, lastCompletedStage, pendingStage, pendingStages, pendingElapsedMs, stages:
+   * [{ stage, at, elapsedMs, sincePreviousMs, detail? }], error: { code, message }|null }`.
+   * `stage` is one of `start-rpc-sent`, `start-ack`, `started`, `sdp-answer`, `peer`,
+   * `data-channel`, or `failed` in the event stream. Returns null before any realtime start.
+   */
+  realtimeStageSnapshot() {
+    return this.session?.gate.snapshot() ?? this.lastRealtimeStageSnapshot ?? null;
   }
 
   async stopRealtime() {
@@ -1010,31 +1198,66 @@ export class CodexAppServer extends EventEmitter {
     this.emit("unsafe", error);
   }
 
+  _recordRealtimeStage(stage, snapshot, onStage) {
+    this.lastRealtimeStageSnapshot = snapshot;
+    this.emit("realtime-stage", { stage, snapshot });
+    if (typeof onStage !== "function") return;
+    try {
+      onStage({ stage, snapshot });
+    } catch (error) {
+      this.emit("stage-listener-error", toLiveError(error, "LIVE_START_FAILED", "onStage listener failed"));
+    }
+  }
+
   _raiseUnsafe(error) {
     this._noteUnsafe(error);
     this.guard?.reportViolation(error);
   }
 
   async _stopSession(session) {
-    if (session.stopped) return;
+    if (session.stopped) {
+      return { attempted: session.stopAttempted === true, acknowledged: session.stopAcknowledged === true };
+    }
     session.stopped = true;
-    if (!this._alive()) return;
+    if (!this._alive()) return { attempted: false, acknowledged: false };
+    session.stopAttempted = true;
     try {
       await this.request("thread/realtime/stop", { threadId: session.threadId }, {
         timeoutMs: this.timeouts.stopMs,
         failureCode: "LIVE_START_FAILED",
         label: "thread/realtime/stop",
       });
+      session.stopAcknowledged = true;
     } catch (error) {
       this.emit("stop-failed", toLiveError(error, "LIVE_START_FAILED", "thread/realtime/stop failed"));
     }
+    return { attempted: session.stopAttempted === true, acknowledged: session.stopAcknowledged === true };
   }
 
   async _abortSession(session, error) {
     if (this.session === session) this.session = null;
     session.gate.dispose(error);
+    this.lastRealtimeStageSnapshot = session.gate.snapshot();
     await this._stopSession(session);
     await this.close();
+    const child = this.child;
+    const teardown = {
+      stopAttempted: session.stopAttempted === true,
+      stopAcknowledged: session.stopAcknowledged === true,
+      appServerClosed: this.closed === true,
+      childExited: this.exited === true || (child ? child.exitCode !== null || child.signalCode !== null : true),
+      cwdRemoved: this.cwd ? !existsSync(this.cwd) : true,
+    };
+    error.detail.teardown = teardown;
+    const suffix = `; teardown=stop:${teardown.stopAcknowledged ? "acked" : teardown.stopAttempted ? "sent" : "not-sent"},child:${teardown.childExited ? "exited" : "alive"},cwd:${teardown.cwdRemoved ? "removed" : "kept"}`;
+    if (!error.message.includes("teardown=")) error.message += suffix;
+    this.emit("realtime-teardown", {
+      threadId: session.threadId,
+      error: { code: error.code, message: this._mask(error.message) },
+      stageSnapshot: this.lastRealtimeStageSnapshot,
+      ...teardown,
+    });
+    return teardown;
   }
 
   _onStderr(chunk) {

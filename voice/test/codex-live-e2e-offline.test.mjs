@@ -431,12 +431,12 @@ function makeDiscordSession({ members = [[OWNER, false], [BOT, true]], stats = {
     session: {
       ready: true,
       getDecryptionStats: (userId) => (userId === OWNER ? { ...decryption } : null),
-      canPassthrough: () => true,
+      canPassthrough: () => false,
     },
     pendingTransitions: new Map(),
     reinitializing: false,
     consecutiveFailures: 0,
-    failureTolerance: 0,
+    failureTolerance: 36,
     downgraded: false,
     lastTransitionId: 1,
   };
