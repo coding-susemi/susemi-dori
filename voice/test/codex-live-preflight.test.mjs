@@ -271,7 +271,7 @@ describe("codex realtime V3 preflight", () => {
 });
 
 class FakeAppServer extends EventEmitter {
-  constructor({ answerAccount = true, ignoreTerm = false } = {}) {
+  constructor({ answerAccount = true, ignoreTerm = false, neverExit = false } = {}) {
     super();
     this.pid = 4242;
     this.stdout = new PassThrough();
@@ -280,6 +280,7 @@ class FakeAppServer extends EventEmitter {
     this.signals = [];
     this.answerAccount = answerAccount;
     this.ignoreTerm = ignoreTerm;
+    this.neverExit = neverExit;
     this.exited = false;
   }
 
@@ -300,7 +301,7 @@ class FakeAppServer extends EventEmitter {
 
   kill(signal = "SIGTERM") {
     this.signals.push(signal);
-    if (signal === "SIGKILL" || !this.ignoreTerm) setImmediate(() => this.emitExit());
+    if (!this.neverExit && (signal === "SIGKILL" || !this.ignoreTerm)) setImmediate(() => this.emitExit());
     return true;
   }
 
@@ -349,6 +350,22 @@ describe("account probe exit join", () => {
       (error) => error.code === "CODEX_AUTH_MISSING" && /timed out/.test(error.message),
     );
     assert.equal(child.exited, true);
+    assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+  });
+
+  it("rejects with CODEX_TEARDOWN_UNCONFIRMED and never returns the recorded success when exit is never observed", { timeout: 5_000 }, async () => {
+    const child = new FakeAppServer({ ignoreTerm: true, neverExit: true });
+    await assert.rejects(
+      readAccount({ command: "fake", args: [] }, {}, {
+        spawn: () => child,
+        termination: { graceMs: 20, hardMs: 40 },
+      }),
+      (error) => error.code === "CODEX_TEARDOWN_UNCONFIRMED"
+        && error.message.includes(`pid ${child.pid}`)
+        && /SIGTERM/.test(error.message)
+        && /SIGKILL/.test(error.message),
+    );
+    assert.equal(child.exited, false);
     assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
   });
 });

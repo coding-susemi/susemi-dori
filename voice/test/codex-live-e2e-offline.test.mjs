@@ -982,6 +982,8 @@ asyncio.run(main())
     let answererBuffer = "";
     let answererError = null;
     let answererExit = null;
+    const answererCloseMs = 2_000;
+    const answererKillMs = 2_000;
     const answererClosed = new Promise((resolveClose) => {
       answerer.once("close", (code, signal) => {
         answererExit = { code, signal };
@@ -1047,10 +1049,15 @@ asyncio.run(main())
         if (answerer.stdin.writable) answerer.stdin.end();
         answerer.kill();
       }
-      const closed = await boundedAnswererClose(2_000);
+      const closed = await boundedAnswererClose(answererCloseMs);
       if (closed === null) {
         answerer.kill("SIGKILL");
-        await boundedAnswererClose(2_000);
+        const killed = await boundedAnswererClose(answererKillMs);
+        if (killed === null) {
+          const error = new Error(`answerer pid ${answerer.pid ?? "unknown"} did not close after SIGKILL; close wait ${answererCloseMs}ms + post-kill wait ${answererKillMs}ms`);
+          error.name = "TestError";
+          throw error;
+        }
       }
     });
     await answererSpawned;
@@ -1089,13 +1096,15 @@ asyncio.run(main())
     const connected = await sidecar.waitForConnected({ timeoutMs: 20_000 });
     assert.deepEqual(connected, { state: "connected", channel: "open" });
     await waitForAnswerer((lines) => lines.some((line) => line.type === "channel" && line.state === "open"), "the answerer data channel", 15_000);
-    // Readiness handshake: up to eight media handshakes after the association settles. Each
-    // attempt sends one DataChannel frame and awaits real two-frame events in both directions
-    // with a 500 ms failure bound; there is no Date.now busy loop and no blind send burst.
+    // Bounded protocol retry (explicit contract): fixed max 8 attempts; each attempt sends one
+    // DataChannel frame and awaits event-driven two-frame readiness in both directions with a
+    // 500 ms failure bound. It terminates on ready=true (real frame events), never on a clock;
+    // there is no Date.now polling and no blind send burst.
+    const modelFrames = () => answererLines.filter((line) => line.type === "frame");
     let ready = false;
     for (let attempt = 0; attempt < 8 && !ready; attempt += 1) {
       await sidecar.sendEvent({ type: "session.context.append", content: [] }, { timeoutMs: 10_000 });
-      const modelReady = () => answererLines.filter((line) => line.type === "frame").length >= 2;
+      const modelReady = () => modelFrames().length >= 2;
       const inboundReady = () => inboundFrames.length >= 2;
       const [modelOk, inboundOk] = await Promise.all([
         modelReady() ? true : waitForAnswerer(modelReady, `model media ${attempt + 1}`, 500).then(() => true, () => false),
@@ -1103,7 +1112,7 @@ asyncio.run(main())
       ]);
       ready = modelOk && inboundOk;
     }
-    assert.equal(ready, true, "the loopback media handshake reached two frames both ways");
+    assert.equal(ready, true, "the loop terminated on the ready event, not a clock");
     const mediaReady = answererLines.find((line) => line.type === "media-ready");
     assert.ok(mediaReady, "the answerer emitted its first media frame");
     assert.equal(mediaReady.bytes, FRAME_BYTES);
@@ -1111,17 +1120,27 @@ asyncio.run(main())
     assert.equal(mediaReady.rate, 48_000);
     const transcriptEvent = await guarded(transcript, 10_000, "the oai-events round trip");
     assert.equal(transcriptEvent.text, "루프백 확인");
-    // The baseline excludes every readiness/priming frame; only frames after it and carrying
-    // the marker's RMS can satisfy the five-frame wait.
-    const framesBefore = answererLines.filter((line) => line.type === "frame").length;
+    // The baseline is a frame-row cursor (not a mixed-message index); only frames after it can
+    // enter the marker filter. The wait also requires one settling frame after the last marker,
+    // so a sixth marker frame is visible and fails the exact-count assertion.
+    const framesBefore = modelFrames().length;
     for (let index = 0; index < 5; index += 1) sidecar.sendAudio(pcm48(), { gen: 1 });
+    const postBaseline = () => modelFrames().slice(framesBefore);
+    const markerFrames = () => postBaseline().filter((line) => line.rms > 0.05);
+    const lastMarkerIndex = () => {
+      let index = -1;
+      postBaseline().forEach((frame, position) => {
+        if (frame.rms > 0.05) index = position;
+      });
+      return index;
+    };
     await waitForAnswerer(
-      (lines) => lines.slice(framesBefore).filter((line) => line.type === "frame" && line.rms > 0.05).length >= 5,
-      "the five post-baseline marker frames",
+      () => markerFrames().length >= 5 && postBaseline().length > lastMarkerIndex(),
+      "the five post-baseline marker frames and one settling frame",
       15_000,
     );
-    const received = answererLines.slice(framesBefore).filter((line) => line.type === "frame" && line.rms > 0.05).slice(0, 5);
-    assert.equal(received.length, 5, "exactly five marker frames arrived after the baseline");
+    const received = markerFrames();
+    assert.equal(received.length, 5, `exactly five post-baseline marker frames expected, got ${received.length}`);
     for (const frame of received) {
       assert.equal(frame.bytes, FRAME_BYTES);
       assert.equal(frame.samples, 960);

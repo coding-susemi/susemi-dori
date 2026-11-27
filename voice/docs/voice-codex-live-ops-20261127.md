@@ -87,6 +87,7 @@ node voice/discord/receive.mjs --precheck
 | `WEBRTC_ENV_MISSING` | `voice/.venv-webrtc`의 `aiortc`/`av`/`numpy`가 없음 | 격리 venv를 다시 구성하고 `aiortc` 임포트 점검을 통과시킨다. |
 | `CODEX_PREFLIGHT_TOKEN_LEAK` | 점검 보고서에 인증값이 섞임 | 보고서를 저장하지 말고 `auth.json`/환경 변수를 확인한 뒤 재점검한다. |
 | `CODEX_PREFLIGHT_BAD_ARGUMENT` | preflight 인자 오류 | `preflight.mjs --json`·`--baseline <file>` 형식인지 확인하고 다시 실행한다. |
+| `CODEX_TEARDOWN_UNCONFIRMED` | app-server가 SIGTERM/SIGKILL 이후에도 exit/close를 보고하지 않음 | 남은 app-server 프로세스를 종료하고(preflight 로그의 pid 확인) 다시 점검한다. 로컬 폴백과는 무관하다. |
 | `PREFLIGHT_INTERNAL` | 분류되지 않은 preflight 내부 오류 | `--json` 출력과 stderr를 보존하고 재실행한다. |
 
 ## 3. 실행 절차

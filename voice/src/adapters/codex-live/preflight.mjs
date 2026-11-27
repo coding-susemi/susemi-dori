@@ -20,6 +20,7 @@ export const PREFLIGHT_ERROR_CODES = Object.freeze([
   "WEBRTC_ENV_MISSING",
   "CODEX_PREFLIGHT_TOKEN_LEAK",
   "CODEX_PREFLIGHT_BAD_ARGUMENT",
+  "CODEX_TEARDOWN_UNCONFIRMED",
 ]);
 const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const LEGACY_CODEX_HOME = "C:/Users/USER/.codex";
@@ -185,13 +186,13 @@ export function readAccount(runner, env, options = {}) {
     let graceTimer = null;
     let hardTimer = null;
 
-    const settle = () => {
-      if (finished || !exited) return;
+    const settle = (teardownError = null) => {
+      if (finished || (!exited && !teardownError)) return;
       finished = true;
       clearTimeout(timeoutTimer);
       clearTimeout(graceTimer);
       clearTimeout(hardTimer);
-      const final = outcome ?? { error: new PreflightError("CODEX_AUTH_MISSING", "app-server exited before account/read answered") };
+      const final = teardownError ? { error: teardownError } : outcome ?? { error: new PreflightError("CODEX_AUTH_MISSING", "app-server exited before account/read answered") };
       if (final.error) rejectPromise(final.error);
       else resolvePromise(final.value);
     };
@@ -220,17 +221,19 @@ export function readAccount(runner, env, options = {}) {
       }, graceMs);
       hardTimer = setTimeout(() => {
         if (!exited) {
-          exited = true;
-          settle();
+          settle(new PreflightError(
+            "CODEX_TEARDOWN_UNCONFIRMED",
+            `app-server pid ${child.pid ?? "unknown"} did not exit or close after SIGTERM then SIGKILL`,
+          ));
         }
       }, graceMs + hardMs);
     };
 
     child.on("error", (error) => {
-      record(new PreflightError("CODEX_CLI_MISSING", `app-server spawn failed (${error.code ?? error.message})`));
+      const failure = new PreflightError("CODEX_CLI_MISSING", `app-server spawn failed (${error.code ?? error.message})`);
+      record(failure);
       if (child.pid === undefined) {
-        exited = true;
-        settle();
+        settle(failure);
       } else {
         stop();
       }
