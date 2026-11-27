@@ -36,8 +36,10 @@ function realtimeSchema() {
     version: { anyOf: [{ $ref: "#/definitions/RealtimeConversationVersion" }, { type: "null" }] },
     transport: { anyOf: [{ $ref: "#/definitions/ThreadRealtimeStartTransport" }, { type: "null" }] },
   };
-  if (mode !== "no-v3") {
+  if (mode !== "no-v3" && mode !== "missing-client-managed-handoffs") {
     properties.clientManagedHandoffs = { type: ["boolean", "null"] };
+  }
+  if (mode !== "no-v3" && mode !== "missing-delegation-ack-filler") {
     properties.delegationAckFiller = { type: ["boolean", "null"] };
   }
   return {
@@ -216,6 +218,18 @@ describe("codex realtime V3 preflight", () => {
   it("rejects a schema without realtime V3 fields with CODEX_UNSUPPORTED_VERSION", { timeout: 60_000 }, async () => {
     const fake = fixture({ FAKE_SCHEMA_MODE: "no-v3" });
     assertError(await runPreflight(fake.env), "CODEX_UNSUPPORTED_VERSION");
+  });
+
+  it("rejects a V3 schema missing clientManagedHandoffs with CODEX_UNSUPPORTED_VERSION", { timeout: 60_000 }, async () => {
+    const fake = fixture({ FAKE_SCHEMA_MODE: "missing-client-managed-handoffs" });
+    const body = assertError(await runPreflight(fake.env), "CODEX_UNSUPPORTED_VERSION");
+    assert.match(body.error.message, /clientManagedHandoffs/);
+  });
+
+  it("rejects a V3 schema missing delegationAckFiller with CODEX_UNSUPPORTED_VERSION", { timeout: 60_000 }, async () => {
+    const fake = fixture({ FAKE_SCHEMA_MODE: "missing-delegation-ack-filler" });
+    const body = assertError(await runPreflight(fake.env), "CODEX_UNSUPPORTED_VERSION");
+    assert.match(body.error.message, /delegationAckFiller/);
   });
 
   it("rejects a missing TALK_CODEX_BINARY file with CODEX_CLI_MISSING", { timeout: 60_000 }, async () => {

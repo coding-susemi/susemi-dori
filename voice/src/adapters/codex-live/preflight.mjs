@@ -312,6 +312,8 @@ function assertV3Schema(capabilities) {
   if (!capabilities.webrtcTransport) missing.push("transport webrtc+sdp");
   if (!capabilities.threadIdRequired) missing.push("required threadId");
   if (!capabilities.outputModalityRequired) missing.push("required outputModality");
+  if (!capabilities.clientManagedHandoffs) missing.push("clientManagedHandoffs field");
+  if (!capabilities.delegationAckFiller) missing.push("delegationAckFiller field");
   if (missing.length > 0) {
     throw new PreflightError("CODEX_UNSUPPORTED_VERSION", `ThreadRealtimeStartParams lacks ${missing.join(", ")}`);
   }
