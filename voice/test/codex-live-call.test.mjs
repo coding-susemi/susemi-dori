@@ -1266,6 +1266,11 @@ describe("codex-discord CLI", () => {
     assert.equal(normal, 'assistant text="네, 준비됐습니다. 무슨 일 도와드릴까요?"');
   });
 
+  it("falls back to a fixed event name for an unknown event", () => {
+    assert.equal(describeCallEvent("totally-unknown-event", { text: "x" }), "event");
+    assert.equal(describeCallEvent("owner-transcript", { text: "x" }), "owner chars=1");
+  });
+
   it("keeps unknown codes out of the shutdown and failure log lines", () => {
     const closed = describeCallClose({ code: "ZZZ_UNKNOWN_CODE_1", state: "CLOSED" });
     assert.equal(closed, "call: closed code=CALL_CLOSED state=CLOSED");
