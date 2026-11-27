@@ -18,7 +18,7 @@ import {
   buildBackingThreadInstructions,
   buildRealtimePrompt,
 } from "../src/front/codex-live-prompts.mjs";
-import { CALL_LOG_EVENTS, DEFAULT_CODEX_VOICE, defaultAgentDir, describeCallEvent, registerCallLogging, resolveCallVoice, waitForCallEnd } from "../src/cli/codex-discord.mjs";
+import { CALL_LOG_EVENTS, DEFAULT_CODEX_VOICE, defaultAgentDir, describeCallClose, describeCallEvent, describeCallFailure, registerCallLogging, resolveCallVoice, waitForCallEnd } from "../src/cli/codex-discord.mjs";
 
 const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = join(VOICE_ROOT, "src", "cli", "codex-discord.mjs");
@@ -1216,6 +1216,24 @@ describe("codex-discord CLI", () => {
     assert.equal(normal, 'assistant text="네, 준비됐습니다. 무슨 일 도와드릴까요?"');
   });
 
+  it("keeps unknown codes out of the shutdown and failure log lines", () => {
+    const closed = describeCallClose({ code: "ZZZ_UNKNOWN_CODE_1", state: "CLOSED" });
+    assert.equal(closed, "call: closed code=CALL_CLOSED state=CLOSED");
+    assert.equal(describeCallClose({ code: "LIVE_UNSAFE", state: "CLOSED" }), "call: closed code=LIVE_UNSAFE state=CLOSED");
+    assert.equal(describeCallClose({ code: null, state: "LIVE" }), "call: closed code=CALL_CLOSED state=LIVE");
+    assert.equal(describeCallClose({ code: "CALL_TIMEOUT", state: "weird-state" }), "call: closed code=CALL_TIMEOUT state=unknown");
+    const error = Object.assign(new Error("Zx9Qm2Lp7Vt4Rw8Ns1Kd6Hf3Gb5Jc0Ya arbitrary failure text"), { code: "ZZZ_UNKNOWN_CODE_1" });
+    const defaultLine = describeCallFailure(error);
+    assert.equal(defaultLine, "CALL_INTERNAL: message length 55");
+    assert.doesNotMatch(defaultLine, /Zx9Qm2Lp|ZZZ_UNKNOWN_CODE_1/u);
+    const optIn = describeCallFailure(error, { includeText: true });
+    assert.match(optIn, /^CALL_INTERNAL: "/u);
+    assert.match(optIn, /Zx9Qm2Lp/u, "the opt-in path still shows the diagnostic text");
+    const source = readFileSync(CLI, "utf8");
+    assert.match(source, /opsLog\.line\(describeCallClose\(final\)\)/u);
+    assert.match(source, /opsLog\.fail\(describeCallFailure\(/u);
+  });
+
   it("resolves the agent directory without duplicating the stable-500 home", () => {
     const home = "C:\\Users\\USER\\.omo-stable-500\\home";
     const direct = join(home, ".omo", "agent");
@@ -1243,6 +1261,10 @@ describe("codex-discord CLI", () => {
       "C:/Users/USER/.omo-stable-500/home",
       "C:\\Users\\USER\\.omo-stable-500\\home\\",
       "C:/Users/USER/.omo-stable-500/home/",
+      "C:\\Users\\USER\\.omo-stable-500\\home\\.",
+      "C:/Users/USER/.omo-stable-500/home/.",
+      "C:\\Users\\USER\\.omo-stable-500\\home\\child\\..",
+      "C:/Users/USER/.omo-stable-500/home/child/..",
     ]) {
       const resolved = defaultAgentDir({}, { home: spelling, exists: () => false });
       assert.equal(

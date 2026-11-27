@@ -163,15 +163,17 @@ export function defaultAgentDir(env = process.env, { home = homedir(), exists = 
     const value = typeof env?.[key] === "string" ? env[key].trim() : "";
     if (value !== "") return value;
   }
-  const direct = join(home, ".omo", "agent");
+  // Normalize first: `.` and `..` segments must not change which lane this home is on.
+  const base = resolve(home);
+  const direct = join(base, ".omo", "agent");
   if (exists(direct)) return direct;
   // The stable-500 lane already runs with homedir() === <...>/.omo-stable-500/home; appending
   // the segment again is exactly the duplicate path that broke the first delegation. Compare
-  // normalized components so forward slashes and a trailing separator cannot slip through.
-  const parts = home.replace(/[\\/]+$/u, "").split(/[\\/]+/u).filter(Boolean).map((part) => part.toLowerCase());
+  // normalized components so separators, `.`/`..` and case cannot slip through.
+  const parts = base.split(/[\\/]+/u).filter(Boolean).map((part) => part.toLowerCase());
   const onStableLane = parts.length >= 2 && parts[parts.length - 2] === ".omo-stable-500" && parts[parts.length - 1] === "home";
   if (onStableLane) return direct;
-  return join(home, ".omo-stable-500", "home", ".omo", "agent");
+  return join(base, ".omo-stable-500", "home", ".omo", "agent");
 }
 
 function safeErrorMessage(error, code) {
@@ -476,13 +478,13 @@ async function runCall(options, io) {
     const evidence = { ...final, usagePath };
     const outPath = writeEvidence(options.outPath, evidence);
     if (outPath !== null) opsLog.line(`call: evidence ${outPath}`);
-    opsLog.line(`call: closed code=${final.code ?? "CALL_CLOSED"} state=${final.state}`);
+    opsLog.line(describeCallClose(final));
     if (final.code === null || final.code === "CALL_CLOSED") return 0;
     return 1;
   } catch (error) {
     const code = error?.code ?? "CALL_INTERNAL";
     const message = safeErrorMessage(error, code);
-    opsLog.fail(`${code}: ${message}`);
+    opsLog.fail(describeCallFailure(error, { includeText: io.env?.SUSEMI_VOICE_LOG_TRANSCRIPTS === "1" }));
     writeEvidence(options.outPath, {
       state: call?.state ?? "CLOSED",
       code,
@@ -495,6 +497,20 @@ async function runCall(options, io) {
     process.off("SIGTERM", onSignal);
     opsLog.close();
   }
+}
+
+/** Shutdown line for the routine log: allowlisted code and state only. */
+export function describeCallClose(final) {
+  return `call: closed code=${codeField(final?.code, "CALL_CLOSED")} state=${enumField(final?.state, CALL_STATES)}`;
+}
+
+/** Failure line for the routine log: allowlisted code plus bounded detail behind the opt-in. */
+export function describeCallFailure(error, { includeText = false } = {}) {
+  const code = codeField(error?.code, "CALL_INTERNAL");
+  const message = safeErrorMessage(error, error?.code ?? "CALL_INTERNAL");
+  return includeText
+    ? `${code}: "${clipEventText(message)}"`
+    : `${code}: message length ${message.length}`;
 }
 
 /** Default realtime voice for the CLI; buildRealtimeStart itself keeps no default. */
@@ -550,6 +566,7 @@ const DISPOSITIONS = new Set([
   "delivered", "duplicate_ignored", "ignored", "guard_refused", "error", "closed", "settling", "unknown",
 ]);
 const TURN_STATUSES = new Set(["interrupted", "completed", "failed", "inProgress", "unknown"]);
+const CALL_STATES = new Set(["ADMIT", "LIVE_STARTING", "LIVE", "SWITCHING", "LOCAL", "CLOSED"]);
 // Exact membership, not a shape: only codes this voice lane can actually emit are logged.
 const LOGGABLE_CODES = new Set([
   "ADMIT", "BODY_BUSY", "BODY_ENDPOINT_BAD_ARGUMENT", "BODY_ENDPOINT_BAD_RESPONSE",
