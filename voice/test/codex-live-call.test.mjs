@@ -83,9 +83,9 @@ function fakeDuplex() {
   return { duplex, calls, emit: (...args) => bus.emit(...args) };
 }
 
-function fakeRtc({ waitForConnected } = {}) {
+function fakeRtc({ waitForConnected, stats, withoutStats } = {}) {
   const bus = new EventEmitter();
-  const calls = { createOffer: 0, setAnswer: [], waitForConnected: 0, flush: [], close: 0, sendEvent: [], sendAudio: [] };
+  const calls = { createOffer: 0, setAnswer: [], waitForConnected: 0, stats: 0, flush: [], close: 0, sendEvent: [], sendAudio: [] };
   let closed = false;
   let generation = 1;
   const rtc = {
@@ -111,6 +111,11 @@ function fakeRtc({ waitForConnected } = {}) {
       if (typeof waitForConnected === "function") return waitForConnected(options);
       return { state: "connected", channel: "open" };
     },
+    async stats(options) {
+      calls.stats += 1;
+      if (typeof stats === "function") return stats(options);
+      return { packets: 0, channel: "open" };
+    },
     async flushOutbound({ gen } = {}) {
       calls.flush.push(gen);
       generation = Math.max(generation, gen ?? generation + 1);
@@ -129,6 +134,7 @@ function fakeRtc({ waitForConnected } = {}) {
       return { closed: true, code: "RTC_PEER_CLOSED" };
     },
   };
+  if (withoutStats) delete rtc.stats;
   return { rtc, calls, emit: (...args) => bus.emit(...args) };
 }
 
@@ -297,7 +303,11 @@ function harness(overrides = {}) {
   const order = overrides.order ?? [];
   const log = overrides.log ?? createMemoryLog();
   const duplex = fakeDuplex();
-  const rtc = fakeRtc({ waitForConnected: overrides.rtcWaitForConnected });
+  const rtc = fakeRtc({
+    waitForConnected: overrides.rtcWaitForConnected,
+    stats: overrides.rtcStats,
+    withoutStats: overrides.rtcWithoutStats,
+  });
   const app = fakeAppServer({
     guard: overrides.guard,
     guardAbsent: overrides.guardAbsent,
@@ -556,6 +566,53 @@ describe("Korean realtime call lifecycle", () => {
       .map((message) => /stage=([^ ]+)/u.exec(message)?.[1]);
     assert.deepEqual(stageNames, ["start-rpc-sent", "start-ack", "started", "sdp-answer", "failed"]);
     assert.ok(!stageNames.includes("peer"));
+  });
+
+  it("polls rtc.stats while mediaReady waits and clears the poller once the channel opens", async () => {
+    let resolveConnected;
+    const connected = new Promise((resolve) => {
+      resolveConnected = resolve;
+    });
+    let statsSeen = 0;
+    const h = harness({
+      rtcStats: async () => {
+        statsSeen += 1;
+        if (statsSeen >= 3) resolveConnected({ state: "connected", channel: "open" });
+        return { packets: statsSeen };
+      },
+      rtcWaitForConnected: () => connected,
+    });
+    const summary = await h.call.start();
+    assert.equal(summary.state, "LIVE");
+    assert.ok(statsSeen >= 3, `expected >=3 stats polls while waiting, saw ${statsSeen}`);
+    assert.equal(h.rtc.calls.waitForConnected, 1);
+    const settled = h.rtc.calls.stats;
+    // The interval itself is the subject: prove it is cleared, not merely idle.
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    assert.equal(h.rtc.calls.stats, settled, "stats poller kept running after the channel opened");
+  });
+
+  it("clears the stats poller when waitForConnected fails", async () => {
+    const h = harness({
+      rtcWaitForConnected: async () => {
+        throw new LiveError("RTC_PEER_CLOSED", "sidecar closed while waiting for the channel");
+      },
+    });
+    const summary = await h.call.start();
+    assert.equal(summary.state, "CLOSED");
+    assert.equal(summary.code, "CALL_LIVE_START_FAILED");
+    assert.equal(h.rtc.calls.waitForConnected, 1);
+    const settled = h.rtc.calls.stats;
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    assert.equal(h.rtc.calls.stats, settled, "stats poller survived a failed mediaReady");
+  });
+
+  it("opens without stats polling when the rtc client exposes no stats function", async () => {
+    const h = harness({ rtcWithoutStats: true });
+    const summary = await h.call.start();
+    assert.equal(summary.state, "LIVE");
+    assert.equal(h.rtc.calls.waitForConnected, 1);
+    assert.equal(typeof h.rtc.rtc.stats, "undefined");
   });
 
   it("does not open when mediaReady resolves false and surfaces the gate's typed failure", async () => {

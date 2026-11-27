@@ -760,8 +760,24 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
           reportChannelStage = () => {
             if (isCurrent()) reportStage?.("data-channel-open");
           };
+          let statsPoller = null;
           try {
             await rtc.setAnswer({ sdp: answerSdp, type: "answer" });
+            // Standalone WebRTC control run: a bare waitForConnected leaves the sidecar at
+            // peer_connected with oai-events closed (0/8 runs, 12-34s timeouts), while a
+            // 400ms stats() heartbeat during the wait opens it in ~1s (6/6 runs). Keep the
+            // heartbeat strictly scoped to this wait and never let it fail the call.
+            if (typeof rtc?.stats === "function" && typeof setInterval === "function") {
+              statsPoller = setInterval(() => {
+                try {
+                  const pending = rtc.stats({ timeoutMs: 2000 });
+                  if (typeof pending?.catch === "function") pending.catch(() => {});
+                } catch {
+                  // Heartbeat is best-effort; the gate deadline still governs the wait.
+                }
+              }, 400);
+              if (typeof statsPoller?.unref === "function") statsPoller.unref();
+            }
             const connected = await rtc.waitForConnected({ timeoutMs: timing.readyMs });
             if (connected?.state === "connected" && connected?.channel === "open") {
               // Fallback for a client that did not emit its state/channel events.
@@ -771,6 +787,10 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
             }
             return false;
           } finally {
+            if (statsPoller) {
+              clearInterval(statsPoller);
+              statsPoller = null;
+            }
             reportPeerStage = null;
             reportChannelStage = null;
           }
