@@ -1093,6 +1093,21 @@ describe("codex-discord CLI", () => {
     }
   });
 
+  it("drops arbitrary upstream tokens from the default identifier fields", () => {
+    const call = new EventEmitter();
+    const lines = [];
+    const opsLog = { line: (message) => lines.push(message), fail: () => {}, close: () => {} };
+    registerCallLogging(call, opsLog);
+    const tokenish = "Zx9Qm2Lp7Vt4Rw8Ns1Kd6Hf3Gb5Jc0Ya";
+    call.emit("delegation-result", { disposition: tokenish, code: "arbitrarylowercase" });
+    call.emit("backing-turn-started", { turnId: tokenish });
+    call.emit("backing-turn-completed", { turnId: "3f2504e0-4f89-11d3-9a0c-0305e82c3301", status: "interrupted", items: 0 });
+    assert.equal(lines[0], "call: delegation-result disposition=unknown code=none");
+    assert.match(lines[1], /^call: backing-turn started id=sha256:[0-9a-f]{8}$/u);
+    assert.equal(lines[2], "call: backing-turn completed id=3f2504e0-4f89-11d3-9a0c-0305e82c3301 status=interrupted items=0");
+    for (const line of lines) assert.doesNotMatch(line, /Zx9Qm2Lp|arbitrarylowercase/u, `arbitrary token reached the log: ${line}`);
+  });
+
   it("logs transcript metadata only by default, so no spoken text can reach the ops log", () => {
     const call = new EventEmitter();
     const lines = [];
@@ -1165,10 +1180,13 @@ describe("codex-discord CLI", () => {
     );
     assert.equal(describeCallEvent("unsafe", { code: "LIVE_UNSAFE", message: "arbitrary RPC text" }), "unsafe code=LIVE_UNSAFE");
     assert.equal(
-      describeCallEvent("backing-turn-completed", { turnId: "turn-9", status: "interrupted", items: 0 }),
-      "backing-turn completed id=turn-9 status=interrupted items=0",
+      describeCallEvent("backing-turn-completed", { turnId: "3f2504e0-4f89-11d3-9a0c-0305e82c3301", status: "interrupted", items: 0 }),
+      "backing-turn completed id=3f2504e0-4f89-11d3-9a0c-0305e82c3301 status=interrupted items=0",
     );
-    assert.equal(describeCallEvent("backing-turn-started", { turnId: "turn-9" }), "backing-turn started id=turn-9");
+    assert.equal(
+      describeCallEvent("backing-turn-started", { turnId: "3f2504e0-4f89-11d3-9a0c-0305e82c3301" }),
+      "backing-turn started id=3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+    );
     assert.equal(describeCallEvent("owner-transcript", { text: "  안녕하세요\n테스트  " }), "owner chars=13");
     assert.equal(describeCallEvent("output-transcript", { text: "네, 듣고 있어요" }), "assistant chars=9");
     assert.equal(describeCallEvent("turn", { gen: 3 }), "turn gen=3");
@@ -1220,6 +1238,19 @@ describe("codex-discord CLI", () => {
     // homedir() already on the stable-500 lane never gets the segment twice
     assert.equal(defaultAgentDir({}, { home, exists: () => false }), direct);
     assert.equal(direct.includes(".omo-stable-500\\home\\.omo-stable-500"), false);
+    // both accepted Windows spellings (forward slashes, trailing separator) are recognized
+    for (const spelling of [
+      "C:/Users/USER/.omo-stable-500/home",
+      "C:\\Users\\USER\\.omo-stable-500\\home\\",
+      "C:/Users/USER/.omo-stable-500/home/",
+    ]) {
+      const resolved = defaultAgentDir({}, { home: spelling, exists: () => false });
+      assert.equal(
+        resolved.split(/[\\/]+/u).filter(Boolean).filter((part) => part === ".omo-stable-500").length,
+        1,
+        `stable-500 segment duplicated for ${spelling}: ${resolved}`,
+      );
+    }
   });
 
   it("defaults the realtime voice to haetsal when --voice is omitted", () => {

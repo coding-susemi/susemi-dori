@@ -7,6 +7,7 @@
 // joins one guild voice channel, starts the Realtime call, and keeps the same Discord session for
 // the sticky local cosyvoice3/supertonic3 fallback. The Discord token is read by the committed
 // auth helper and is never printed, logged, or written to --out.
+import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
@@ -165,9 +166,11 @@ export function defaultAgentDir(env = process.env, { home = homedir(), exists = 
   const direct = join(home, ".omo", "agent");
   if (exists(direct)) return direct;
   // The stable-500 lane already runs with homedir() === <...>/.omo-stable-500/home; appending
-  // the segment again is exactly the duplicate path that broke the first delegation.
-  const stableSuffix = `${sep}.omo-stable-500${sep}home`.toLowerCase();
-  if (home.toLowerCase().endsWith(stableSuffix)) return direct;
+  // the segment again is exactly the duplicate path that broke the first delegation. Compare
+  // normalized components so forward slashes and a trailing separator cannot slip through.
+  const parts = home.replace(/[\\/]+$/u, "").split(/[\\/]+/u).filter(Boolean).map((part) => part.toLowerCase());
+  const onStableLane = parts.length >= 2 && parts[parts.length - 2] === ".omo-stable-500" && parts[parts.length - 1] === "home";
+  if (onStableLane) return direct;
   return join(home, ".omo-stable-500", "home", ".omo", "agent");
 }
 
@@ -543,9 +546,36 @@ function clipEventText(value, max = 200) {
   return text.length > max ? `${text.slice(0, max)}...` : text;
 }
 
+const DISPOSITIONS = new Set([
+  "delivered", "duplicate_ignored", "ignored", "guard_refused", "error", "closed", "settling", "unknown",
+]);
+const TURN_STATUSES = new Set(["interrupted", "completed", "failed", "inProgress", "unknown"]);
+const CODE_PATTERN = /^[A-Z][A-Z0-9_]{1,63}$/u;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
 function ident(value, fallback = "?") {
   const text = String(value ?? "");
   return /^[A-Za-z0-9_.:-]{1,64}$/u.test(text) ? text : fallback;
+}
+
+/** Enum fields are allowlisted; a value outside the allowlist never reaches the log verbatim. */
+function enumField(value, allowed, fallback = "unknown") {
+  const text = String(value ?? "");
+  return allowed.has(text) ? text : fallback;
+}
+
+/** Codes must look like our typed error codes; anything else is replaced. */
+function codeField(value, fallback = "none") {
+  const text = String(value ?? "");
+  return CODE_PATTERN.test(text) ? text : fallback;
+}
+
+/** Correlation IDs: a UUID is logged as-is, any other value becomes a short digest. */
+function refField(value) {
+  const text = String(value ?? "");
+  if (text === "") return "?";
+  if (UUID_PATTERN.test(text)) return text.toLowerCase();
+  return `sha256:${createHash("sha256").update(text).digest("hex").slice(0, 8)}`;
 }
 
 export function describeCallEvent(event, payload, { includeText = false } = {}) {
@@ -559,21 +589,21 @@ export function describeCallEvent(event, payload, { includeText = false } = {}) 
         ? `assistant text="${clipEventText(payload?.text)}"`
         : `assistant chars=${String(payload?.text ?? "").length}`;
     case "turn":
-      return `turn gen=${ident(payload?.gen)}`;
+      return `turn gen=${Number.isInteger(payload?.gen) ? payload.gen : "?"}`;
     case "playback-started":
-      return `playback gen=${ident(payload?.gen)}`;
+      return `playback gen=${Number.isInteger(payload?.gen) ? payload.gen : "?"}`;
     case "delegation-result":
       return includeText
-        ? `delegation-result disposition=${ident(payload?.disposition)} code=${ident(payload?.code, "none")} message="${clipEventText(payload?.message)}"`
-        : `delegation-result disposition=${ident(payload?.disposition)} code=${ident(payload?.code, "none")}`;
+        ? `delegation-result disposition=${enumField(payload?.disposition, DISPOSITIONS)} code=${codeField(payload?.code)} message="${clipEventText(payload?.message)}"`
+        : `delegation-result disposition=${enumField(payload?.disposition, DISPOSITIONS)} code=${codeField(payload?.code)}`;
     case "unsafe":
       return includeText
-        ? `unsafe code=${ident(payload?.code ?? payload?.error?.code, "LIVE_UNSAFE")} message="${clipEventText(payload?.message ?? payload?.error?.message)}"`
-        : `unsafe code=${ident(payload?.code ?? payload?.error?.code, "LIVE_UNSAFE")}`;
+        ? `unsafe code=${codeField(payload?.code ?? payload?.error?.code, "LIVE_UNSAFE")} message="${clipEventText(payload?.message ?? payload?.error?.message)}"`
+        : `unsafe code=${codeField(payload?.code ?? payload?.error?.code, "LIVE_UNSAFE")}`;
     case "backing-turn-started":
-      return `backing-turn started id=${ident(payload?.turnId)}`;
+      return `backing-turn started id=${refField(payload?.turnId)}`;
     case "backing-turn-completed":
-      return `backing-turn completed id=${ident(payload?.turnId)} status=${ident(payload?.status)} items=${Number.isInteger(payload?.items) ? payload.items : "?"}`;
+      return `backing-turn completed id=${refField(payload?.turnId)} status=${enumField(payload?.status, TURN_STATUSES)} items=${Number.isInteger(payload?.items) ? payload.items : "?"}`;
     default:
       return ident(event, "event");
   }
