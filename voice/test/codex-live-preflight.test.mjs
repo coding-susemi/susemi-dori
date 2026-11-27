@@ -265,6 +265,14 @@ describe("codex realtime V3 preflight", () => {
     assertError(await runPreflight(fake.env), "CODEX_UNSUPPORTED_VERSION");
   });
 
+  it("rejects a stable realtime_conversation with enabled false", {
+    timeout: 120_000,
+    skip: existsSync(VENV_PYTHON) ? false : "voice/.venv-webrtc is not provisioned",
+  }, async () => {
+    const fake = fixture({ FAKE_FEATURE_STATUS: "stable", FAKE_FEATURE_ENABLED: "false" });
+    assertError(await runPreflight(fake.env), "CODEX_UNSUPPORTED_VERSION");
+  });
+
   it("reports a pro account, V3 schema, aiortc, and redacted tokens", {
     timeout: 120_000,
     skip: existsSync(VENV_PYTHON) ? false : "voice/.venv-webrtc is not provisioned",

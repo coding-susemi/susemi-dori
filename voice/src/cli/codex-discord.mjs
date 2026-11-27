@@ -26,7 +26,7 @@ export const CLI_USAGE = `usage: node voice/src/cli/codex-discord.mjs [options]
   --owner <id>                 Owner user id allowed in the voice room (required)
   --confirm-channel-id <id>    Isolated non-home text channel for 확인/수정/취소
                                (default: ${DEFAULT_CONFIRM_CHANNEL_ID})
-  --voice <name>               Realtime V3 voice; omitted keeps the server default
+  --voice <name>               Realtime V3 voice; omitted uses haetsal
   --codex-agent-model <model>  Backing Codex model; omitted keeps the app-server default
   --fallback-tts-engine <name> cosyvoice3 | supertonic3 | fish | xtts
                                (omitted preserves the owner-confirmed default)
@@ -483,8 +483,7 @@ async function runCall(options, io) {
 export const DEFAULT_CODEX_VOICE = "haetsal";
 
 export function resolveCallVoice(options) {
-  const voice = typeof options?.voice === "string" ? options.voice.trim() : "";
-  return voice === "" ? DEFAULT_CODEX_VOICE : voice;
+  return options?.voice?.trim() || DEFAULT_CODEX_VOICE;
 }
 
 /** Events the CLI mirrors into the ops log so a live call's in/out turns are auditable. */

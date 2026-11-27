@@ -107,7 +107,7 @@ node voice/src/cli/codex-discord.mjs \
 
 자주 쓰는 선택 옵션:
 
-- `--voice <name>`: Realtime 음색. 생략하면 서버 기본값.
+- `--voice <name>`: Realtime 음색. 생략하면 `haetsal`.
 - `--codex-agent-model <model>`: 백킹 Codex 모델. 생략하면 app-server 기본값.
 - `--fallback-tts-engine cosyvoice3|supertonic3|fish|xtts`: 한도 소진 시 쓸 로컬 엔진(기본은 소유자 확정 설정).
 - `--fallback-tts-style F1..F5`: `supertonic3` 프리셋.
