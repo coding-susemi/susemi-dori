@@ -17,6 +17,7 @@ import {
   buildBackingThreadInstructions,
   buildRealtimePrompt,
 } from "../src/front/codex-live-prompts.mjs";
+import { CALL_LOG_EVENTS, describeCallEvent, waitForCallEnd } from "../src/cli/codex-discord.mjs";
 
 const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = join(VOICE_ROOT, "src", "cli", "codex-discord.mjs");
@@ -1000,6 +1001,48 @@ describe("Korean prompt text", () => {
 });
 
 describe("codex-discord CLI", () => {
+  it("waits for the call end with no caller-side deadline", async () => {
+    const h = harness({ timeouts: { closeMs: 1_000, stateMs: 60, readyMs: 2_000 } });
+    await h.call.start();
+    let settled = null;
+    const pending = waitForCallEnd(h.call).then((value) => {
+      settled = value;
+      return value;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(settled, null, "the unlimited wait rejected at the stateMs deadline");
+    const stopped = await h.call.stop({ reason: "owner" });
+    const final = await pending;
+    assert.equal(final.state, "CLOSED");
+    assert.equal(stopped.state, "CLOSED");
+  });
+
+  it("passes timeoutMs null through waitForCallEnd", async () => {
+    const seen = [];
+    const fake = {
+      waitForState: (target, options) => {
+        seen.push({ target, options });
+        return Promise.resolve({ state: "CLOSED" });
+      },
+    };
+    const final = await waitForCallEnd(fake);
+    assert.equal(final.state, "CLOSED");
+    assert.deepEqual(seen, [{ target: "CLOSED", options: { timeoutMs: null } }]);
+  });
+
+  it("mirrors the four live-call events into the ops log without leaking secrets", () => {
+    assert.deepEqual(CALL_LOG_EVENTS, ["owner-transcript", "output-transcript", "turn", "playback-started"]);
+    assert.equal(describeCallEvent("owner-transcript", { text: "  안녕하세요\n테스트  " }), 'owner text="안녕하세요 테스트"');
+    assert.equal(describeCallEvent("output-transcript", { text: "네, 듣고 있어요" }), 'assistant text="네, 듣고 있어요"');
+    assert.equal(describeCallEvent("turn", { gen: 3 }), "turn gen=3");
+    assert.equal(describeCallEvent("playback-started", { gen: 2 }), "playback gen=2");
+    assert.equal(describeCallEvent("turn", {}), "turn gen=?");
+    const long = describeCallEvent("output-transcript", { text: "가".repeat(400) });
+    assert.ok(long.length < 260, "transcript lines must be clipped");
+    assert.ok(long.endsWith('..."'));
+    assert.doesNotMatch(long, /Bearer\s|sk-[A-Za-z0-9]/);
+  });
+
   it("prints every required flag and exits 0 for --help", () => {
     const result = spawnSync(process.execPath, [CLI, "--help"], { encoding: "utf8", timeout: 30_000 });
     assert.equal(result.status, 0, result.stderr);

@@ -386,11 +386,15 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     }
     return new Promise((resolveWait, rejectWait) => {
       const waiter = { target, resolve: resolveWait, reject: rejectWait, timer: null };
-      waiter.timer = setTimeout(() => {
-        clears(waiter);
-        waits.delete(waiter);
-        rejectWait(new CallError("CALL_TIMEOUT", `call did not reach ${target} within ${timeoutMs}ms`, { state }));
-      }, timeoutMs);
+      // `timeoutMs: null` waits until the call settles; a live call must not be closed by a
+      // caller-side deadline (the CLI holds the call until Ctrl+C/signal/error/leave).
+      if (timeoutMs !== null) {
+        waiter.timer = setTimeout(() => {
+          clears(waiter);
+          waits.delete(waiter);
+          rejectWait(new CallError("CALL_TIMEOUT", `call did not reach ${target} within ${timeoutMs}ms`, { state }));
+        }, timeoutMs);
+      }
       waits.add(waiter);
     });
   }

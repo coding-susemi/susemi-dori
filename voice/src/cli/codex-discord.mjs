@@ -440,10 +440,13 @@ async function runCall(options, io) {
       opsLog.line("call: aborted before start");
       return 0;
     }
+    for (const event of CALL_LOG_EVENTS) {
+      call.on(event, (payload) => opsLog.line(`call: ${describeCallEvent(event, payload)}`));
+    }
     const summary = await call.start();
     let final = summary;
     if (summary.state !== "CLOSED") {
-      final = await call.waitForState("CLOSED");
+      final = await waitForCallEnd(call);
     }
     const usagePath = appendLocalUsage({
       voiceDir: VOICE_DIR,
@@ -474,6 +477,34 @@ async function runCall(options, io) {
     process.off("SIGTERM", onSignal);
     opsLog.close();
   }
+}
+
+/** Events the CLI mirrors into the ops log so a live call's in/out turns are auditable. */
+export const CALL_LOG_EVENTS = Object.freeze(["owner-transcript", "output-transcript", "turn", "playback-started"]);
+
+function clipEventText(value, max = 200) {
+  const text = String(value ?? "").replace(/\s+/gu, " ").trim();
+  return text.length > max ? `${text.slice(0, max)}...` : text;
+}
+
+export function describeCallEvent(event, payload) {
+  switch (event) {
+    case "owner-transcript":
+      return `owner text="${clipEventText(payload?.text)}"`;
+    case "output-transcript":
+      return `assistant text="${clipEventText(payload?.text)}"`;
+    case "turn":
+      return `turn gen=${payload?.gen ?? "?"}`;
+    case "playback-started":
+      return `playback gen=${payload?.gen ?? "?"}`;
+    default:
+      return String(event);
+  }
+}
+
+/** A live call waits until it actually settles; `null` disables the caller-side deadline. */
+export function waitForCallEnd(call) {
+  return call.waitForState("CLOSED", { timeoutMs: null });
 }
 
 export async function main(argv = process.argv.slice(2), io = { stdout: process.stdout, stderr: process.stderr, env: process.env }) {
