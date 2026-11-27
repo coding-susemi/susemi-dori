@@ -181,6 +181,12 @@ function normalizeStageMarker(marker) {
   return null;
 }
 
+function mediaResultType(value) {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+}
+
 /**
  * The five-condition call-open gate. Conditions may arrive in any order; the gate opens only
  * when all five valid signals are present and seals on the first invalid signal. Every marker is
@@ -982,6 +988,13 @@ export class CodexAppServer extends EventEmitter {
       }
       if (ready === false) {
         gate.fail(new LiveError("LIVE_START_FAILED", "WebRTC peer or oai-events data channel did not open"));
+        return;
+      }
+      if (ready !== true) {
+        const receivedType = mediaResultType(ready);
+        gate.fail(new LiveError("LIVE_START_FAILED", `media readiness not confirmed: mediaReady resolved ${receivedType} (expected true)`, {
+          mediaResultType: receivedType,
+        }));
         return;
       }
       gate.observe({ type: "peer" });

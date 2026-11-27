@@ -492,6 +492,37 @@ describe("realtime V3 start and five-condition open gate", () => {
     assertStoppedAndCleaned(context.app, context.logPath);
   });
 
+  const nonTrueMediaResults = [
+    { label: "undefined after markers", value: undefined, type: "undefined", markers: true },
+    { label: "null", value: null, type: "null", markers: false },
+    { label: "the string true", value: "true", type: "string", markers: false },
+    { label: "zero", value: 0, type: "number", markers: false },
+    { label: "an object", value: {}, type: "object", markers: false },
+  ];
+  for (const mediaCase of nonTrueMediaResults) {
+    it(`fails closed when mediaReady resolves ${mediaCase.label}`, { timeout: 20_000 }, async () => {
+      const context = await bootThread();
+      let opened = false;
+      context.app.on("realtime-open", () => { opened = true; });
+      const error = await expectLiveError(openRealtime(context.app, {
+        mediaReady: async (answer, reportStage) => {
+          if (mediaCase.markers) {
+            reportStage("peer-connected");
+            reportStage("data-channel-open");
+          }
+          return mediaCase.value;
+        },
+      }), "LIVE_START_FAILED");
+      assert.equal(opened, false, "non-true media must not open the gate");
+      assert.match(error.message, /media readiness not confirmed/);
+      assert.match(error.message, new RegExp(`resolved ${mediaCase.type} \\(expected true\\)`));
+      assert.equal(error.detail.mediaResultType, mediaCase.type);
+      assert.equal(error.detail.mediaConfirmed, false);
+      assert.equal(error.detail.stageSnapshot.state, "failed");
+      assertStoppedAndCleaned(context.app, context.logPath);
+    });
+  }
+
   it("requires a media gate so conditions four and five are never skipped", { timeout: 20_000 }, async () => {
     const context = await bootThread();
     await assert.rejects(openRealtime(context.app, { mediaReady: undefined }), TypeError);
