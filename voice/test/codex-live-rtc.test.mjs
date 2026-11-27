@@ -31,7 +31,7 @@ const SAMPLES = 960;
 // stay event-driven.
 // Wall-clock bound only: the ack assertion is "the ack arrives". Under the canonical
 // `node --test voice/test/codex-live*.test.mjs` the codex-live suites run in parallel
-// (eight files, 29 suites) and each spawns python aiortc sidecars, so control acks that
+// (eight files, 29 suites; several spawn python aiortc sidecars), so control acks that
 // take milliseconds alone can be starved past 15 s during the startup storm (observed:
 // 5000 ms bound -> flake, 15000 ms -> still timed out in two full-suite runs while passing
 // in isolation). 60 s keeps the wait bounded without encoding machine load into the pass
