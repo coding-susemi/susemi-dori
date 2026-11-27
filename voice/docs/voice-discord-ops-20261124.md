@@ -210,3 +210,15 @@ node voice/e2e/roundtrip.mjs \
 ### 8) `WAV_CONCAT_MISMATCH`
 - **증상 / 의미**: 한국어 장문 분할 합성 후 `wav_concat.py` 병합 단계에서 청크 간 샘플레이트 불일치(예: 24 kHz와 44.1 kHz 혼합), 스테레오 입력, 비-PCM16 또는 손상된 `data` 청크가 감지되어 병합을 중단한 상태다.
 - **복구 1줄 조치**: 해당 출력 폴더의 불완전한 임시 WAV 파일을 정리한 뒤 단일 엔진·동일 샘플레이트 설정으로 합성을 다시 실행하고 `test_wav_concat.py`로 병합기를 점검한다.
+
+---
+
+## 9. Codex Live(실시간 V3 음성) 진입 참조 (2026-11-27)
+
+이 문서의 턴제 왕복 경로(`roundtrip.mjs`)는 그대로 유지된다. ChatGPT Pro 실시간 V3 음성으로 양방향 대화하고 실제 작업만 본체에 위임하는 **Codex Live** 경로는 별도 CLI(`voice/src/cli/codex-discord.mjs`)로 운영하며, 사전점검·실행·중지·오류 코드별 복구·Pro 한도 주의·로컬 폴백 전환은 `voice/docs/voice-codex-live-ops-20261127.md`를 따른다.
+
+- **사전점검**: `node voice/src/adapters/codex-live/preflight.mjs --json` 및 `node voice/src/cli/codex-discord.mjs --offline-check --out voice/e2e/out/codex-live-offline.json`
+- **실행**: `node voice/src/cli/codex-discord.mjs --body-session <ID> --guild 1471365369813008481 --channel 1471365370723176550 --owner 682201334220324894 --confirm-channel-id 1471365370723176550 --ops-log voice/e2e/out/codex-live-ops.log`
+- **중지**: 실행 터미널에서 `Ctrl+C` 1회. 두 번째 `Ctrl+C`는 강제 종료이며, 본체·감시기·게임 프로세스는 건드리지 않는다.
+- **폴백**: `LIVE_SIN_QUOTA` 또는 Live 레인 상실 시에만 검증된 종료 후 같은 Discord 세션에서 `cosyvoice3`/`supertonic3`로 1회 고정 전환한다(프라이버시/DAVE/`LIVE_UNSAFE`는 폴백 없이 종료).
+- **한도/보안**: Pro 실시간 음성 한도 소진은 `LIVE_SIN_QUOTA`로만 분류하며, API 키 우회·병렬 통화·본체 재전송은 금지한다. 토큰/인증값은 로그·증거·채팅에 남기지 않는다.
