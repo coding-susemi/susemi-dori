@@ -691,7 +691,10 @@ describe("backing-thread execution guard", () => {
     const context = await bootThread({ FAKE_CODEX_BACKING_MODE: "interrupt" });
     await openRealtime(context.app);
     const settlement = await withDeadline(context.app.confirmBackingGuard(), 2_000, "guard settlement");
-    assert.deepEqual(settlement, { threadId: "thread-1", turnId: "turn-1", status: "interrupted", items: 0 });
+    assert.deepEqual(settlement, { threadId: "thread-1", turnId: "turn-1", status: "interrupted", items: 0, reused: false });
+    // A follow-up delegation with no new backing turn reuses the same safe settlement and says so.
+    const reused = await withDeadline(context.app.confirmBackingGuard(), 2_000, "guard reuse");
+    assert.deepEqual(reused, { threadId: "thread-1", turnId: "turn-1", status: "interrupted", items: 0, reused: true });
 
     const interrupts = clientRequests(context.logPath, "turn/interrupt");
     assert.equal(interrupts.length, 1);

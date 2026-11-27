@@ -262,6 +262,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     testTones: 0,
     notices: 0,
     backingSettlements: 0,
+    backingSettlementReuses: 0,
     backingGuardRefusals: 0,
     backingGuardFailClosed: 0,
   };
@@ -353,6 +354,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         key,
         disposition: record.disposition,
         clientMessageId: record.clientMessageId,
+        ...(record.code ? { code: record.code } : {}),
       })),
       stopReason: stopReason === null ? null : {
         code: stopReason.code,
@@ -424,6 +426,8 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
 
   function attachAppServer(instance) {
     on(instance, "realtime-stage", (payload) => recordRealtimeStage(payload, "event"));
+    on(instance, "backing-turn-started", (payload) => events.emit("backing-turn-started", payload));
+    on(instance, "backing-turn-completed", (payload) => events.emit("backing-turn-completed", payload));
     on(instance, "realtime-error", (payload) => {
       void handleLiveError(payload?.error ?? payload).catch((error) => {
         void closeObserved({ code: codeOf(error), reason: messageOf(error), terminal: true });
@@ -586,16 +590,23 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
           return result;
         }
         if (backingSettlementTurnId !== null && settlement.turnId === backingSettlementTurnId) {
-          // The broker's guard returns its last settlement when no new backing turn started;
-          // reusing it would be a second body write on one settlement.
-          stats.backingGuardRefusals += 1;
-          const reason = `backing settlement ${settlement.turnId} was already used for a body write`;
-          const result = { disposition: "guard_refused", code: "LIVE_UNSAFE", message: reason, callEpoch: liveEpoch };
-          await closeInternal({ code: "LIVE_UNSAFE", reason, terminal: true });
-          return result;
+          if (settlement.reused === true) {
+            // No new backing turn started, so the broker returns its last interrupted
+            // settlement. Reusing it is safe (no tools ran, nothing new was executed); a
+            // follow-up delegation must not end the call.
+            stats.backingSettlementReuses += 1;
+          } else {
+            // The same settlement reported as fresh twice can never prove a new write.
+            stats.backingGuardRefusals += 1;
+            const reason = `backing settlement ${settlement.turnId} was already used for a body write`;
+            const result = { disposition: "guard_refused", code: "LIVE_UNSAFE", message: reason, callEpoch: liveEpoch };
+            await closeInternal({ code: "LIVE_UNSAFE", reason, terminal: true });
+            return result;
+          }
+        } else {
+          backingSettlementTurnId = settlement.turnId;
+          stats.backingSettlements += 1;
         }
-        backingSettlementTurnId = settlement.turnId;
-        stats.backingSettlements += 1;
       } else {
         // Fail closed: a broker-shaped app-server without the settlement method cannot prove
         // the backing thread is execution-free. Never skip the gate; close terminal with zero
@@ -623,7 +634,8 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       })
       .catch((error) => {
         record.disposition = "error";
-        const result = { disposition: "error", code: codeOf(error), message: messageOf(error), callEpoch: liveEpoch };
+        record.code = codeOf(error);
+        const result = { disposition: "error", code: record.code, message: messageOf(error), callEpoch: liveEpoch };
         events.emit("delegation-result", result);
         return result;
       });

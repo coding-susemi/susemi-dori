@@ -487,7 +487,16 @@ export function resolveCallVoice(options) {
 }
 
 /** Events the CLI mirrors into the ops log so a live call's in/out turns are auditable. */
-export const CALL_LOG_EVENTS = Object.freeze(["owner-transcript", "output-transcript", "turn", "playback-started"]);
+export const CALL_LOG_EVENTS = Object.freeze([
+  "owner-transcript",
+  "output-transcript",
+  "turn",
+  "playback-started",
+  "delegation-result",
+  "unsafe",
+  "backing-turn-started",
+  "backing-turn-completed",
+]);
 
 function looksLikeDiscordToken(word) {
   const parts = word.split(".");
@@ -533,6 +542,14 @@ export function describeCallEvent(event, payload, { includeText = false } = {}) 
       return `turn gen=${payload?.gen ?? "?"}`;
     case "playback-started":
       return `playback gen=${payload?.gen ?? "?"}`;
+    case "delegation-result":
+      return `delegation-result disposition=${payload?.disposition ?? "?"} code=${payload?.code ?? "none"} message="${clipEventText(payload?.message)}"`;
+    case "unsafe":
+      return `unsafe code=${payload?.code ?? payload?.error?.code ?? "LIVE_UNSAFE"} message="${clipEventText(payload?.message ?? payload?.error?.message)}"`;
+    case "backing-turn-started":
+      return `backing-turn started id=${String(payload?.turnId ?? "?")}`;
+    case "backing-turn-completed":
+      return `backing-turn completed id=${String(payload?.turnId ?? "?")} status=${String(payload?.status ?? "?")} items=${payload?.items ?? "?"}`;
     default:
       return String(event);
   }

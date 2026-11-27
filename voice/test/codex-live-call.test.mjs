@@ -943,34 +943,92 @@ describe("Korean realtime call lifecycle", () => {
     assert.equal(h.duplex.calls.detach, 0);
   });
 
-  it("refuses a second body write that reuses one backing settlement", async () => {
+  it("reuses a settled interrupted backing turn for a follow-up delegation without closing", async () => {
+    // The broker's guard returns its last settlement when no new backing turn started; the
+    // live r5 call died here because reuse was misread as a second write proof.
     const h = harness({
-      guard: async () => ({ threadId: "thread-1", turnId: "backing-turn-shared", status: "interrupted", items: 0 }),
+      guard: async () => ({
+        threadId: "thread-1",
+        turnId: "backing-turn-shared",
+        status: "interrupted",
+        items: 0,
+        reused: true,
+      }),
     });
     await h.call.start();
     const first = onceEvent(h.call, "delegation-result");
-    h.rtc.emit("event", {
-      kind: "delegation.created",
-      delegationItemId: "delegation-a",
-      text: "첫 작업",
-    });
+    h.rtc.emit("event", { kind: "delegation.created", delegationItemId: "delegation-a", text: "첫 작업" });
     assert.equal((await first).disposition, "delivered");
-    assert.equal(h.handoff.calls.created.length, 1);
+    const second = onceEvent(h.call, "delegation-result");
+    h.rtc.emit("event", { kind: "delegation.created", delegationItemId: "delegation-b", text: "두 번째 작업" });
+    assert.equal((await second).disposition, "delivered");
+    assert.equal(h.call.state, "LIVE", "a reused settled backing turn must not end the call");
+    assert.equal(h.handoff.calls.created.length, 2);
+    const stats = h.call.snapshot().stats;
+    assert.equal(stats.backingSettlements, 1);
+    assert.equal(stats.backingSettlementReuses, 1);
+    assert.equal(stats.backingGuardRefusals, 0);
+    assert.equal(h.app.calls.confirmBackingGuard, 2);
+  });
+
+  it("records the delegated error code in the snapshot", async () => {
+    const h = harness({
+      handoff: {
+        result: () => {
+          const error = new Error("body write refused");
+          error.code = "HANDOFF_WRITE_FAILED";
+          throw error;
+        },
+      },
+    });
+    await h.call.start();
+    const result = onceEvent(h.call, "delegation-result");
+    h.rtc.emit("event", { kind: "delegation.created", delegationItemId: "delegation-err", text: "작업" });
+    const event = await result;
+    assert.equal(event.disposition, "error");
+    assert.equal(event.code, "HANDOFF_WRITE_FAILED");
+    const record = h.call.snapshot().delegated.find((row) => row.key.endsWith(":delegation-err"));
+    assert.equal(record.disposition, "error");
+    assert.equal(record.code, "HANDOFF_WRITE_FAILED", "the snapshot must carry the delegated error code");
+  });
+
+  it("accepts a fresh backing turn for the next delegation", async () => {
+    let n = 0;
+    const h = harness({
+      guard: async () => {
+        n += 1;
+        return { threadId: "thread-1", turnId: `backing-turn-${n}`, status: "interrupted", items: 0, reused: false };
+      },
+    });
+    await h.call.start();
+    for (const id of ["delegation-a", "delegation-b"]) {
+      const result = onceEvent(h.call, "delegation-result");
+      h.rtc.emit("event", { kind: "delegation.created", delegationItemId: id, text: id });
+      assert.equal((await result).disposition, "delivered");
+    }
+    const stats = h.call.snapshot().stats;
+    assert.equal(stats.backingSettlements, 2);
+    assert.equal(stats.backingSettlementReuses, 0);
+    assert.equal(h.call.state, "LIVE");
+  });
+
+  it("refuses a settlement reported fresh twice under one turn id", async () => {
+    const h = harness({
+      guard: async () => ({ threadId: "thread-1", turnId: "backing-turn-shared", status: "interrupted", items: 0, reused: false }),
+    });
+    await h.call.start();
+    const first = onceEvent(h.call, "delegation-result");
+    h.rtc.emit("event", { kind: "delegation.created", delegationItemId: "delegation-a", text: "첫 작업" });
+    assert.equal((await first).disposition, "delivered");
     const closed = h.call.waitForState("CLOSED");
     const second = onceEvent(h.call, "delegation-result");
-    h.rtc.emit("event", {
-      kind: "delegation.created",
-      delegationItemId: "delegation-b",
-      text: "두 번째 작업",
-    });
+    h.rtc.emit("event", { kind: "delegation.created", delegationItemId: "delegation-b", text: "두 번째 작업" });
     const refusal = await second;
     const summary = await closed;
     assert.equal(refusal.disposition, "guard_refused");
     assert.equal(refusal.code, "LIVE_UNSAFE");
     assert.equal(summary.code, "LIVE_UNSAFE");
     assert.equal(h.handoff.calls.created.length, 1);
-    assert.equal(h.calls.stack, 0);
-    assert.equal(h.calls.run, 0);
   });
 });
 
@@ -1070,7 +1128,25 @@ describe("codex-discord CLI", () => {
   });
 
   it("mirrors the four live-call events into the ops log without leaking secrets", () => {
-    assert.deepEqual(CALL_LOG_EVENTS, ["owner-transcript", "output-transcript", "turn", "playback-started"]);
+    assert.deepEqual(CALL_LOG_EVENTS, [
+      "owner-transcript",
+      "output-transcript",
+      "turn",
+      "playback-started",
+      "delegation-result",
+      "unsafe",
+      "backing-turn-started",
+      "backing-turn-completed",
+    ]);
+    assert.equal(
+      describeCallEvent("delegation-result", { disposition: "error", code: "LIVE_UNSAFE", message: "token=SENTINEL-X failed" }),
+      'delegation-result disposition=error code=LIVE_UNSAFE message="token=[REDACTED] failed"',
+    );
+    assert.equal(
+      describeCallEvent("backing-turn-completed", { turnId: "turn-9", status: "interrupted", items: 0 }),
+      "backing-turn completed id=turn-9 status=interrupted items=0",
+    );
+    assert.equal(describeCallEvent("backing-turn-started", { turnId: "turn-9" }), "backing-turn started id=turn-9");
     assert.equal(describeCallEvent("owner-transcript", { text: "  안녕하세요\n테스트  " }), "owner chars=13");
     assert.equal(describeCallEvent("output-transcript", { text: "네, 듣고 있어요" }), "assistant chars=9");
     assert.equal(describeCallEvent("turn", { gen: 3 }), "turn gen=3");

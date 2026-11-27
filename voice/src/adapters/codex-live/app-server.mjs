@@ -526,6 +526,7 @@ class BackingTurnGuard {
     this.settlementTimeoutMs = settlementTimeoutMs;
     this.interrupt = interrupt;
     this.onViolation = onViolation;
+    this.onEvent = typeof options.onEvent === "function" ? options.onEvent : () => {};
     this.threadId = null;
     this.buffer = [];
     this.turns = new Map();
@@ -570,7 +571,9 @@ class BackingTurnGuard {
     if (!this.threadId) throw new LiveError("LIVE_UNSAFE", "the backing-turn guard is not armed for a thread");
     const inProgress = [...this.turns.values()].filter((turn) => !turn.settled);
     if (inProgress.length > 0) return this._waitForSettled(inProgress.map((turn) => turn.id), timeoutMs);
-    if (this.everSettled) return { ...this.lastSettlement };
+    // No backing turn is in flight: reuse of the last interrupted settlement is safe and is
+    // reported as such so the caller does not mistake it for a second write proof.
+    if (this.everSettled) return { ...this.lastSettlement, reused: true };
     return this._waitForNextSettlement(timeoutMs);
   }
 
@@ -621,6 +624,7 @@ class BackingTurnGuard {
     record.timer.unref?.();
     this._interruptOnce(turn.id);
     this.pendingStarted.add(turn.id);
+    this.onEvent("backing-turn-started", { turnId: turn.id });
     this._wake(this._startWaiters);
   }
 
@@ -641,6 +645,7 @@ class BackingTurnGuard {
     if (record.timer) clearTimeout(record.timer);
     record.timer = null;
     this.pendingStarted.delete(turn.id);
+    this.onEvent("backing-turn-completed", { turnId: turn.id, status: record.status, items: record.items });
     if (turn.status !== "interrupted") {
       this._violate(new LiveError("LIVE_UNSAFE", `backing turn ${turn.id} ended ${String(turn.status)} instead of interrupted`, {
         threadId: this.threadId,
@@ -694,7 +699,7 @@ class BackingTurnGuard {
             return;
           }
           clearTimeout(waiter.timer);
-          resolvePromise({ ...this.lastSettlement });
+          resolvePromise({ ...this.lastSettlement, reused: false });
         },
         reject: (error) => {
           clearTimeout(waiter.timer);
@@ -718,7 +723,7 @@ class BackingTurnGuard {
         resolve: () => {
           clearTimeout(waiter.timer);
           if (this.everSettled) {
-            resolvePromise({ ...this.lastSettlement });
+            resolvePromise({ ...this.lastSettlement, reused: false });
             return;
           }
           const ids = [...this.pendingStarted];
@@ -829,6 +834,7 @@ export class CodexAppServer extends EventEmitter {
       settlementTimeoutMs: this.timeouts.settlementMs,
       interrupt: (turnId) => this._interruptBacking(turnId),
       onViolation: (error) => this._noteUnsafe(error),
+      onEvent: (event, payload) => this.emit(event, payload),
     });
     const args = [...binary.args, ...buildAppServerArgs()];
     const child = spawn(binary.command, args, {
