@@ -5,6 +5,9 @@ import { createHash } from "node:crypto";
 
 export const DISPOSITIONS = new Set([
   "delivered", "duplicate_ignored", "ignored", "guard_refused", "error", "closed", "settling", "unknown",
+  "accepted", "queued", "running", "progress", "completed", "failed", "body_busy", "body_wait",
+  "body_paused", "queue_full", "handoff_busy", "ask_again", "turn_error", "outcome_unknown",
+  "input_refused", "no_speech", "session_busy", "held_draft", "turn_conflict", "held", "connect_failed",
 ]);
 
 export const TURN_STATUSES = new Set(["interrupted", "completed", "failed", "inProgress", "unknown"]);

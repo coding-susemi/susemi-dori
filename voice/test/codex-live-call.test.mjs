@@ -19,6 +19,7 @@ import {
   buildRealtimePrompt,
 } from "../src/front/codex-live-prompts.mjs";
 import { CALL_LOG_EVENTS, DEFAULT_CODEX_VOICE, defaultAgentDir, describeCallClose, describeCallEvent, describeCallFailure, registerCallLogging, resolveCallVoice, waitForCallEnd } from "../src/cli/codex-discord.mjs";
+import { DISPOSITIONS } from "../src/core/log-safety.mjs";
 
 const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = join(VOICE_ROOT, "src", "cli", "codex-discord.mjs");
@@ -1216,6 +1217,7 @@ describe("codex-discord CLI", () => {
       "turn",
       "playback-started",
       "delegation-result",
+      "delegation-status",
       "unsafe",
       "backing-turn-started",
       "backing-turn-completed",
@@ -1269,6 +1271,128 @@ describe("codex-discord CLI", () => {
   it("falls back to a fixed event name for an unknown event", () => {
     assert.equal(describeCallEvent("totally-unknown-event", { text: "x" }), "event");
     assert.equal(describeCallEvent("owner-transcript", { text: "x" }), "owner chars=1");
+  });
+
+  it("formats allowlisted dispositions, delegation-status queue bounds, speech outcome, and queue_full reasons", () => {
+    const addedDispositions = [
+      "accepted", "queued", "running", "progress", "completed", "failed",
+      "body_busy", "body_wait", "body_paused", "queue_full", "handoff_busy",
+      "ask_again", "turn_error", "outcome_unknown", "input_refused", "no_speech",
+      "session_busy", "held_draft", "turn_conflict", "held", "connect_failed",
+    ];
+    for (const disposition of addedDispositions) {
+      assert.ok(DISPOSITIONS.has(disposition), `DISPOSITIONS missing ${disposition}`);
+      assert.equal(
+        describeCallEvent("delegation-status", { disposition, queueDepth: 1, position: 2 }),
+        `delegation-status disposition=${disposition} queue=1 position=2`,
+      );
+      assert.equal(
+        describeCallEvent("delegation-result", { disposition }),
+        `delegation-result disposition=${disposition} code=none`,
+      );
+    }
+
+    const statusCases = [
+      {
+        name: "queued happy path",
+        payload: { disposition: "queued", queueDepth: 2, position: 3 },
+        expected: "delegation-status disposition=queued queue=2 position=3",
+      },
+      {
+        name: "bounds 0 and 8 accepted",
+        payload: { disposition: "accepted", queueDepth: 0, position: 8 },
+        expected: "delegation-status disposition=accepted queue=0 position=8",
+      },
+      {
+        name: "trailing-space disposition and out-of-range queue bounds",
+        payload: { disposition: "body_busy ", queueDepth: 9, position: -1 },
+        expected: "delegation-status disposition=unknown queue=? position=?",
+      },
+      {
+        name: "non-integer and string bounds rejected",
+        payload: { disposition: "body_wait", queueDepth: "2", position: 1.5 },
+        expected: "delegation-status disposition=body_wait queue=? position=?",
+      },
+      {
+        name: "free-text say and message suppressed even with includeText",
+        payload: { disposition: "session_busy", queueDepth: 1, position: 1, say: "secret say", message: "secret msg" },
+        options: { includeText: true },
+        expected: "delegation-status disposition=session_busy queue=1 position=1",
+      },
+    ];
+    for (const tc of statusCases) {
+      assert.equal(describeCallEvent("delegation-status", tc.payload, tc.options), tc.expected, tc.name);
+    }
+
+    const resultCases = [
+      {
+        name: "body_busy with allowlisted code",
+        payload: { disposition: "body_busy", code: "BODY_BUSY" },
+        expected: "delegation-result disposition=body_busy code=BODY_BUSY",
+      },
+      {
+        name: "queue_full with speech_delivered true",
+        payload: { disposition: "queue_full", code: "QUEUE_FULL", speech_delivered: true },
+        expected: "delegation-result disposition=queue_full code=none speech=delivered",
+      },
+      {
+        name: "queue_full with speech_delivered false and allowlisted speech_error",
+        payload: { disposition: "queue_full", code: "QUEUE_FULL", speech_delivered: false, speech_error: "RTC_TIMEOUT" },
+        expected: "delegation-result disposition=queue_full code=none speech=failed speech_code=RTC_TIMEOUT",
+      },
+      {
+        name: "out-of-list speech_error suppressed",
+        payload: { disposition: "queue_full", code: "QUEUE_FULL", speech_delivered: false, speech_error: "boom text" },
+        expected: "delegation-result disposition=queue_full code=none speech=failed",
+      },
+      {
+        name: "non-boolean speech_delivered and non-string speech_error ignored",
+        payload: { disposition: "queue_full", speech_delivered: "true", speech_error: 42 },
+        expected: "delegation-result disposition=queue_full code=none",
+      },
+      {
+        name: "queue_full capacity reason",
+        payload: { disposition: "queue_full", reason: "capacity" },
+        expected: "delegation-result disposition=queue_full code=none reason=capacity",
+      },
+      {
+        name: "queue_full tombstone_saturated reason",
+        payload: { disposition: "queue_full", reason: "tombstone_saturated" },
+        expected: "delegation-result disposition=queue_full code=none reason=tombstone_saturated",
+      },
+      {
+        name: "queue_full out-of-list reason suppressed",
+        payload: { disposition: "queue_full", reason: "wait longer please" },
+        expected: "delegation-result disposition=queue_full code=none",
+      },
+      {
+        name: "reason suppressed on non-queue_full dispositions",
+        payload: { disposition: "body_busy", code: "BODY_BUSY", reason: "capacity" },
+        expected: "delegation-result disposition=body_busy code=BODY_BUSY",
+      },
+    ];
+    for (const tc of resultCases) {
+      assert.equal(describeCallEvent("delegation-result", tc.payload), tc.expected, tc.name);
+    }
+
+    assert.notEqual(
+      describeCallEvent("delegation-result", { disposition: "queue_full", reason: "capacity" }),
+      describeCallEvent("delegation-result", { disposition: "queue_full", reason: "tombstone_saturated" }),
+    );
+    assert.notEqual(
+      describeCallEvent("delegation-result", { disposition: "queue_full", code: "QUEUE_FULL", speech_delivered: true }),
+      describeCallEvent("delegation-result", { disposition: "queue_full", code: "QUEUE_FULL", speech_delivered: false, speech_error: "RTC_TIMEOUT" }),
+    );
+
+    const call = new EventEmitter();
+    const lines = [];
+    registerCallLogging(call, { line: (msg) => lines.push(msg), fail: () => {}, close: () => {} });
+    call.emit("delegation-status", { disposition: "queued", queueDepth: 2, position: 3, say: "should never log" });
+    call.emit("delegation-result", { disposition: "queue_full", reason: "capacity", speech_delivered: true });
+    assert.deepEqual(lines, [
+      "call: delegation-status disposition=queued queue=2 position=3",
+      "call: delegation-result disposition=queue_full code=none reason=capacity speech=delivered",
+    ]);
   });
 
   it("keeps unknown codes out of the shutdown and failure log lines", () => {

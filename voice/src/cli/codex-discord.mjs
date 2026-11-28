@@ -528,6 +528,7 @@ export const CALL_LOG_EVENTS = Object.freeze([
   "turn",
   "playback-started",
   "delegation-result",
+  "delegation-status",
   "unsafe",
   "backing-turn-started",
   "backing-turn-completed",
@@ -566,6 +567,10 @@ function clipEventText(value, max = 200) {
 
 
 
+function boundedQueueSlot(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 8 ? String(value) : "?";
+}
+
 export function describeCallEvent(event, payload, { includeText = false } = {}) {
   switch (event) {
     case "owner-transcript":
@@ -580,10 +585,29 @@ export function describeCallEvent(event, payload, { includeText = false } = {}) 
       return `turn gen=${Number.isInteger(payload?.gen) ? payload.gen : "?"}`;
     case "playback-started":
       return `playback gen=${Number.isInteger(payload?.gen) ? payload.gen : "?"}`;
-    case "delegation-result":
-      return includeText
-        ? `delegation-result disposition=${enumField(payload?.disposition, DISPOSITIONS)} code=${codeField(payload?.code)} message="${clipEventText(payload?.message)}"`
-        : `delegation-result disposition=${enumField(payload?.disposition, DISPOSITIONS)} code=${codeField(payload?.code)}`;
+    case "delegation-result": {
+      const disposition = enumField(payload?.disposition, DISPOSITIONS);
+      const parts = [
+        `delegation-result disposition=${disposition}`,
+        `code=${codeField(payload?.code)}`,
+      ];
+      if (disposition === "queue_full" && (payload?.reason === "capacity" || payload?.reason === "tombstone_saturated")) {
+        parts.push(`reason=${payload.reason}`);
+      }
+      if (typeof payload?.speech_delivered === "boolean") {
+        parts.push(`speech=${payload.speech_delivered ? "delivered" : "failed"}`);
+      }
+      const speechCode = typeof payload?.speech_error === "string" ? codeField(payload.speech_error, "") : "";
+      if (speechCode !== "") {
+        parts.push(`speech_code=${speechCode}`);
+      }
+      if (includeText) {
+        parts.push(`message="${clipEventText(payload?.message)}"`);
+      }
+      return parts.join(" ");
+    }
+    case "delegation-status":
+      return `delegation-status disposition=${enumField(payload?.disposition, DISPOSITIONS)} queue=${boundedQueueSlot(payload?.queueDepth)} position=${boundedQueueSlot(payload?.position)}`;
     case "unsafe":
       return includeText
         ? `unsafe code=${codeField(payload?.code ?? payload?.error?.code, "LIVE_UNSAFE")} message="${clipEventText(payload?.message ?? payload?.error?.message)}"`
