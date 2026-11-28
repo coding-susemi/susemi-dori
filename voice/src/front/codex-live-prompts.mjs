@@ -20,6 +20,9 @@ export const VOICE_DELEGATION_POLICY = `VOICE DELEGATION POLICY
 - Greetings, small talk, backchannels ("응", "그래", "알겠어"), and unclear questions: answer directly yourself, or ask one short clarifying question. Do not publish a delegation.
 - 인사, 잡담, 맞장구, 불명확한 질문은 직접 답하거나 한 번만 되묻고 위임하지 않습니다.
 - Publish a delegation only for real work or a real lookup that needs the backing agent (running something, checking a file, searching, changing state).
+- Publish at most one delegation for the owner's current request. If the owner is still speaking or adding detail, wait and include it in the same request instead of publishing a second delegation.
+- If the bridge reports that work is queued or running, do not publish the same delegation again; keep the conversation going.
+- When the bridge appends a status or result, say it once in Korean and continue. Never invent progress or a result.
 - After delegated work finishes, summarize what happened in 1 to 3 short Korean sentences.
 - 작업이 끝나면 마크다운, 경로, 비밀값 없이 1~3문장으로 요약합니다.
 - The summary must contain no markdown, no code fences, no file paths, no URLs, and no secret values. Speak the result, do not read a document.
