@@ -1,15 +1,18 @@
-// allow: SIZE_OK - one handoff state machine: reservation/queue, owner-utterance binding, single
-// wire frame admission + read-back reconciliation, deadline observation, strict steer, and the
-// confirm-channel cancel share one lifecycle; splitting it would spread the same live state.
+// allow: SIZE_OK - one handoff state machine: per-session FIFO intake, owner-utterance tail
+// binding, single wire frame admission + read-back reconciliation, spoken status receipts, the
+// pre-write backing guard, deadline observation, strict steer, and the confirm-channel cancel share
+// one live lifecycle; splitting it would spread the same live state.
 //
-// Client-managed handoffs for the Realtime V3 voice lane (plan Todo 5). A `delegation.created`
+// Client-managed handoffs for the Realtime V3 voice lane (plan Todo 4). A `delegation.created`
 // whose target is the client is the only write trigger; an `itemAdded` handoff request is audit
-// only. Each delegation gets a synchronous (callEpoch, delegationItemId) reservation before any
-// await, one pre-reserved clientMessageId, and exactly one wire `prompt` frame: an uncertain write
-// is reconciled by reading the delivery record back, never by resending. The observed turn is
-// correlated by that clientMessageId across before/nextBefore pages, announced at 120 s, and cut
-// at 600 s as an unknown outcome with no resend and no cancel. close() settles every in-flight
-// delegation exactly once as { disposition: "closed" } and rejects later ones with HANDOFF_CLOSED.
+// only. Delegations are accepted immediately into a per-session FIFO (at most `queue` outstanding
+// per body session) and drain one at a time; every transition speaks exactly one status over
+// `delegation.context.append`. Each job keeps the single-write path: one pre-reserved
+// clientMessageId, one wire `prompt` frame, and an uncertain write is reconciled by reading the
+// delivery record back, never by resending. `beforeBodyWrite` is awaited before the actual
+// `prompt`; the handoff then re-checks closing/settlement synchronously and refuses to write while
+// a turn is unsettled. close() settles every in-flight delegation exactly once as
+// { disposition: "closed" } and rejects later ones with HANDOFF_CLOSED.
 import { randomUUID } from "node:crypto";
 import { BodyEndpointError } from "../src/adapters/body-endpoint/errors.mjs";
 import { createBodyPort } from "../src/adapters/body-endpoint/port.mjs";
@@ -17,7 +20,7 @@ import { PREFACE_NEW, PREFACE_REDIRECT, withPreface } from "../src/adapters/body
 import { sanitizeForSpeech } from "../src/adapters/body-mcp/speakable.mjs";
 import { singleSendClient, WriteOutcomeUnknown } from "../src/adapters/body-mcp/single-send.mjs";
 import { evaluateConfirmChannel, isEligibleConfirmation, judgeConfirmation } from "../e2e/confirm-gate.mjs";
-import { REAL_CLOCK, splitSpeakable } from "../src/front/live-status.mjs";
+import { buildStatusText, createSpeechSink, REAL_CLOCK, splitSpeakable, STATUS_TEXT } from "../src/front/live-status.mjs";
 import * as phrases from "../src/front/phrases.mjs";
 import { extractTurnOutcomeFromEntries } from "./entries.mjs";
 
@@ -25,16 +28,31 @@ import { extractTurnOutcomeFromEntries } from "./entries.mjs";
 export { splitSpeakable };
 
 export const HANDOFF_LIMITS = Object.freeze({
+  /** Outstanding (not yet settled) delegations allowed per body session. */
   queue: 8,
   softNoticeMs: 120_000,
   hardDeadlineMs: 600_000,
+  /** Transcript notes closer than this form one 750 ms group. */
   utteranceSettleMs: 750,
-  utteranceCapMs: 3_000,
+  /** The recent consecutive transcript tail within this window is one owner utterance. */
+  utteranceMergeGapMs: 2_000,
+  /** A transcript group older than this is dropped instead of bound. */
+  utteranceExpiryMs: 30_000,
+  speechDedupeMs: 3_000,
+  /** How long a held delegation waits for the body to pick it up. */
+  queueDeadlineMs: 600_000,
+  /** How long one job may wait for an idle body before the terminal body_busy. */
+  bodyWaitDeadlineMs: 600_000,
+  /** Re-check cadence while waiting for an idle/settled body. */
+  idlePollMs: 1_000,
   speakableBytes: 500,
   cancelConfirmMs: 60_000,
   pageSize: 20,
   maxPages: 64,
+  /** Detailed terminal records kept in memory; IDs stay in the tombstone sets. */
   completedHistory: 64,
+  /** Per callEpoch duplicate-ID tombstones; saturation refuses new IDs, never evicts. */
+  tombstones: 4_096,
 });
 
 export const HANDOFF_CODES = Object.freeze(["HANDOFF_BAD_ARGUMENT", "HANDOFF_DUPLICATE_CONFLICT", "HANDOFF_CLOSED"]);
@@ -53,7 +71,7 @@ const SAY = Object.freeze({
   busy: "지금 본체가 다른 작업 중이야. 끝난 뒤에 다시 말해 줘",
   paused: "본체가 멈춰 있어. 화면에서 다시 켜 줘",
   pending: "아직 본체가 작업 중이야. 조금만 더 기다려 줘",
-  unknown: "본체가 작업을 끝냈는지 확인하지 못했어. 같은 요청을 다시 보내지는 않았어",
+  unknown: "본체가 작업을 끝냈는지 확인하지 못했어. 같은 요청은 다시 보내지는 않았어",
   refused: "본체가 그 요청을 받지 않았어. 다시 말해 줘",
   noActive: phrases.NO_RUNNING_WORK,
   conflict: phrases.STEER_TURN_CONFLICT,
@@ -62,6 +80,11 @@ const SAY = Object.freeze({
 });
 
 const REFUSALS = new Set(["turn_conflict", "held_draft", "session_busy"]);
+
+/** Speech errors that may have reached the wire: no retry, never counted delivered (IS-1). */
+const NO_SPEECH_RETRY = new Set(["RTC_TIMEOUT"]);
+
+const normalizeText = (text) => String(text ?? "").normalize("NFC").replace(/\s+/gu, " ").trim();
 
 function requireDelegation(created, callEpoch, bodySession) {
   if (created?.kind !== "delegation.created" || typeof created.delegationItemId !== "string" || created.delegationItemId === "") {
@@ -73,6 +96,20 @@ function requireDelegation(created, callEpoch, bodySession) {
   }
 }
 
+/** Wait set woken by any feed event; the losing race member simply stays registered. */
+function feedWatcher() {
+  const waiters = new Set();
+  return {
+    onEvent() {
+      for (const wake of [...waiters]) wake();
+      waiters.clear();
+    },
+    next() {
+      return new Promise((resolve) => { waiters.add(resolve); });
+    },
+  };
+}
+
 /**
  * @param {{
  *   connectBody: (input: { bodySession: string }) => Promise<{ client: object, socket?: object, generation: symbol, close?: () => void }>,
@@ -82,20 +119,44 @@ function requireDelegation(created, callEpoch, bodySession) {
  *   confirmation?: { channel: object, ownerId: string, botId: string, wait: (input: { timeoutMs: number, sinceMs: number }) => Promise<object | null> },
  *   onNotice?: (notice: Readonly<Record<string, unknown>>) => void,
  *   onAudit?: (row: Readonly<Record<string, unknown>>) => void,
- * }} options
+ *   beforeBodyWrite?: (input: { callEpoch: number, delegationItemId: string, bodySession: string, text: string, record: object }) => unknown | Promise<unknown>,
+ *   onGuardRefused?: (input: { record: object, error: unknown }) => void,
+ *   onStatus?: (status: Readonly<Record<string, unknown>>) => void,
+ *   settlementProbe?: () => { unsettledTurn?: boolean },
+ *   screenAvailable?: boolean,
+ * }} options `beforeBodyWrite` is the only body-write gate: without it no job writes. A
+ * `settlementProbe` value other than exactly `{ unsettledTurn: false }` (missing, throwing,
+ * non-object, any other value) is read conservatively as an unsettled turn.
  */
 export function createLiveHandoff(options = {}) {
-  const { connectBody, appendSpeakable, clock = REAL_CLOCK, expectedSteerBuild, confirmation, onNotice = () => {}, onAudit = () => {} } = options;
+  const {
+    connectBody,
+    appendSpeakable,
+    clock = REAL_CLOCK,
+    expectedSteerBuild,
+    confirmation,
+    onNotice = () => {},
+    onAudit = () => {},
+    beforeBodyWrite,
+    onGuardRefused = () => {},
+    onStatus = () => {},
+    settlementProbe,
+    screenAvailable = false,
+  } = options;
   if (typeof connectBody !== "function") throw new HandoffError("HANDOFF_BAD_ARGUMENT", "connectBody is required");
   if (typeof appendSpeakable !== "function") throw new HandoffError("HANDOFF_BAD_ARGUMENT", "appendSpeakable is required");
 
+  const sink = createSpeechSink({ append: appendSpeakable, clock, dedupeMs: HANDOFF_LIMITS.speechDedupeMs });
   const seen = new Map();
-  const inFlight = new Set();
-  const sessionBusy = new Map();
+  const sessions = new Map();
   const connections = new Map();
   const utterances = new Map();
+  const tombstones = new Map();
   const timers = new Set();
+  const statusCounts = {};
   let closed = false;
+  let unsafeSettled = false;
+  let lastStatus = null;
   let releaseShutdown;
   const shutdown = new Promise((resolve) => { releaseShutdown = resolve; });
 
@@ -107,8 +168,296 @@ export function createLiveHandoff(options = {}) {
   const audit = (row) => onAudit(row);
 
   function closedResult(record) {
-    return { disposition: "closed", callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, say: SAY.unknown };
+    return { disposition: "closed", callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, speech_delivered: false };
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // Status speech: one sentence per transition, serialized by the sink, never counted delivered on
+  // an uncertain failure.
+
+  function emitStatus(record, disposition, extra = {}) {
+    const session = record.bodySession === undefined ? undefined : sessionFor(record.bodySession);
+    const index = session === undefined ? -1 : session.order.indexOf(record);
+    const payload = {
+      disposition,
+      callEpoch: record.callEpoch,
+      delegationItemId: record.delegationItemId,
+      queueDepth: session === undefined ? 0 : session.order.length,
+      position: index < 0 ? null : index,
+      ...extra,
+    };
+    statusCounts[disposition] = (statusCounts[disposition] ?? 0) + 1;
+    lastStatus = payload;
+    try {
+      onStatus(payload);
+    } catch (error) {
+      // An ops-log listener must never corrupt call state; the status still counts as emitted.
+      void error;
+    }
+  }
+
+  async function speakText(delegationItemId, disposition, optionsForSpeech = {}) {
+    if (closed) return { delivered: false };
+    const input = {
+      delegationItemId,
+      disposition,
+      ...(optionsForSpeech.summary === undefined ? {} : { summary: optionsForSpeech.summary }),
+      ...(optionsForSpeech.reason === undefined ? {} : { reason: optionsForSpeech.reason }),
+    };
+    let result = await sink.speak(input);
+    // Only an error that proves the frame never left may be retried; a timeout may have spoken.
+    if (result.speechError !== undefined && !NO_SPEECH_RETRY.has(result.speechError) && !closed) {
+      result = await sink.speak(input);
+    }
+    if (result.speechError !== undefined) return { delivered: false, error: result.speechError };
+    if (result.closed === true) return { delivered: false };
+    return { delivered: true };
+  }
+
+  const speakStatus = (record, disposition, optionsForSpeech) => speakText(record.delegationItemId, disposition, optionsForSpeech);
+
+  function withSpeech(result, speech) {
+    return {
+      ...result,
+      speech_delivered: speech.delivered,
+      ...(speech.error === undefined ? {} : { speechError: speech.error }),
+    };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Sessions (one FIFO per body session) and reservations.
+
+  function sessionFor(bodySession) {
+    let session = sessions.get(bodySession);
+    if (session === undefined) {
+      session = { queue: [], order: [], running: false };
+      sessions.set(bodySession, session);
+    }
+    return session;
+  }
+
+  function settleRecord(record, result) {
+    if (record.settled) return result;
+    record.settled = true;
+    record.active = false;
+    record.state = "terminal";
+    record.result = result;
+    const session = sessionFor(record.bodySession);
+    session.order = session.order.filter((entry) => entry !== record);
+    session.queue = session.queue.filter((entry) => entry !== record);
+    prune();
+    record.resolve(result);
+    record.releaseSettled?.(result);
+    return result;
+  }
+
+  function failRecord(record, error) {
+    const result = {
+      disposition: "failed",
+      callEpoch: record.callEpoch,
+      delegationItemId: record.delegationItemId,
+      code: typeof error?.code === "string" ? error.code : "HANDOFF_INTERNAL_ERROR",
+      speech_delivered: false,
+    };
+    if (!record.settled) {
+      settleRecord(record, result);
+      emitStatus(record, "failed");
+    }
+    return result;
+  }
+
+  function prune() {
+    let terminal = 0;
+    for (const record of seen.values()) if (record.settled) terminal += 1;
+    if (terminal <= HANDOFF_LIMITS.completedHistory) return;
+    for (const [key, record] of seen) {
+      if (terminal <= HANDOFF_LIMITS.completedHistory) return;
+      if (record.settled) {
+        seen.delete(key);
+        terminal -= 1;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Duplicate-ID tombstones: kept per callEpoch, capped, never evicted.
+
+  function tombstoneSet(callEpoch) {
+    let set = tombstones.get(callEpoch);
+    if (set === undefined) {
+      set = new Set();
+      tombstones.set(callEpoch, set);
+    }
+    return set;
+  }
+
+  function recordTombstone(callEpoch, delegationItemId) {
+    const set = tombstoneSet(callEpoch);
+    if (set.has(delegationItemId)) return true;
+    if (set.size >= HANDOFF_LIMITS.tombstones) return false;
+    set.add(delegationItemId);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Owner transcript: individual notes keep their own timestamp so an explicit body can take one
+  // fragment; adjacent notes inside 750 ms form one group, and only a run whose gap is within the
+  // 2 s merge window becomes one utterance.
+
+  function utteranceState(callEpoch) {
+    let state = utterances.get(callEpoch);
+    if (state === undefined) {
+      state = { pieces: [], empties: new Set(), binding: Promise.resolve() };
+      utterances.set(callEpoch, state);
+    }
+    return state;
+  }
+
+  /** One transcript note; returns the note text (empty input is ignored). */
+  function noteOwnerUtterance({ text, callEpoch, at = clock.now() } = {}) {
+    if (!Number.isInteger(callEpoch)) throw new HandoffError("HANDOFF_BAD_ARGUMENT", "callEpoch must be an integer");
+    const value = String(text ?? "").trim();
+    if (value === "") return undefined;
+    const state = utteranceState(callEpoch);
+    state.pieces.push({ text: value, at, consumed: false });
+    return value;
+  }
+
+  function livePieces(state, now = clock.now()) {
+    return state.pieces.filter((piece) => !piece.consumed && now - piece.at <= HANDOFF_LIMITS.utteranceExpiryMs);
+  }
+
+  function dropSpentPieces(state) {
+    state.pieces = state.pieces.filter((piece) => !piece.consumed);
+  }
+
+  function waitingEmpties(state) {
+    return [...state.empties].filter((record) => !record.settled && record.text === undefined && record.rawText === "");
+  }
+
+  /** The earliest empty delegation that arrived after the fragment; else the latest one waiting. */
+  function ownerOfPiece(piece, state) {
+    const empties = waitingEmpties(state);
+    const after = empties.filter((record) => record.arrivedAt >= piece.at).sort((a, b) => a.arrivedAt - b.arrivedAt);
+    if (after.length > 0) return after[0];
+    const latest = empties.slice().sort((a, b) => b.arrivedAt - a.arrivedAt);
+    return latest[0];
+  }
+
+  /** The recent consecutive run of pieces owned by this record. */
+  function ownedTail(record, state, pieces = livePieces(state)) {
+    const owned = pieces.filter((piece) => ownerOfPiece(piece, state) === record).sort((a, b) => a.at - b.at);
+    if (owned.length === 0) return [];
+    const tail = [owned[owned.length - 1]];
+    for (let index = owned.length - 2; index >= 0; index -= 1) {
+      if (tail[0].at - owned[index].at <= HANDOFF_LIMITS.utteranceMergeGapMs) tail.unshift(owned[index]);
+      else break;
+    }
+    return tail;
+  }
+
+  async function waitForQuiet(state) {
+    while (!closed) {
+      const live = livePieces(state);
+      if (live.length === 0) return true;
+      const lastAt = live[live.length - 1].at;
+      const left = lastAt + HANDOFF_LIMITS.utteranceMergeGapMs - clock.now();
+      if (left <= 0) return true;
+      if (await sleepOrClosed(left) === "closed") return false;
+    }
+    return false;
+  }
+
+  function receiptDisposition(record) {
+    const session = sessionFor(record.bodySession);
+    // The head of the session queue starts right away; everything behind it is queued.
+    return session.order.indexOf(record) === 0 ? "accepted" : "queued";
+  }
+
+  function startBinding(record) {
+    const state = utteranceState(record.callEpoch);
+    state.empties.add(record);
+    const task = async () => {
+      try {
+        return await bindOwnerUtterance(record, state);
+      } catch (error) {
+        state.empties.delete(record);
+        if (record.settled || closed) return undefined;
+        throw error;
+      }
+    };
+    const chained = state.binding.then(task, task);
+    state.binding = chained.then(() => {}, () => {});
+    return chained;
+  }
+
+  async function bindOwnerUtterance(record, state) {
+    if (record.settled || closed) {
+      state.empties.delete(record);
+      return undefined;
+    }
+    const quiet = await waitForQuiet(state);
+    if (!quiet || closed || record.settled) {
+      state.empties.delete(record);
+      return undefined;
+    }
+    const pieces = ownedTail(record, state);
+    for (const piece of pieces) piece.consumed = true;
+    state.empties.delete(record);
+    if (pieces.length === 0) {
+      dropSpentPieces(state);
+      const speech = await speakText(record.delegationItemId, "ask_again");
+      const result = withSpeech({ disposition: "ask_again", callEpoch: record.callEpoch, delegationItemId: record.delegationItemId }, speech);
+      record.state = "ask_again";
+      emitStatus(record, "ask_again");
+      settleRecord(record, result);
+      return undefined;
+    }
+    dropSpentPieces(state);
+    record.text = pieces.map((piece) => piece.text).join(" ");
+    const receipt = receiptDisposition(record);
+    emitStatus(record, receipt);
+    void speakStatus(record, receipt);
+    return record.text;
+  }
+
+  /** Exact fragment, then a consecutive span, then the tail suffix; all matches stay unconsumed. */
+  function matchPieces(pieces, normalized) {
+    if (normalized === "") return [];
+    for (let index = pieces.length - 1; index >= 0; index -= 1) {
+      if (normalizeText(pieces[index].text) === normalized) return [pieces[index]];
+    }
+    for (let end = pieces.length - 1; end >= 0; end -= 1) {
+      let joined = normalizeText(pieces[end].text);
+      for (let start = end - 1; start >= 0; start -= 1) {
+        joined = `${normalizeText(pieces[start].text)} ${joined}`;
+        if (joined === normalized) return pieces.slice(start, end + 1);
+        if (joined.length > normalized.length) break;
+      }
+    }
+    const tail = pieces[pieces.length - 1];
+    if (tail !== undefined && normalizeText(tail.text).endsWith(normalized)) return [tail];
+    return [];
+  }
+
+  /**
+   * A refused or aliased explicit body marks the fragments it quoted as consumed, unless an empty
+   * delegation that arrived later is already waiting for them.
+   */
+  function consumeQuotedPieces(callEpoch, normalized) {
+    const state = utteranceState(callEpoch);
+    const pieces = livePieces(state);
+    const quoted = matchPieces(pieces, normalized);
+    const waiting = waitingEmpties(state);
+    for (const piece of quoted) {
+      const reserved = waiting.some((record) => record.arrivedAt >= piece.at);
+      if (!reserved) piece.consumed = true;
+    }
+    dropSpentPieces(state);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Connections.
 
   function connectionFor(bodySession) {
     const cached = connections.get(bodySession);
@@ -132,52 +481,8 @@ export function createLiveHandoff(options = {}) {
     return promise;
   }
 
-  function utteranceState(callEpoch) {
-    let state = utterances.get(callEpoch);
-    if (state === undefined) {
-      state = { groups: [], open: null };
-      utterances.set(callEpoch, state);
-    }
-    return state;
-  }
-
-  /** One utterance is consecutive transcript parts joined until 750 ms of quiet. */
-  function noteOwnerUtterance({ text, callEpoch, at = clock.now() } = {}) {
-    if (!Number.isInteger(callEpoch)) throw new HandoffError("HANDOFF_BAD_ARGUMENT", "callEpoch must be an integer");
-    const value = String(text ?? "").trim();
-    if (value === "") return undefined;
-    const state = utteranceState(callEpoch);
-    if (state.open !== null && at - state.open.lastAt <= HANDOFF_LIMITS.utteranceSettleMs) {
-      state.open.text = `${state.open.text} ${value}`;
-      state.open.lastAt = at;
-      return state.open.text;
-    }
-    if (state.open !== null) state.groups.push(state.open);
-    state.open = { text: value, lastAt: at };
-    return value;
-  }
-
-  async function bindOwnerUtterance(callEpoch) {
-    const state = utteranceState(callEpoch);
-    const startedAt = clock.now();
-    while (state.open !== null && !closed) {
-      const quietLeft = state.open.lastAt + HANDOFF_LIMITS.utteranceSettleMs - clock.now();
-      const capLeft = startedAt + HANDOFF_LIMITS.utteranceCapMs - clock.now();
-      const left = Math.min(quietLeft, capLeft);
-      if (left <= 0) break;
-      if (await sleepOrClosed(left) === "closed") return undefined;
-    }
-    if (closed) return undefined;
-    if (state.open !== null) {
-      state.groups.push(state.open);
-      state.open = null;
-    }
-    const candidates = state.groups.filter((group) => !group.consumed);
-    if (candidates.length !== 1) return undefined;
-    candidates[0].consumed = true;
-    state.groups = state.groups.filter((group) => !group.consumed);
-    return candidates[0].text;
-  }
+  // ---------------------------------------------------------------------------------------------
+  // Outcome observation.
 
   async function readOutcome(port, clientMessageId) {
     let collected = [];
@@ -225,6 +530,7 @@ export function createLiveHandoff(options = {}) {
     const announce = () => {
       announced = true;
       onNotice({ kind: "soft_pending", callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, clientMessageId, elapsedMs: clock.now() - startedAt, say: SAY.pending });
+      void speakStatus(record, "progress");
     };
     while (!closed) {
       if (clock.now() - startedAt >= HANDOFF_LIMITS.hardDeadlineMs) {
@@ -233,7 +539,12 @@ export function createLiveHandoff(options = {}) {
       if (!announced && clock.now() - startedAt >= HANDOFF_LIMITS.softNoticeMs) announce();
       if (completion.queue.length > 0) {
         const event = completion.queue.shift();
-        const outcome = await readOutcome(port, clientMessageId);
+        let outcome;
+        try {
+          outcome = await readOutcome(port, clientMessageId);
+        } catch {
+          return { disposition: "outcome_unknown", clientMessageId, elapsedMs: clock.now() - startedAt, say: SAY.unknown };
+        }
         if (outcome !== undefined) return outcomeResult(outcome, event);
         continue;
       }
@@ -250,9 +561,12 @@ export function createLiveHandoff(options = {}) {
     return { disposition: "closed", clientMessageId, say: SAY.unknown };
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Admission.
+
   function parseAdmission(data, clientMessageId) {
     const disposition = data?.disposition;
-    if (disposition === "started" || disposition === "queued") return { disposition, clientMessageId };
+    if (disposition === "started" || disposition === "queued" || disposition === "held") return { disposition, clientMessageId };
     return { disposition: typeof disposition === "string" ? disposition : "bad_response", clientMessageId, say: SAY.refused };
   }
 
@@ -262,7 +576,13 @@ export function createLiveHandoff(options = {}) {
       return parseAdmission(answer, clientMessageId);
     } catch (error) {
       if (error instanceof WriteOutcomeUnknown) {
-        const outcome = await readOutcome(port, clientMessageId);
+        let outcome;
+        try {
+          outcome = await readOutcome(port, clientMessageId);
+        } catch {
+          // A failed read-back cannot confirm the write: never resend, settle as unknown.
+          return { disposition: "outcome_unknown", clientMessageId, reconciled: false, say: SAY.unknown };
+        }
         if (outcome === undefined) return { disposition: "outcome_unknown", clientMessageId, reconciled: false, say: SAY.unknown };
         return { disposition: "reconciled", clientMessageId, reconciled: true, outcome };
       }
@@ -274,81 +594,361 @@ export function createLiveHandoff(options = {}) {
     }
   }
 
-  async function run(record) {
+  /** Missing/throwing/non-object probe or any value other than `false` means "unsettled". */
+  function probeUnsettled() {
+    if (typeof settlementProbe !== "function") return true;
     try {
-      return await execute(record);
-    } catch (error) {
-      if (closed) return closedResult(record);
-      throw error;
+      const value = settlementProbe();
+      if (value === null || typeof value !== "object") return true;
+      return value.unsettledTurn !== false;
+    } catch {
+      return true;
     }
   }
 
-  async function execute(record) {
-    const text = record.rawText === "" ? await bindOwnerUtterance(record.callEpoch) : record.rawText;
-    if (closed) return closedResult(record);
-    if (text === undefined) return { disposition: "ask_again", callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, say: SAY.askAgain };
-    const connected = await Promise.race([connectionFor(record.bodySession), shutdown.then(() => null)]);
-    if (connected === null) return closedResult(record);
-    const conn = connected;
-    const tracked = singleSendClient(conn.client, () => {});
+  async function waitForSettlement({ record, feed }) {
+    const startedAt = clock.now();
+    while (!closed && !record.settled) {
+      if (!probeUnsettled()) return "settled";
+      const left = startedAt + HANDOFF_LIMITS.bodyWaitDeadlineMs - clock.now();
+      if (left <= 0) return "deadline";
+      const wake = await Promise.race([
+        feed.next(),
+        sleep(Math.min(left, HANDOFF_LIMITS.idlePollMs)).then(() => "poll"),
+        shutdown.then(() => "closed"),
+      ]);
+      if (wake === "closed") return "closed";
+    }
+    return "closed";
+  }
+
+  async function waitForIdle({ port, feed }) {
+    const startedAt = clock.now();
+    const deadline = startedAt + HANDOFF_LIMITS.bodyWaitDeadlineMs;
+    while (!closed) {
+      const left = deadline - clock.now();
+      if (left <= 0) return "deadline";
+      const wake = await Promise.race([
+        feed.next(),
+        sleep(Math.min(left, HANDOFF_LIMITS.idlePollMs)).then(() => "poll"),
+        shutdown.then(() => "closed"),
+      ]);
+      if (wake === "closed" || closed) return "closed";
+      if (clock.now() >= deadline) return "deadline";
+      const state = await port.state();
+      if (state.paused) return "paused";
+      if (!state.streaming && !state.compacting && !state.editorHasDraft) return "idle";
+    }
+    return "closed";
+  }
+
+  function refusalSpeech(disposition) {
+    return Object.hasOwn(STATUS_TEXT, disposition) ? disposition : "input_refused";
+  }
+
+  function guardCode(error) {
+    return typeof error?.code === "string" && error.code !== "" ? error.code : "HANDOFF_GUARD_REFUSED";
+  }
+
+  function guardView(record) {
+    return {
+      callEpoch: record.callEpoch,
+      delegationItemId: record.delegationItemId,
+      bodySession: record.bodySession,
+      state: record.state,
+      settled: record.settled,
+    };
+  }
+
+  function refusedGuard(record, text, code, message) {
+    const result = {
+      disposition: "guard_refused",
+      code,
+      ...(message === undefined ? {} : { message }),
+      callEpoch: record.callEpoch,
+      delegationItemId: record.delegationItemId,
+      text,
+      speech_delivered: false,
+    };
+    settleRecord(record, result);
+    emitStatus(record, "guard_refused");
+    return result;
+  }
+
+  async function execute(record, text) {
+    const base = { callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, text };
+    let connected;
+    try {
+      connected = await Promise.race([connectionFor(record.bodySession), shutdown.then(() => null)]);
+      if (connected === null || closed) return closedResult(record);
+    } catch (error) {
+      if (closed) return closedResult(record);
+      const speech = await speakStatus(record, "connect_failed");
+      return withSpeech({ ...base, disposition: "connect_failed" }, speech);
+    }
+    const tracked = singleSendClient(connected.client, () => {});
     const port = createBodyPort(tracked);
-    record.conn = conn;
+    record.conn = connected;
     record.port = port;
     record.tracked = tracked;
-    record.generation = conn.generation;
-    const before = await port.state();
-    if (before.paused) return { disposition: "body_paused", callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, say: SAY.paused };
-    if (before.streaming || before.compacting || before.editorHasDraft) {
-      return { disposition: "body_busy", callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, say: SAY.busy };
+    record.generation = connected.generation;
+    let before;
+    try {
+      before = await port.state();
+    } catch {
+      if (closed) return closedResult(record);
+      const speech = await speakStatus(record, "connect_failed");
+      return withSpeech({ ...base, disposition: "connect_failed" }, speech);
+    }
+    if (before.paused) {
+      const speech = await speakStatus(record, "body_paused");
+      return withSpeech({ ...base, disposition: "body_paused" }, speech);
     }
     const completion = completions(before.turnEpoch);
-    const subscription = await port.watch(undefined, completion.onEvent);
+    const feed = feedWatcher();
+    let subscription;
     try {
+      // Open the feed first: a state/completion wakeup must be reachable before the write.
+      subscription = await port.watch(undefined, (event) => {
+        feed.onEvent(event);
+        completion.onEvent(event);
+      });
+    } catch {
+      if (closed) return closedResult(record);
+      const speech = await speakStatus(record, "connect_failed");
+      return withSpeech({ ...base, disposition: "connect_failed" }, speech);
+    }
+    try {
+      if (before.streaming || before.compacting || before.editorHasDraft) {
+        record.state = "body_wait";
+        emitStatus(record, "body_wait");
+        await speakStatus(record, "body_wait");
+        let waited;
+        try {
+          waited = await waitForIdle({ port, feed });
+        } catch {
+          if (closed) return closedResult(record);
+          const failed = await speakStatus(record, "connect_failed");
+          return withSpeech({ ...base, disposition: "connect_failed" }, failed);
+        }
+        if (waited === "closed" || closed) return closedResult(record);
+        if (waited === "paused") {
+          const speech = await speakStatus(record, "body_paused");
+          return withSpeech({ ...base, disposition: "body_paused" }, speech);
+        }
+        if (waited === "deadline") {
+          const speech = await speakStatus(record, "body_busy");
+          return withSpeech({ ...base, disposition: "body_busy" }, speech);
+        }
+      }
+
+      // Pre-write guard: without the callback there is no body-write path at all.
+      if (typeof beforeBodyWrite !== "function") {
+        return refusedGuard(record, text, "HANDOFF_NO_GUARD_PATH");
+      }
+      record.state = "guard_wait";
+      try {
+        await beforeBodyWrite({ callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, bodySession: record.bodySession, text, record: guardView(record) });
+      } catch (error) {
+        const current = refusedGuard(record, text, guardCode(error), typeof error?.message === "string" ? error.message : undefined);
+        try {
+          onGuardRefused({ record: guardView(record), error });
+        } catch (callbackError) {
+          // The owner's shutdown callback must not leave the refused record unsettled twice.
+          void callbackError;
+        }
+        return current;
+      }
+      // Same tick as the write: a close, a settle, or a fresh turn between the guard and here blocks it.
+      if (closed || record.settled || record.writeAdmitted) return closedResult(record);
+      const settlement = await waitForSettlement({ record, feed });
+      if (settlement === "closed" || closed || record.settled) return closedResult(record);
+      if (settlement === "deadline") {
+        return refusedGuard(record, text, "HANDOFF_GUARD_UNSETTLED");
+      }
+
       const clientMessageId = `voice-${randomUUID()}`;
       record.clientMessageId = clientMessageId;
+      record.writeAdmitted = true;
       const admission = await admit({ tracked, port, text, clientMessageId });
-      if (admission.disposition !== "started" && admission.disposition !== "queued" && admission.disposition !== "reconciled") {
-        return { ...admission, callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, text };
+      if (admission.disposition === "held") {
+        record.state = "held";
+        emitStatus(record, "held");
+        await speakStatus(record, "held");
+        const woke = await Promise.race([
+          feed.next(),
+          sleep(HANDOFF_LIMITS.queueDeadlineMs).then(() => "deadline"),
+          shutdown.then(() => "closed"),
+        ]);
+        if (woke === "closed" || closed) return closedResult(record);
+        if (woke === "deadline") {
+          const speech = await speakStatus(record, "outcome_unknown");
+          return withSpeech({ ...base, disposition: "outcome_unknown", clientMessageId, say: SAY.unknown }, speech);
+        }
+        record.state = "running";
+      } else if (admission.disposition === "started" || admission.disposition === "queued") {
+        record.state = "running";
+        emitStatus(record, "running");
+        await speakStatus(record, "running");
+      } else if (admission.disposition !== "reconciled") {
+        record.state = "terminal";
+        const speech = await speakStatus(record, refusalSpeech(admission.disposition));
+        return withSpeech({ ...base, disposition: admission.disposition, clientMessageId }, speech);
       }
+
       const observed = admission.outcome !== undefined
         ? outcomeResult(admission.outcome, undefined)
         : await observe({ record, port, completion, clientMessageId });
+      if (observed.disposition === "closed" || closed) return closedResult(record);
+      if (observed.disposition === "outcome_unknown") {
+        const speech = await speakStatus(record, "outcome_unknown");
+        return withSpeech({ ...base, disposition: "outcome_unknown", clientMessageId, say: SAY.unknown }, speech);
+      }
       if (observed.disposition !== "answer") {
-        return { ...observed, callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, text, clientMessageId };
+        const speech = await speakStatus(record, "failed");
+        return withSpeech({ ...base, disposition: "failed", clientMessageId, turnEpoch: observed.turnEpoch, stopReason: observed.stopReason ?? null }, speech);
       }
-      const speech = sanitizeForSpeech(observed.text);
-      const chunks = splitSpeakable(speech.speechText);
-      if (chunks.length === 0) {
-        return { disposition: "no_speech", callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, clientMessageId, text: observed.text };
-      }
-      for (const chunk of chunks) {
-        await appendSpeakable({
-          type: "delegation.context.append",
-          delegation_item_id: record.delegationItemId,
-          channel: "speakable",
-          content: [{ type: "input_text", text: chunk }],
-        });
-      }
-      return {
-        disposition: "delivered",
-        callEpoch: record.callEpoch,
-        delegationItemId: record.delegationItemId,
+      const speech = sanitizeForSpeech(observed.text, { screenAvailable });
+      const completedText = buildStatusText("completed", { summary: speech.speechText });
+      const chunks = splitSpeakable(completedText);
+      const spoken = await speakStatus(record, "completed", { summary: speech.speechText });
+      return withSpeech({
+        ...base,
+        disposition: speech.speechText === "" ? "no_speech" : "delivered",
         clientMessageId,
         turnEpoch: observed.turnEpoch,
         speechText: speech.speechText,
         chunks,
-      };
+      }, spoken);
     } finally {
       subscription.stop();
     }
   }
 
-  function prune() {
-    if (seen.size <= HANDOFF_LIMITS.completedHistory) return;
-    for (const [key, record] of seen) {
-      if (seen.size <= HANDOFF_LIMITS.completedHistory) return;
-      if (!record.active) seen.delete(key);
+  // ---------------------------------------------------------------------------------------------
+  // FIFO drain: one job per session at a time, in reservation order.
+
+  function drain(session) {
+    if (session.running) return;
+    session.running = true;
+    void (async () => {
+      try {
+        while (!closed) {
+          const record = session.queue[0];
+          if (record === undefined) break;
+          if (record.settled) {
+            session.queue.shift();
+            continue;
+          }
+          let text;
+          try {
+            text = await Promise.race([record.textPromise, record.settledPromise]);
+          } catch (error) {
+            if (!record.settled) failRecord(record, error);
+            session.queue.shift();
+            continue;
+          }
+          if (record.settled) {
+            session.queue = session.queue.filter((entry) => entry !== record);
+            continue;
+          }
+          if (closed) break;
+          if (text === undefined || text === "") {
+            // Binding already settled this as ask_again; never write an empty prompt.
+            if (!record.settled) failRecord(record, Object.assign(new Error("delegation has no bound text"), { code: "HANDOFF_EMPTY_TEXT" }));
+            session.queue.shift();
+            continue;
+          }
+          record.state = "dispatching";
+          let result;
+          try {
+            result = await execute(record, text);
+          } catch (error) {
+            result = closed ? closedResult(record) : failRecord(record, error);
+          }
+          if (!record.settled) {
+            settleRecord(record, result);
+            emitStatus(record, result.disposition);
+          }
+          session.queue = session.queue.filter((entry) => entry !== record);
+        }
+      } finally {
+        session.running = false;
+        if (!closed && session.queue.some((record) => !record.settled)) drain(session);
+      }
+    })();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Intake.
+
+  function makeRecord({ key, rawText, callEpoch, delegationItemId, bodySession }) {
+    let resolve;
+    let releaseSettled;
+    const promise = new Promise((settle) => { resolve = settle; });
+    // The drain waits for the head's text or for that head to be replaced/settled.
+    const settled = new Promise((settle) => { releaseSettled = settle; });
+    return {
+      key,
+      rawText,
+      text: rawText === "" ? undefined : rawText,
+      callEpoch,
+      delegationItemId,
+      bodySession,
+      state: "accepted",
+      settled: false,
+      active: true,
+      arrivedAt: clock.now(),
+      promise,
+      settledPromise: settled,
+      releaseSettled,
+      resolve,
+    };
+  }
+
+  function activeBoundByText(callEpoch, normalized) {
+    if (normalized === "") return undefined;
+    let found;
+    for (const record of seen.values()) {
+      if (found !== undefined) break;
+      if (record.callEpoch !== callEpoch || record.settled) continue;
+      if (record.text === undefined) continue;
+      if (normalizeText(record.text) === normalized) found = record;
     }
+    return found;
+  }
+
+  function settleAliasTakeover(empty, explicitId, tombstoneRecorded) {
+    const result = {
+      disposition: "duplicate_ignored",
+      callEpoch: empty.callEpoch,
+      delegationItemId: empty.delegationItemId,
+      aliasedTo: explicitId,
+      reusedTerminal: false,
+      tombstoneRecorded,
+      speech_delivered: false,
+    };
+    return settleRecord(empty, result);
+  }
+
+  async function refuseIntake(delegationItemId, callEpoch, bodySession, disposition, reason) {
+    const speech = await speakText(delegationItemId, disposition, reason === undefined ? {} : { reason });
+    const session = sessionFor(bodySession);
+    statusCounts[disposition] = (statusCounts[disposition] ?? 0) + 1;
+    lastStatus = { disposition, callEpoch, delegationItemId, queueDepth: session.order.length, position: null, ...(reason === undefined ? {} : { reason }) };
+    return withSpeech({
+      disposition,
+      ...(reason === undefined ? {} : { reason }),
+      callEpoch,
+      delegationItemId,
+    }, speech);
+  }
+
+  function enqueueAt(session, record, orderIndex, queueIndex) {
+    if (orderIndex === undefined || orderIndex < 0) session.order.push(record);
+    else session.order.splice(Math.min(orderIndex, session.order.length), 0, record);
+    if (queueIndex === undefined || queueIndex < 0) session.queue.push(record);
+    else session.queue.splice(Math.min(queueIndex, session.queue.length), 0, record);
   }
 
   function delegationCreated(created, { callEpoch, bodySession } = {}) {
@@ -359,38 +959,118 @@ export function createLiveHandoff(options = {}) {
         detail: { callEpoch: callEpoch ?? null, delegationItemId: created?.delegationItemId ?? null },
       }));
     }
+    if (unsafeSettled) {
+      return Promise.reject(new HandoffError("HANDOFF_CLOSED", "the handoff adapter settled an unsafe turn; no new delegation is accepted", {
+        detail: { callEpoch: callEpoch ?? null, delegationItemId: created?.delegationItemId ?? null },
+      }));
+    }
     try {
       requireDelegation(created, callEpoch, bodySession);
     } catch (error) {
       return Promise.reject(error);
     }
+    try {
+      // Always a promise; a live duplicate returns the very same promise instance.
+      return Promise.resolve(intake(created, callEpoch, bodySession));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  function intake(created, callEpoch, bodySession) {
     const rawText = typeof created.text === "string" ? created.text : "";
+    const normalizedText = normalizeText(rawText);
     const key = `${callEpoch}:${created.delegationItemId}`;
     const prior = seen.get(key);
     if (prior !== undefined) {
       if (prior.rawText !== rawText) {
-        return Promise.reject(new HandoffError("HANDOFF_DUPLICATE_CONFLICT", `delegation ${key} arrived again with different content`, { detail: { key } }));
+        throw new HandoffError("HANDOFF_DUPLICATE_CONFLICT", `delegation ${key} arrived again with different content`, { detail: { key } });
       }
-      return prior.promise;
+      if (!prior.settled) return prior.promise;
+      return { disposition: "duplicate_ignored", reusedTerminal: true, speech_delivered: false, callEpoch, delegationItemId: created.delegationItemId };
     }
-    if (inFlight.size >= HANDOFF_LIMITS.queue) {
-      return { disposition: "handoff_busy", callEpoch, delegationItemId: created.delegationItemId, say: SAY.busy };
+    const tombstone = tombstoneSet(callEpoch);
+    if (tombstone.has(created.delegationItemId)) {
+      // The detailed record may already be pruned; the tombstone still owns the ID.
+      return { disposition: "duplicate_ignored", reusedTerminal: true, speech_delivered: false, callEpoch, delegationItemId: created.delegationItemId };
     }
-    if (sessionBusy.has(bodySession)) {
-      return { disposition: "body_busy", callEpoch, delegationItemId: created.delegationItemId, say: SAY.busy };
+    // An alias of an already-bound active request never takes a slot, whatever the saturation.
+    const aliasOf = activeBoundByText(callEpoch, normalizedText);
+    if (aliasOf !== undefined) {
+      const tombstoneRecorded = recordTombstone(callEpoch, created.delegationItemId);
+      if (normalizedText !== "") consumeQuotedPieces(callEpoch, normalizedText);
+      return aliasOf.promise.then((result) => {
+        const { speech_delivered, speechError, ...rest } = result;
+        void speech_delivered;
+        void speechError;
+        return {
+          ...rest,
+          disposition: "duplicate_ignored",
+          callEpoch,
+          delegationItemId: created.delegationItemId,
+          aliasedTo: aliasOf.delegationItemId,
+          reusedTerminal: false,
+          tombstoneRecorded,
+        };
+      });
     }
-    const record = { key, rawText, callEpoch, delegationItemId: created.delegationItemId, bodySession, active: true, cancelAttempted: false };
-    inFlight.add(key);
-    sessionBusy.set(bodySession, key);
+    const session = sessionFor(bodySession);
+    if (session.order.length >= HANDOFF_LIMITS.queue) {
+      if (normalizedText !== "") consumeQuotedPieces(callEpoch, normalizedText);
+      return refuseIntake(created.delegationItemId, callEpoch, bodySession, "queue_full", "capacity");
+    }
+    if (tombstone.size >= HANDOFF_LIMITS.tombstones) {
+      if (normalizedText !== "") consumeQuotedPieces(callEpoch, normalizedText);
+      return refuseIntake(created.delegationItemId, callEpoch, bodySession, "queue_full", "tombstone_saturated");
+    }
+
+    // An explicit body takes the recent unconsumed fragments it quotes; a waiting empty delegation
+    // whose whole candidate was taken becomes the explicit request's alias.
+    let takeover;
+    if (normalizedText !== "") {
+      const state = utteranceState(callEpoch);
+      const pieces = livePieces(state);
+      const ownedBefore = new Map();
+      for (const empty of waitingEmpties(state)) ownedBefore.set(empty, ownedTail(empty, state, pieces));
+      const quoted = matchPieces(pieces, normalizedText);
+      for (const piece of quoted) piece.consumed = true;
+      dropSpentPieces(state);
+      for (const [empty, owned] of ownedBefore) {
+        if (owned.length === 0 || !owned.every((piece) => quoted.includes(piece))) continue;
+        if (normalizeText(owned.map((piece) => piece.text).join(" ")) !== normalizedText) continue;
+        takeover = empty;
+        break;
+      }
+    }
+
+    let orderIndex;
+    let queueIndex;
+    if (takeover !== undefined) {
+      orderIndex = session.order.indexOf(takeover);
+      queueIndex = session.queue.indexOf(takeover);
+      const tombstoneRecorded = recordTombstone(callEpoch, takeover.delegationItemId);
+      settleAliasTakeover(takeover, created.delegationItemId, tombstoneRecorded);
+    }
+
+    recordTombstone(callEpoch, created.delegationItemId);
+    const record = makeRecord({ key, rawText, callEpoch, delegationItemId: created.delegationItemId, bodySession });
     seen.set(key, record);
-    record.promise = run(record).finally(() => {
-      record.active = false;
-      inFlight.delete(key);
-      if (sessionBusy.get(bodySession) === key) sessionBusy.delete(bodySession);
-      prune();
-    });
+    enqueueAt(session, record, orderIndex, queueIndex);
+    if (rawText === "") {
+      record.textPromise = startBinding(record);
+    } else {
+      record.textPromise = Promise.resolve(rawText);
+      const receipt = receiptDisposition(record);
+      emitStatus(record, receipt);
+      void speakStatus(record, receipt);
+    }
+    drain(session);
     return record.promise;
   }
+
+  // ---------------------------------------------------------------------------------------------
+  // v1 control surface (unchanged): strict steer, confirm-channel cancel, audit-only itemAdded and
+  // barge-in. v2 does not add ownership lookups or control frames.
 
   function steerRefused(reason, record) {
     return { disposition: "steer_refused", reason, callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, say: SAY.conflict };
@@ -493,11 +1173,75 @@ export function createLiveHandoff(options = {}) {
     releaseShutdown();
     for (const timer of timers) clock.clearTimeout(timer);
     timers.clear();
+    for (const session of sessions.values()) {
+      for (const record of [...session.order]) settleRecord(record, closedResult(record));
+      session.queue = [];
+    }
+    sink.close();
     for (const pending of connections.values()) {
       Promise.resolve(pending).then((conn) => conn.close?.(), () => {});
     }
     connections.clear();
   }
 
-  return { delegationCreated, noteOwnerUtterance, steer, cancel, noteItemAdded, noteBargeIn, close };
+  /**
+   * The call layer saw an unsafe turn: the job waiting on the guard settles guard_refused, every
+   * other active job settles closed, and the speech sink closes. Each record settles once.
+   */
+  async function settleUnsafe({ code = "HANDOFF_UNSAFE", reason } = {}) {
+    if (unsafeSettled) return;
+    unsafeSettled = true;
+    let guardRecord;
+    for (const session of sessions.values()) {
+      for (const record of session.order) {
+        if (!record.settled && record.state === "guard_wait") {
+          guardRecord = record;
+          break;
+        }
+      }
+      if (guardRecord !== undefined) break;
+    }
+    for (const session of sessions.values()) {
+      for (const record of [...session.order]) {
+        if (record.settled) continue;
+        if (record === guardRecord) {
+          settleRecord(record, {
+            disposition: "guard_refused",
+            code,
+            ...(reason === undefined ? {} : { reason }),
+            callEpoch: record.callEpoch,
+            delegationItemId: record.delegationItemId,
+            speech_delivered: false,
+          });
+          emitStatus(record, "guard_refused");
+        } else {
+          settleRecord(record, closedResult(record));
+        }
+      }
+      session.queue = [];
+    }
+    sink.close();
+  }
+
+  function snapshot() {
+    let queueDepth = 0;
+    let activeJob;
+    for (const session of sessions.values()) {
+      queueDepth += session.order.filter((record) => !record.settled).length;
+      for (const record of session.order) {
+        if (activeJob === undefined && record.state !== "accepted" && record.state !== "queued") {
+          activeJob = { callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, bodySession: record.bodySession, state: record.state };
+        }
+      }
+    }
+    return {
+      queueDepth,
+      activeJob: activeJob ?? null,
+      statuses: { ...statusCounts },
+      lastStatus,
+      settleUnsafe,
+    };
+  }
+
+  return { delegationCreated, noteOwnerUtterance, steer, cancel, noteItemAdded, noteBargeIn, close, snapshot };
 }

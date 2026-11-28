@@ -1,8 +1,9 @@
 // allow: SIZE_OK - one contract suite for one handoff state machine: the acceptance matrix
-// (soft/hard deadlines, single wire frame, pagination, UTF-8 split, empty-content binding, strict
-// steer, confirm-channel cancel) shares one fake body endpoint and one fake clock harness.
+// (per-session FIFO, intake binding, spoken statuses, pre-write guard, soft/hard deadlines, single
+// wire frame, pagination, UTF-8 split, strict steer, confirm-channel cancel) shares one fake body
+// endpoint and one fake clock harness.
 //
-// Contract tests for plan Todo 5 (clientManagedHandoffs -> voice/bridge). The body is the repo's
+// Contract tests for plan Todo 4 (clientManagedHandoffs -> voice/bridge). The body is the repo's
 // contract fake speaking the line protocol over a local pipe; no real body, Discord, or network is
 // touched. Every delay runs on the bounded fake clock; real time only bounds test completion.
 import assert from "node:assert/strict";
@@ -105,43 +106,50 @@ async function harness(t, options = {}) {
   const appended = [];
   const notices = [];
   const audit = [];
+  const statuses = [];
   const conns = [];
-  const completions = options.completions ?? [{ atMs: options.completionAtMs ?? 1_000, publish: true }];
+  const peers = new Set();
+  const flags = { entriesFail: false };
+  const completions = options.completions ?? null;
   const answer = options.answer ?? "작업이 끝났어.";
   let visible = [];
   let delivery = [];
-  let peer = null;
   let promptCount = 0;
   let subscriptionCount = 0;
   let seq = 0;
-  let generation = Symbol("body-generation-1");
+  const generation = Symbol("body-generation-1");
 
   const publish = () => { visible = [...pages.prefix, ...delivery, ...pages.suffix]; };
+
   const fake = await startFakeEndpoint({
     get_state: (command) => success(command, state),
     subscribe: (command, socketPeer) => {
       subscriptionCount += 1;
-      peer = socketPeer;
+      peers.add(socketPeer);
       return success(command, { cursor: 0 });
     },
     prompt: (command) => {
       received.push(command);
       promptCount += 1;
+      const plan = options.promptPlan?.(promptCount, command) ?? "normal";
       delivery = deliveryFor(command.clientMessageId, command.message, answer);
-      if (options.unansweredFirstPrompt === true && promptCount === 1) {
-        if (options.publishAt === "prompt") publish();
+      if (plan === "silent") {
+        publish();
         return null;
       }
-      if (options.refusalCode !== undefined) return refusal(command, options.refusalCode, "fixture refusal", "wait");
+      if (plan.startsWith("refuse:")) return refusal(command, plan.slice("refuse:".length), "fixture refusal", "wait");
+      if (plan === "held") return success(command, { disposition: "held" });
       state.isStreaming = true;
       state.turn_epoch += 1;
       if (options.publishAt === "prompt") publish();
-      for (const plan of completions) {
+      const scheduled = options.completionsForPrompt?.(promptCount) ?? completions ?? [{ atMs: options.completionAtMs ?? 1_000, publish: true }];
+      for (const planForPrompt of scheduled) {
         clock.setTimeout(() => {
-          if (plan.publish !== false) publish();
+          if (planForPrompt.publish !== false) publish();
+          if (planForPrompt.idle !== false) state.isStreaming = false;
           seq += 1;
-          peer.send(feedEvent(seq, "completion", { turn_epoch: state.turn_epoch }));
-        }, plan.atMs);
+          for (const peer of peers) peer.send(feedEvent(seq, "completion", { turn_epoch: state.turn_epoch }));
+        }, planForPrompt.atMs);
       }
       return success(command, { disposition: "started" });
     },
@@ -154,6 +162,9 @@ async function harness(t, options = {}) {
       return success(command, { interrupted: true, turnId: command.turnId });
     },
     get_entries: (command) => {
+      if (flags.entriesFail) {
+        return { id: command.id, type: "response", command: "get_entries", success: false, error: "read failed", errorCode: "BODY_ENDPOINT_REJECTED" };
+      }
       const end = command.before === undefined ? visible.length : Math.max(0, visible.findIndex((entry) => entry.id === command.before));
       const start = Math.max(0, end - command.tail);
       const page = visible.slice(start, end);
@@ -163,7 +174,7 @@ async function harness(t, options = {}) {
   });
   CLEANUPS.push(() => fake.close());
 
-  const connect = options.connect ?? (async () => {
+  const defaultConnect = async () => {
     const socket = await connectPlain(fake.path);
     const conn = {
       client: createClient(socket, { timeoutMs: options.requestTimeoutMs ?? 2_000 }),
@@ -173,30 +184,65 @@ async function harness(t, options = {}) {
     };
     conns.push(conn);
     return conn;
-  });
+  };
+  const connect = options.connect ?? options.connectFactory?.(fake) ?? defaultConnect;
 
   const live = createLiveHandoff({
     clock,
     connectBody: connect,
-    appendSpeakable: (event) => { appended.push(event); },
+    appendSpeakable: (event) => {
+      const fault = options.appendFault?.(appended.length + 1, event);
+      if (fault !== undefined) {
+        const error = new Error("append failed");
+        error.code = fault.code;
+        throw error;
+      }
+      appended.push(event);
+    },
     expectedSteerBuild: () => (options.steerBuild === undefined ? BUILD : options.steerBuild),
     confirmation: options.confirmation,
     onNotice: (notice) => notices.push(notice),
     onAudit: (row) => audit.push(row),
+    onStatus: (status) => statuses.push(status),
+    ...(options.noGuard === true ? {} : { beforeBodyWrite: options.beforeBodyWrite ?? (async () => {}) }),
+    ...(options.onGuardRefused === undefined ? {} : { onGuardRefused: options.onGuardRefused }),
+    ...(options.noProbe === true ? {} : { settlementProbe: options.settlementProbe ?? (() => ({ unsettledTurn: false })) }),
+    ...(options.screenAvailable === undefined ? {} : { screenAvailable: options.screenAvailable }),
   });
   CLEANUPS.push(() => live.close());
 
   return {
-    clock, fake, live, state, received, appended, notices, audit, conns,
+    clock, fake, live, state, received, appended, notices, audit, statuses, conns, flags,
     prompts: () => received.filter((entry) => entry.type === "prompt"),
     steers: () => received.filter((entry) => entry.type === "steer"),
     interrupts: () => received.filter((entry) => entry.type === "interrupt"),
     subscriptions: () => subscriptionCount,
-    setGeneration(value) { generation = value; },
+    texts: () => appended.map((event) => event.content[0].text),
+    publishNow: () => publish(),
+    wakeState(patch = {}) {
+      Object.assign(state, patch);
+      seq += 1;
+      for (const peer of peers) peer.send(feedEvent(seq, "state", { state_version: seq }));
+    },
+    emitCompletion(turnEpoch = state.turn_epoch) {
+      seq += 1;
+      for (const peer of peers) peer.send(feedEvent(seq, "completion", { turn_epoch: turnEpoch }));
+    },
   };
 }
 
 const created = (id, text) => ({ kind: "delegation.created", delegationItemId: id, text });
+const statusesFor = (h, id) => h.statuses.filter((status) => status.delegationItemId === id).map((status) => status.disposition);
+const framesFor = (h, id) => h.appended.filter((event) => event.delegation_item_id === id).map((event) => event.content[0].text);
+
+/** Drains `count` FIFO jobs one completion at a time (each prompt completes after 1 s). */
+async function drainJobs(h, count, timeoutMs = 10_000) {
+  for (let index = 0; index < count; index += 1) {
+    await until(() => h.prompts().length === index + 1, timeoutMs);
+    h.clock.advance(1_000);
+    await tick();
+  }
+}
 
 function isolatedConfirmation(wait, overrides = {}) {
   return {
@@ -234,6 +280,7 @@ describe("live handoff delivery", () => {
     await admitted(h);
     assert.equal(h.prompts().length, 1, "exactly one wire prompt frame");
     assert.equal(h.subscriptions(), 1, "subscribe happens before the write");
+    assert.deepEqual(statusesFor(h, "dlg_127"), ["accepted", "running"]);
 
     h.clock.advance(40_000);
     await tick();
@@ -243,19 +290,20 @@ describe("live handoff delivery", () => {
     await until(() => h.notices.length === 1);
     assert.equal(h.notices[0].kind, "soft_pending");
     assert.equal(h.notices[0].clientMessageId, h.prompts()[0].clientMessageId);
+    await until(() => h.texts().includes("아직 본체가 작업 중이야. 조금만 더 기다려 줘"));
 
     h.clock.advance(7_000);
     const result = await pending;
     assert.equal(result.disposition, "delivered");
     assert.equal(result.clientMessageId, h.prompts()[0].clientMessageId);
     assert.equal(result.speechText, "작업이 끝났어.");
-    assert.equal(h.appended.length, 1);
-    assert.deepEqual(h.appended[0], {
-      type: "delegation.context.append",
-      delegation_item_id: "dlg_127",
-      channel: "speakable",
-      content: [{ type: "input_text", text: "작업이 끝났어." }],
-    });
+    assert.equal(result.speech_delivered, true);
+    assert.deepEqual(h.texts(), [
+      "알겠어, 맡아둘게.",
+      "이제 시작할게.",
+      "아직 본체가 작업 중이야. 조금만 더 기다려 줘",
+      "끝났어. 작업이 끝났어.",
+    ]);
     assert.equal(h.prompts().length, 1);
   });
 
@@ -280,7 +328,14 @@ describe("live handoff delivery", () => {
     h.clock.advance(481_000);
     const result = await pending;
     assert.equal(result.disposition, "outcome_unknown");
-    assert.match(result.say, /확인하지 못했어/u);
+    assert.equal(result.say, "본체가 작업을 끝냈는지 확인하지 못했어. 같은 요청은 다시 보내지는 않았어");
+    assert.equal(result.speech_delivered, true);
+    assert.deepEqual(h.texts(), [
+      "알겠어, 맡아둘게.",
+      "이제 시작할게.",
+      "아직 본체가 작업 중이야. 조금만 더 기다려 줘",
+      "본체가 작업을 끝냈는지 확인하지 못했어. 같은 요청을 다시 보내지는 않았어",
+    ]);
     h.clock.advance(100_000);
     await tick();
     assert.equal(h.prompts().length, 1, "zero resend after the hard deadline");
@@ -290,7 +345,7 @@ describe("live handoff delivery", () => {
   it("reconciles WRITE_OUTCOME_UNKNOWN by reading the delivery record, never resending", { timeout: 10_000 }, async (t) => {
     const h = await harness(t, {
       requestTimeoutMs: 40,
-      unansweredFirstPrompt: true,
+      promptPlan: (count) => (count === 1 ? "silent" : "normal"),
       publishAt: "prompt",
       completionAtMs: 5_000,
     });
@@ -302,10 +357,12 @@ describe("live handoff delivery", () => {
   });
 
   it("accepts a body refusal once and returns it as a value", { timeout: 10_000 }, async (t) => {
-    const h = await harness(t, { refusalCode: "session_busy", completionAtMs: 1_000 });
+    const h = await harness(t, { promptPlan: () => "refuse:session_busy" });
     const result = await h.live.delegationCreated(created("dlg_refused", "배포"), { callEpoch: 1, bodySession: "sess" });
     assert.equal(result.disposition, "session_busy");
     assert.equal(h.prompts().length, 1);
+    assert.equal(result.speech_delivered, true);
+    assert.deepEqual(h.texts(), ["알겠어, 맡아둘게.", "본체가 다른 작업 중이야. 끝난 뒤에 다시 말해 줘."]);
   });
 
   it("refuses to write to a paused body", { timeout: 10_000 }, async (t) => {
@@ -313,27 +370,39 @@ describe("live handoff delivery", () => {
     const result = await h.live.delegationCreated(created("dlg_paused", "배포"), { callEpoch: 1, bodySession: "sess" });
     assert.equal(result.disposition, "body_paused");
     assert.equal(h.prompts().length, 0);
+    assert.deepEqual(h.texts(), ["알겠어, 맡아둘게.", "본체가 멈춰 있어. 화면에서 다시 켜 줘"]);
   });
 
   for (const [name, state] of [["compacting", { compacting: true }], ["holding an editor draft", { editor_has_draft: true }]]) {
-    it(`answers busy while the body is ${name}`, { timeout: 10_000 }, async (t) => {
+    it(`waits out a body ${name} until the body_wait deadline`, { timeout: 10_000 }, async (t) => {
       const h = await harness(t, { state });
-      const result = await h.live.delegationCreated(created("dlg_preflight", "배포"), { callEpoch: 1, bodySession: "sess" });
+      const pending = h.live.delegationCreated(created("dlg_preflight", "배포"), { callEpoch: 1, bodySession: "sess" });
+      await until(() => h.texts().includes("본체가 아직 작업 중이라 기다릴게."));
+      assert.equal(h.prompts().length, 0, "an entry into body_wait never writes");
+      assert.deepEqual(statusesFor(h, "dlg_preflight"), ["accepted", "body_wait"]);
+      h.clock.advance(HANDOFF_LIMITS.bodyWaitDeadlineMs);
+      const result = await pending;
       assert.equal(result.disposition, "body_busy");
+      assert.equal(result.speech_delivered, true);
       assert.equal(h.prompts().length, 0);
+      assert.deepEqual(h.texts(), [
+        "알겠어, 맡아둘게.",
+        "본체가 아직 작업 중이라 기다릴게.",
+        "지금 본체가 다른 작업 중이야. 끝난 뒤에 다시 말해 줘",
+      ]);
     });
   }
 });
 
 describe("live handoff input binding", () => {
-  it("binds one unconsumed owner utterance only after 750 ms of quiet", { timeout: 10_000 }, async (t) => {
+  it("binds one unconsumed owner utterance only after the 2,000 ms merge window", { timeout: 10_000 }, async (t) => {
     const h = await harness(t, { completionAtMs: 1_000 });
-    h.live.noteOwnerUtterance({ text: "배포 상태 알려줘", callEpoch: 1 });
+    h.live.noteOwnerUtterance({ text: "배포 상태 알려줘", callEpoch: 1, at: 0 });
     const pending = h.live.delegationCreated(created("dlg_empty", ""), { callEpoch: 1, bodySession: "sess" });
     await tick();
-    h.clock.advance(749);
+    h.clock.advance(1_999);
     await tick();
-    assert.equal(h.prompts().length, 0, "no write before the 750 ms settle");
+    assert.equal(h.prompts().length, 0, "no write before the 2,000 ms merge window closes");
     h.clock.advance(1);
     await until(() => h.prompts().length === 1);
     assert.match(h.prompts()[0].message, /배포 상태 알려줘/u);
@@ -342,13 +411,16 @@ describe("live handoff input binding", () => {
     assert.equal(result.disposition, "delivered");
   });
 
-  it("binds at the 3 s cap even while the owner keeps talking", { timeout: 10_000 }, async (t) => {
+  it("finalizes at 2,000 ms of quiet even while the owner keeps talking", { timeout: 10_000 }, async (t) => {
     const h = await harness(t, { completionAtMs: 1_000, publishAt: "prompt" });
     h.live.noteOwnerUtterance({ text: "배포", callEpoch: 1, at: 0 });
     const pending = h.live.delegationCreated(created("dlg_cap", ""), { callEpoch: 1, bodySession: "sess" });
     await tick();
     for (const at of [500, 1_000, 1_500, 2_000, 2_500]) h.live.noteOwnerUtterance({ text: `부분${at}`, callEpoch: 1, at });
-    h.clock.advance(3_000);
+    h.clock.advance(4_499);
+    await tick();
+    assert.equal(h.prompts().length, 0, "no prompt before the last fragment is 2,000 ms old");
+    h.clock.advance(1);
     await until(() => h.prompts().length === 1);
     assert.match(h.prompts()[0].message, /배포 부분500/u);
     assert.match(h.prompts()[0].message, /부분2500/u);
@@ -358,30 +430,34 @@ describe("live handoff input binding", () => {
     assert.equal(h.prompts().length, 1);
   });
 
-  it("asks again with zero writes when two owner utterances are ambiguous", { timeout: 10_000 }, async (t) => {
-    const h = await harness(t);
-    h.live.noteOwnerUtterance({ text: "첫번째", callEpoch: 1 });
-    h.clock.advance(800);
+  it("takes only the recent tail when a 5,000 ms silence splits the groups", { timeout: 10_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    h.live.noteOwnerUtterance({ text: "첫번째", callEpoch: 1, at: 0 });
+    h.clock.advance(5_000);
     h.live.noteOwnerUtterance({ text: "두번째", callEpoch: 1 });
     const pending = h.live.delegationCreated(created("dlg_ambiguous", ""), { callEpoch: 1, bodySession: "sess" });
     await tick();
-    h.clock.advance(750);
-    const result = await pending;
-    assert.equal(result.disposition, "ask_again");
-    assert.equal(h.prompts().length, 0);
+    h.clock.advance(2_000);
+    await until(() => h.prompts().length === 1);
+    assert.match(h.prompts()[0].message, /두번째/u);
+    assert.doesNotMatch(h.prompts()[0].message, /첫번째/u);
+    h.clock.advance(1_000);
+    assert.equal((await pending).disposition, "delivered");
   });
 
   it("asks again with zero writes when no owner utterance exists", { timeout: 10_000 }, async (t) => {
     const h = await harness(t);
     const result = await h.live.delegationCreated(created("dlg_none", ""), { callEpoch: 1, bodySession: "sess" });
     assert.equal(result.disposition, "ask_again");
+    assert.equal(result.speech_delivered, true);
     assert.equal(h.prompts().length, 0);
     assert.equal(h.conns.length, 0, "no body connection is opened without content");
+    assert.deepEqual(h.texts(), ["무엇을 말했는지 못 알아들었어. 다시 말해 줘"]);
   });
 });
 
 describe("live handoff speakable output", () => {
-  it("splits a 501-byte Korean answer into 498 + 3 UTF-8 bytes", { timeout: 10_000 }, async (t) => {
+  it("splits a 501-byte Korean answer under the 500-byte ceiling across classified frames", { timeout: 10_000 }, async (t) => {
     const answer = "가".repeat(167);
     const h = await harness(t, { answer, completionAtMs: 1_000 });
     const pending = h.live.delegationCreated(created("dlg_500", "배포"), { callEpoch: 1, bodySession: "sess" });
@@ -389,13 +465,16 @@ describe("live handoff speakable output", () => {
     h.clock.advance(1_000);
     const result = await pending;
     assert.equal(result.disposition, "delivered");
-    assert.deepEqual(result.chunks.map((chunk) => Buffer.byteLength(chunk, "utf8")), [498, 3]);
-    assert.equal(h.appended.length, 2);
+    assert.deepEqual(h.texts().slice(0, 2), ["알겠어, 맡아둘게.", "이제 시작할게."]);
+    const completionFrames = h.appended.slice(2);
+    assert.ok(completionFrames.length >= 2, "the 501-byte answer needs more than one frame");
     for (const event of h.appended) {
       assert.equal(event.channel, "speakable");
       assert.ok(Buffer.byteLength(event.content[0].text, "utf8") <= HANDOFF_LIMITS.speakableBytes);
     }
-    assert.equal(h.appended.map((event) => event.content[0].text).join(""), answer);
+    assert.ok(completionFrames.map((event) => event.content[0].text).join("").includes(answer));
+    assert.equal(result.chunks.length, completionFrames.length);
+    assert.equal(h.prompts().length, 1, "one prompt per job");
   });
 
   it("drops paths and tables before they reach the wire", { timeout: 10_000 }, async (t) => {
@@ -408,6 +487,17 @@ describe("live handoff speakable output", () => {
     assert.equal(result.disposition, "delivered");
     assert.doesNotMatch(result.speechText, /C:|보고서/u);
     assert.match(result.speechText, /끝났어/u);
+  });
+
+  it("passes screenAvailable:false so the completion speech has no screen remark", { timeout: 10_000 }, async (t) => {
+    const answer = "끝났어.\n상황판: C:/x";
+    const h = await harness(t, { answer, completionAtMs: 1_000 });
+    const pending = h.live.delegationCreated(created("dlg_screen", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    h.clock.advance(1_000);
+    const result = await pending;
+    assert.equal(result.disposition, "delivered");
+    assert.doesNotMatch(result.speechText, /화면에 적어 뒀어/u);
   });
 });
 
@@ -428,27 +518,33 @@ describe("live handoff reservation", () => {
     assert.equal((await first).disposition, "delivered");
   });
 
-  it("rejects a ninth outstanding delegation and never queues silently", { timeout: 10_000 }, async (t) => {
+  it("refuses a ninth outstanding delegation with queue_full and never queues silently", { timeout: 10_000 }, async (t) => {
     const h = await harness(t, { connect: () => new Promise(() => {}) });
     for (let index = 0; index < HANDOFF_LIMITS.queue; index += 1) {
-      void h.live.delegationCreated(created(`q-${index}`, "작업"), { callEpoch: 1, bodySession: `sess-${index}` });
+      void h.live.delegationCreated(created(`q-${index}`, `작업 ${index}`), { callEpoch: 1, bodySession: "sess" });
     }
-    const overflow = await h.live.delegationCreated(created("q-8", "작업"), { callEpoch: 1, bodySession: "sess-8" });
-    assert.equal(overflow.disposition, "handoff_busy");
+    const overflow = await h.live.delegationCreated(created("q-8", "작업"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(overflow.disposition, "queue_full");
+    assert.equal(overflow.reason, "capacity");
+    assert.equal(overflow.speech_delivered, true);
     assert.equal(h.prompts().length, 0);
+    assert.deepEqual(framesFor(h, "q-8"), ["지금은 받지 못했어. 하나 끝나면 다시 말해 줘."]);
+    h.live.close();
   });
 
-  it("answers busy instead of queueing behind an active body turn", { timeout: 10_000 }, async (t) => {
-    const h = await harness(t, { completionAtMs: 60_000, publish: true });
+  it("queues a second request in the same session instead of answering busy", { timeout: 10_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 60_000 });
     const first = h.live.delegationCreated(created("busy-1", "배포"), { callEpoch: 1, bodySession: "sess" });
     await until(() => h.prompts().length === 1);
-    const sameSession = await h.live.delegationCreated(created("busy-2", "상태"), { callEpoch: 1, bodySession: "sess" });
-    assert.equal(sameSession.disposition, "body_busy");
-    const otherSession = await h.live.delegationCreated(created("busy-3", "상태"), { callEpoch: 1, bodySession: "other" });
-    assert.equal(otherSession.disposition, "body_busy");
-    assert.equal(h.prompts().length, 1);
-    h.live.close();
-    assert.equal((await first).disposition, "closed");
+    const sameSession = h.live.delegationCreated(created("busy-2", "상태"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => statusesFor(h, "busy-2").includes("queued"));
+    assert.equal(h.prompts().length, 1, "the queued job waits for the first to finish");
+    h.clock.advance(60_000);
+    await until(() => h.prompts().length === 2);
+    h.clock.advance(60_000);
+    assert.equal((await first).disposition, "delivered");
+    assert.equal((await sameSession).disposition, "delivered");
+    assert.equal(h.prompts().length, 2);
   });
 
   it("never writes for an itemAdded handoff audit", { timeout: 10_000 }, async (t) => {
@@ -460,8 +556,761 @@ describe("live handoff reservation", () => {
   });
 });
 
+describe("live handoff async queue", () => {
+  it("(a) queues the second delegation, speaks queued, and writes two prompts in order", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 60_000 });
+    const first = h.live.delegationCreated(created("a-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    const second = h.live.delegationCreated(created("a-2", "상태"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.texts().includes("지금 하는 거 끝나면 이어서 할게."));
+    assert.equal(h.prompts().length, 1);
+    h.clock.advance(60_000);
+    await until(() => h.prompts().length === 2);
+    assert.match(h.prompts()[0].message, /배포/u);
+    assert.match(h.prompts()[1].message, /상태/u);
+    h.clock.advance(60_000);
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    assert.equal(firstResult.disposition, "delivered");
+    assert.equal(secondResult.disposition, "delivered");
+    assert.equal(h.prompts().length, 2, "one prompt per job");
+    assert.equal(h.texts().filter((text) => text.startsWith("끝났어.")).length, 2, "one completion speech per job");
+    assert.deepEqual(statusesFor(h, "a-2"), ["queued", "running", "delivered"]);
+  });
+
+  it("(b) keeps eight same-session prompts and refuses only the ninth", { timeout: 30_000 }, async (t) => {
+    const h = await harness(t, {});
+    const jobs = [];
+    for (let index = 0; index < HANDOFF_LIMITS.queue; index += 1) {
+      jobs.push(h.live.delegationCreated(created(`t-${index}`, `작업 ${index}`), { callEpoch: 1, bodySession: "sess" }));
+    }
+    const overflow = await h.live.delegationCreated(created("t-8", "작업 8"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(overflow.disposition, "queue_full");
+    assert.equal(overflow.reason, "capacity");
+    assert.ok(h.prompts().length <= 1, "the ninth request never writes");
+    await drainJobs(h, HANDOFF_LIMITS.queue, 15_000);
+    const results = await Promise.all(jobs);
+    assert.equal(results.every((result) => result.disposition === "delivered"), true);
+    assert.equal(h.prompts().length, 8, "nine requests, eight prompts");
+    assert.deepEqual(
+      h.prompts().map((command, index) => command.message.includes(`작업 ${index}`)),
+      Array.from({ length: 8 }, () => true),
+      "the eight accepted jobs run in arrival order",
+    );
+    assert.equal(h.appended.filter((event) => event.delegation_item_id === "t-8").length, 1);
+  });
+
+  it("(b2) speaks a different queue_full body for capacity and for tombstone saturation", { timeout: 120_000 }, async (t) => {
+    const h = await harness(t, { connect: () => new Promise(() => {}) });
+    // Eight same-session requests own slots before the tombstone cap fills.
+    for (let index = 0; index < HANDOFF_LIMITS.queue; index += 1) {
+      void h.live.delegationCreated(created(`cap-${index}`, `작업 ${index}`), { callEpoch: 1, bodySession: "sess" });
+    }
+    for (let index = 0; index < HANDOFF_LIMITS.tombstones - HANDOFF_LIMITS.queue; index += 1) {
+      await h.live.delegationCreated(created(`sat-${index}`, ""), { callEpoch: 1, bodySession: "fill" });
+    }
+    const capacity = await h.live.delegationCreated(created("cap-8", "작업 8"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(capacity.reason, "capacity");
+    const saturated = await h.live.delegationCreated(created("sat-new", "새 작업"), { callEpoch: 1, bodySession: "free" });
+    assert.equal(saturated.reason, "tombstone_saturated");
+    assert.deepEqual(framesFor(h, "cap-8"), ["지금은 받지 못했어. 하나 끝나면 다시 말해 줘."]);
+    assert.deepEqual(framesFor(h, "sat-new"), ["이 통화에서는 더 받을 수 없어. 새 통화로 다시 말해 줘."]);
+    assert.notDeepEqual(framesFor(h, "sat-new"), framesFor(h, "cap-8"));
+    assert.equal(h.prompts().length, 0);
+    h.live.close();
+  });
+
+  it("(b3) decides capacity before fragment preemption and keeps the group for the empty request", { timeout: 30_000 }, async (t) => {
+    const h = await harness(t, { state: { isStreaming: true } });
+    const jobs = [];
+    for (let index = 0; index < HANDOFF_LIMITS.queue - 1; index += 1) {
+      jobs.push(h.live.delegationCreated(created(`b3-${index}`, `작업 ${index}`), { callEpoch: 1, bodySession: "sess" }));
+    }
+    h.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    const empty = h.live.delegationCreated(created("b3-empty", ""), { callEpoch: 1, bodySession: "sess" });
+    const refused = await h.live.delegationCreated(created("b3-explicit", "빌드해"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(refused.disposition, "queue_full");
+    assert.equal(refused.reason, "capacity");
+    assert.equal(refused.speech_delivered, true);
+    assert.equal(h.prompts().length, 0, "the refused body preempted nothing");
+    h.wakeState({ isStreaming: false });
+    await drainJobs(h, HANDOFF_LIMITS.queue, 15_000);
+    assert.equal(h.prompts().length, 8);
+    assert.match(h.prompts()[7].message, /빌드해/u);
+    assert.equal((await empty).disposition, "delivered");
+    assert.equal((await Promise.all(jobs)).every((result) => result.disposition === "delivered"), true);
+    assert.equal(framesFor(h, "b3-explicit").length, 1, "one refusal, no receipt");
+  });
+
+  it("(b4) aliases a bound active request at capacity and refuses an unbound group", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { connect: () => new Promise(() => {}) });
+    for (let index = 0; index < HANDOFF_LIMITS.queue - 1; index += 1) {
+      void h.live.delegationCreated(created(`b4-${index}`, `작업 ${index}`), { callEpoch: 1, bodySession: "sess" });
+    }
+    void h.live.delegationCreated(created("b4-active", "배포"), { callEpoch: 1, bodySession: "sess" });
+    const alias = h.live.delegationCreated(created("b4-alias", "배포"), { callEpoch: 1, bodySession: "sess" });
+    h.live.noteOwnerUtterance({ text: "테스트해", callEpoch: 1, at: 0 });
+    const refused = await h.live.delegationCreated(created("b4-unbound", "테스트해"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(refused.disposition, "queue_full");
+    assert.equal(refused.reason, "capacity");
+    assert.equal(framesFor(h, "b4-alias").length, 0, "an alias speaks nothing");
+    h.live.close();
+    const aliasResult = await alias;
+    assert.equal(aliasResult.disposition, "duplicate_ignored");
+    assert.equal(aliasResult.aliasedTo, "b4-active");
+    assert.equal(framesFor(h, "b4-unbound").length, 1);
+    assert.equal(h.prompts().length, 0);
+  });
+
+  it("(b5) a terminal session_busy does not alias the next identical request", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { promptPlan: (count) => (count === 1 ? "refuse:session_busy" : "normal") });
+    const first = await h.live.delegationCreated(created("b5-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(first.disposition, "session_busy");
+    const second = h.live.delegationCreated(created("b5-2", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 2);
+    h.clock.advance(1_000);
+    const result = await second;
+    assert.equal(result.disposition, "delivered", "the same text after a terminal refusal is a new request");
+    assert.equal(h.prompts().length, 2);
+    assert.equal(h.texts().filter((text) => text === "알겠어, 맡아둘게.").length, 2);
+  });
+
+  it("(b6) keeps the refused body's later transcript away from the resident empty request", { timeout: 30_000 }, async (t) => {
+    const h = await harness(t, { state: { isStreaming: true } });
+    const jobs = [];
+    for (let index = 0; index < HANDOFF_LIMITS.queue - 1; index += 1) {
+      jobs.push(h.live.delegationCreated(created(`b6-${index}`, `작업 ${index}`), { callEpoch: 1, bodySession: "sess" }));
+    }
+    h.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    const empty = h.live.delegationCreated(created("b6-empty", ""), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(900);
+    h.live.noteOwnerUtterance({ text: "테스트해", callEpoch: 1 });
+    const refused = await h.live.delegationCreated(created("b6-explicit", "테스트해"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(refused.disposition, "queue_full");
+    assert.equal(h.prompts().length, 0);
+    h.wakeState({ isStreaming: false });
+    await drainJobs(h, HANDOFF_LIMITS.queue, 15_000);
+    assert.equal(h.prompts().length, 8);
+    assert.match(h.prompts()[7].message, /빌드해/u);
+    assert.doesNotMatch(h.prompts()[7].message, /테스트해/u);
+    assert.equal((await empty).disposition, "delivered");
+    await Promise.all(jobs);
+  });
+
+  it("(c) identical text in two IDs shares one prompt and one receipt", { timeout: 10_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    const first = h.live.delegationCreated(created("c-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    const second = h.live.delegationCreated(created("c-2", "배포"), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(1_000);
+    const firstResult = await first;
+    const secondResult = await second;
+    assert.equal(firstResult.disposition, "delivered");
+    assert.equal(firstResult.speech_delivered, true);
+    assert.equal(secondResult.disposition, "duplicate_ignored");
+    assert.equal(secondResult.aliasedTo, "c-1");
+    assert.equal(secondResult.speech_delivered, undefined, "an alias inherits no speech outcome");
+    assert.equal(h.prompts().length, 1);
+    assert.equal(h.texts().filter((text) => text === "알겠어, 맡아둘게.").length, 1);
+    assert.equal(h.texts().filter((text) => text.startsWith("끝났어.")).length, 1);
+  });
+
+  it("(c2) an explicit body preempts a waiting empty reservation and inherits its slot", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    h.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    const empty = h.live.delegationCreated(created("c2-empty", ""), { callEpoch: 1, bodySession: "sess" });
+    const other = h.live.delegationCreated(created("c2-other", "테스트해"), { callEpoch: 1, bodySession: "sess" });
+    const explicit = h.live.delegationCreated(created("c2-explicit", "빌드해"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    assert.match(h.prompts()[0].message, /빌드해/u, "the explicit request runs in the empty request's slot");
+    h.clock.advance(1_000);
+    await until(() => h.prompts().length === 2);
+    assert.match(h.prompts()[1].message, /테스트해/u);
+    h.clock.advance(1_000);
+    const [emptyResult, otherResult, explicitResult] = await Promise.all([empty, other, explicit]);
+    assert.equal(emptyResult.disposition, "duplicate_ignored");
+    assert.equal(emptyResult.aliasedTo, "c2-explicit");
+    assert.equal(emptyResult.speech_delivered, false);
+    assert.equal(otherResult.disposition, "delivered");
+    assert.equal(explicitResult.disposition, "delivered");
+    assert.equal(h.prompts().length, 2);
+    assert.equal(framesFor(h, "c2-empty").length, 0, "the alias adds no receipt");
+    assert.equal(h.texts().filter((text) => text === "알겠어, 맡아둘게.").length, 1);
+  });
+
+  it("(d2) waits for the second fragment and sends one joined prompt after the merge window", { timeout: 10_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    h.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    const pending = h.live.delegationCreated(created("d2-empty", ""), { callEpoch: 1, bodySession: "sess" });
+    await tick();
+    h.clock.advance(900);
+    h.live.noteOwnerUtterance({ text: "테스트해", callEpoch: 1 });
+    await tick();
+    h.clock.advance(1_999);
+    await tick();
+    assert.equal(h.prompts().length, 0, "zero early prompts inside the merge window");
+    h.clock.advance(1);
+    await until(() => h.prompts().length === 1);
+    assert.match(h.prompts()[0].message, /빌드해 테스트해/u);
+    h.clock.advance(1_000);
+    assert.equal((await pending).disposition, "delivered");
+    assert.equal(h.prompts().length, 1);
+  });
+
+  it("(d3) an explicit body takes only the tail fragment of one 750 ms group", { timeout: 10_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    h.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    const empty = h.live.delegationCreated(created("d3-empty", ""), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(500);
+    h.live.noteOwnerUtterance({ text: "테스트해", callEpoch: 1 });
+    const explicit = h.live.delegationCreated(created("d3-explicit", "테스트해"), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(2_000);
+    await until(() => h.prompts().length === 1);
+    assert.match(h.prompts()[0].message, /빌드해/u);
+    assert.doesNotMatch(h.prompts()[0].message, /테스트해/u);
+    h.clock.advance(1_000);
+    await until(() => h.prompts().length === 2);
+    assert.match(h.prompts()[1].message, /테스트해/u);
+    h.clock.advance(1_000);
+    assert.equal((await empty).disposition, "delivered");
+    assert.equal((await explicit).disposition, "delivered");
+
+    // Without the explicit body the same two fragments go out in exactly one prompt.
+    const solo = await harness(t, { completionAtMs: 1_000 });
+    solo.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    const soloEmpty = solo.live.delegationCreated(created("d3-solo", ""), { callEpoch: 1, bodySession: "sess" });
+    solo.clock.advance(500);
+    solo.live.noteOwnerUtterance({ text: "테스트해", callEpoch: 1 });
+    solo.clock.advance(2_000);
+    await until(() => solo.prompts().length === 1);
+    assert.match(solo.prompts()[0].message, /빌드해 테스트해/u);
+    solo.clock.advance(1_000);
+    assert.equal((await soloEmpty).disposition, "delivered");
+    assert.equal(solo.prompts().length, 1);
+  });
+
+  it("(d4) assigns two empty delegations to their own fragments in arrival order", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    h.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    const first = h.live.delegationCreated(created("d4-a", ""), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(500);
+    h.live.noteOwnerUtterance({ text: "테스트해", callEpoch: 1 });
+    const second = h.live.delegationCreated(created("d4-b", ""), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(2_000);
+    await until(() => h.prompts().length === 1);
+    assert.match(h.prompts()[0].message, /빌드해/u);
+    assert.doesNotMatch(h.prompts()[0].message, /테스트해/u);
+    h.clock.advance(1_000);
+    await until(() => h.prompts().length === 2);
+    assert.match(h.prompts()[1].message, /테스트해/u);
+    assert.doesNotMatch(h.prompts()[1].message, /빌드해/u);
+    h.clock.advance(1_000);
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    assert.equal(firstResult.disposition, "delivered");
+    assert.equal(secondResult.disposition, "delivered");
+    assert.equal(h.texts().filter((text) => text.includes("다시 말해 줘")).length, 0, "ask_again never fires");
+  });
+
+  it("(d5) an explicit body takes the leading fragment and the empty one keeps the rest", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    h.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    const empty = h.live.delegationCreated(created("d5-empty", ""), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(500);
+    h.live.noteOwnerUtterance({ text: "테스트해", callEpoch: 1 });
+    const explicit = h.live.delegationCreated(created("d5-explicit", "빌드해"), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(2_000);
+    await until(() => h.prompts().length === 1);
+    assert.match(h.prompts()[0].message, /테스트해/u);
+    assert.doesNotMatch(h.prompts()[0].message, /빌드해/u);
+    h.clock.advance(1_000);
+    await until(() => h.prompts().length === 2);
+    assert.match(h.prompts()[1].message, /빌드해/u);
+    assert.doesNotMatch(h.prompts()[1].message, /테스트해/u);
+    h.clock.advance(1_000);
+    await Promise.all([empty, explicit]);
+    assert.equal(h.prompts().filter((command) => command.message.includes("빌드해")).length, 1);
+  });
+
+  it("(e) speaks one acceptance plus one terminal for each post-acceptance refusal", { timeout: 20_000 }, async (t) => {
+    for (const code of ["session_busy", "held_draft", "turn_conflict", "input_refused"]) {
+      const h = await harness(t, { promptPlan: () => `refuse:${code}` });
+      const result = await h.live.delegationCreated(created(`e-${code}`, "배포"), { callEpoch: 1, bodySession: "sess" });
+      assert.equal(result.disposition, code);
+      assert.equal(h.prompts().length, 1, "one prompt, zero resend");
+      assert.deepEqual(
+        h.appended.filter((event) => event.delegation_item_id === `e-${code}`).length,
+        2,
+        `${code} speaks acceptance and the terminal refusal`,
+      );
+      assert.equal(h.texts()[0], "알겠어, 맡아둘게.");
+      assert.equal(result.speech_delivered, true);
+      assert.deepEqual(statusesFor(h, `e-${code}`), ["accepted", code]);
+    }
+  });
+
+  it("(d) drops a transcript group older than 30 s instead of binding it", { timeout: 10_000 }, async (t) => {
+    const h = await harness(t);
+    h.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    h.clock.advance(HANDOFF_LIMITS.utteranceExpiryMs + 1_000);
+    const result = await h.live.delegationCreated(created("d-expired", ""), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(result.disposition, "ask_again");
+    assert.equal(h.prompts().length, 0);
+  });
+
+  it("(g) close settles queued jobs closed with no prompt and no append", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 60_000 });
+    const first = h.live.delegationCreated(created("g-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    const second = h.live.delegationCreated(created("g-2", "상태"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => statusesFor(h, "g-2").includes("queued"));
+    const framesBefore = h.appended.length;
+    h.live.close();
+    const [firstResult, secondResult] = await guarded(Promise.all([first, second]));
+    assert.equal(firstResult.disposition, "closed");
+    assert.equal(secondResult.disposition, "closed");
+    assert.equal(h.prompts().length, 1);
+    assert.equal(h.appended.length, framesBefore, "zero append after close");
+  });
+
+  it("(h) an append failure keeps the body result and records speechError", { timeout: 10_000 }, async (t) => {
+    const h = await harness(t, {
+      completionAtMs: 1_000,
+      appendFault: (count) => (count >= 3 ? { code: "RTC_SEND_FAILED" } : undefined),
+    });
+    const pending = h.live.delegationCreated(created("h-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    h.clock.advance(1_000);
+    const result = await pending;
+    assert.equal(result.disposition, "delivered");
+    assert.equal(result.speechText, "작업이 끝났어.");
+    assert.ok(result.chunks.length > 0);
+    assert.equal(result.speech_delivered, false);
+    assert.equal(result.speechError, "RTC_SEND_FAILED");
+    assert.equal(h.prompts().length, 1);
+  });
+
+  it("(i) keeps a tombstone for the oldest completed key after detail pruning", { timeout: 30_000 }, async (t) => {
+    const h = await harness(t, {});
+    for (let index = 0; index < HANDOFF_LIMITS.completedHistory + 1; index += 1) {
+      const pending = h.live.delegationCreated(created(`i-${index}`, `작업 ${index}`), { callEpoch: 1, bodySession: "sess" });
+      await until(() => h.prompts().length === index + 1, 10_000);
+      h.clock.advance(1_000);
+      assert.equal((await pending).disposition, "delivered");
+    }
+    assert.ok(h.live.snapshot().queueDepth === 0);
+    const framesBefore = h.appended.length;
+    const again = await h.live.delegationCreated(created("i-0", "작업 0"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(again.disposition, "duplicate_ignored");
+    assert.equal(again.reusedTerminal, true);
+    assert.equal(again.speech_delivered, false);
+    assert.equal(h.prompts().length, HANDOFF_LIMITS.completedHistory + 1);
+    assert.equal(h.appended.length, framesBefore, "zero append for a terminal duplicate");
+    const fresh = h.live.delegationCreated(created("i-new", "새 작업"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === HANDOFF_LIMITS.completedHistory + 2);
+    h.clock.advance(1_000);
+    assert.equal((await fresh).disposition, "delivered", "the tombstone cap is not the detail-history cap");
+  });
+
+  it("(k) keeps the second job queued past the first deadline and writes once the body idles", { timeout: 20_000 }, async (t) => {
+    const h = await harness(t, { completionsForPrompt: (count) => (count === 1 ? [{ atMs: 700_000, publish: true }] : [{ atMs: 1_000, publish: true }]) });
+    const first = h.live.delegationCreated(created("k-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    const second = h.live.delegationCreated(created("k-2", "상태"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => statusesFor(h, "k-2").includes("queued"));
+    await until(() => statusesFor(h, "k-1").includes("running"));
+    h.clock.advance(600_000);
+    assert.equal((await first).disposition, "outcome_unknown");
+    assert.equal(h.state.isStreaming, true, "the body is still streaming when the first deadline hits");
+    await until(() => statusesFor(h, "k-2").includes("body_wait"));
+    assert.equal(h.prompts().length, 1);
+    h.wakeState({ isStreaming: false });
+    await until(() => h.prompts().length === 2);
+    h.clock.advance(1_000);
+    assert.equal((await second).disposition, "delivered");
+    assert.equal(h.prompts().length, 2);
+  });
+
+  it("(l) a guard throw settles the current job guard_refused and closes the rest", { timeout: 15_000 }, async (t) => {
+    const capture = { framesAtRefusal: -1 };
+    const h = await harness(t, {
+      beforeBodyWrite: async ({ delegationItemId }) => {
+        if (delegationItemId === "l-1") {
+          const error = new Error("backing item missing");
+          error.code = "BACKING_ITEM_MISSING";
+          throw error;
+        }
+      },
+      onGuardRefused: () => {
+        capture.framesAtRefusal = h.appended.length;
+        h.live.close();
+      },
+    });
+    const first = h.live.delegationCreated(created("l-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    const second = h.live.delegationCreated(created("l-2", "상태"), { callEpoch: 1, bodySession: "sess" });
+    const [firstResult, secondResult] = await Promise.all([guarded(first), guarded(second)]);
+    assert.equal(firstResult.disposition, "guard_refused");
+    assert.equal(firstResult.code, "BACKING_ITEM_MISSING");
+    assert.equal(secondResult.disposition, "closed");
+    assert.equal(h.prompts().length, 0);
+    assert.equal(h.statuses.filter((status) => status.disposition === "guard_refused").length, 1, "settled exactly once");
+    assert.equal(h.appended.length, capture.framesAtRefusal, "zero append after onGuardRefused starts");
+  });
+
+  it("(n) settleUnsafe refuses the waiting job and closes the rest", { timeout: 15_000 }, async (t) => {
+    let guardCalled = false;
+    const h = await harness(t, {
+      settlementProbe: () => ({ unsettledTurn: true }),
+      beforeBodyWrite: () => { guardCalled = true; },
+    });
+    const first = h.live.delegationCreated(created("n-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    const second = h.live.delegationCreated(created("n-2", "상태"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => guardCalled);
+    const framesAtClose = h.appended.length;
+    await h.live.snapshot().settleUnsafe({ code: "TURN_UNSAFE", reason: "unsafe_event" });
+    const [firstResult, secondResult] = await Promise.all([guarded(first), guarded(second)]);
+    assert.equal(firstResult.disposition, "guard_refused");
+    assert.equal(firstResult.code, "TURN_UNSAFE");
+    assert.equal(secondResult.disposition, "closed");
+    assert.equal(h.prompts().length, 0);
+    assert.equal(h.appended.length, framesAtClose, "zero append after close starts");
+    assert.equal(h.statuses.filter((status) => status.disposition === "guard_refused").length, 1);
+  });
+
+  it("(n2) a close in the same tick as the guard resolution writes no prompt", { timeout: 10_000 }, async (t) => {
+    let release;
+    const h = await harness(t, { beforeBodyWrite: () => new Promise((resolve) => { release = resolve; }) });
+    const pending = h.live.delegationCreated(created("n2-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => release !== undefined);
+    assert.equal(h.prompts().length, 0);
+    release();
+    h.live.close();
+    const result = await guarded(pending);
+    assert.equal(result.disposition, "closed");
+    assert.equal(h.prompts().length, 0);
+  });
+
+  it("(n3) writes only after a valid settlement and refuses an unsettled turn at the deadline", { timeout: 20_000 }, async (t) => {
+    let unsettled = true;
+    let guardCalls = 0;
+    const h = await harness(t, {
+      settlementProbe: () => ({ unsettledTurn: unsettled }),
+      beforeBodyWrite: () => { guardCalls += 1; },
+      completionAtMs: 1_000,
+    });
+    const pending = h.live.delegationCreated(created("n3-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => guardCalls === 1);
+    h.clock.advance(5_000);
+    await tick();
+    assert.equal(h.prompts().length, 0, "no write while a turn is unsettled");
+    unsettled = false;
+    h.wakeState({});
+    await until(() => h.prompts().length === 1);
+    h.clock.advance(1_000);
+    assert.equal((await pending).disposition, "delivered");
+    unsettled = true;
+    const refused = h.live.delegationCreated(created("n3-2", "상태"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => guardCalls === 2);
+    h.clock.advance(HANDOFF_LIMITS.bodyWaitDeadlineMs);
+    const result = await refused;
+    assert.equal(result.disposition, "guard_refused");
+    assert.equal(h.prompts().length, 1, "zero prompt for the unsettled turn");
+  });
+
+  it("(o) reports connect_failed once and keeps the call live for the next request", { timeout: 15_000 }, async (t) => {
+    let attempts = 0;
+    const h = await harness(t, {
+      connectFactory: (fake) => async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          const error = new Error("no socket");
+          error.code = "ENOENT";
+          throw error;
+        }
+        const socket = await connectPlain(fake.path);
+        return { client: createClient(socket, { timeoutMs: 2_000 }), socket, generation: Symbol("body-generation-1"), close: () => socket.destroy() };
+      },
+    });
+    const first = await h.live.delegationCreated(created("o-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(first.disposition, "connect_failed");
+    assert.equal(first.speech_delivered, true);
+    assert.equal(h.texts().filter((text) => text.startsWith("본체에 연결하지 못했어")).length, 1);
+    const second = h.live.delegationCreated(created("o-2", "상태"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    h.clock.advance(1_000);
+    assert.equal((await second).disposition, "delivered");
+    assert.equal(h.prompts().length, 1);
+    assert.equal(h.live.snapshot().queueDepth, 0, "the handoff is still live");
+  });
+
+  it("(p) an empty alias adds no receipt and the explicit request runs once", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    h.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    const empty = h.live.delegationCreated(created("p-empty", ""), { callEpoch: 1, bodySession: "sess" });
+    const explicit = h.live.delegationCreated(created("p-explicit", "빌드해"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    assert.match(h.prompts()[0].message, /빌드해/u);
+    h.clock.advance(1_000);
+    const [alias, original] = await Promise.all([empty, explicit]);
+    assert.equal(alias.disposition, "duplicate_ignored");
+    assert.equal(alias.aliasedTo, "p-explicit");
+    assert.equal(alias.speech_delivered, false);
+    assert.equal(original.disposition, "delivered");
+    assert.equal(h.prompts().length, 1);
+    assert.equal(h.texts().filter((text) => text === "알겠어, 맡아둘게.").length, 1, "original ack once, alias ack zero");
+    assert.equal(h.texts().filter((text) => text.startsWith("끝났어.")).length, 1);
+    assert.equal(statusesFor(h, "p-empty").includes("ask_again"), false);
+  });
+
+  it("(q) an unanswered prompt with a failing read-back settles outcome_unknown without a resend", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { requestTimeoutMs: 40, promptPlan: (count) => (count === 1 ? "silent" : "normal") });
+    h.flags.entriesFail = true;
+    const first = await h.live.delegationCreated(created("q-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(first.disposition, "outcome_unknown");
+    assert.equal(first.speech_delivered, true);
+    assert.equal(h.texts().filter((text) => text.startsWith("본체가 작업을 끝냈는지")).length, 1);
+    assert.equal(h.prompts().length, 1);
+    h.flags.entriesFail = false;
+    const second = h.live.delegationCreated(created("q-2", "상태"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 2);
+    h.clock.advance(1_000);
+    assert.equal((await second).disposition, "delivered");
+    assert.equal(h.prompts().length, 2);
+  });
+
+  it("(q2) reconciles a queued job's lost write without a running announcement", { timeout: 20_000 }, async (t) => {
+    const h = await harness(t, {
+      requestTimeoutMs: 40,
+      promptPlan: (count) => (count === 2 ? "silent" : "normal"),
+      completionAtMs: 1_000,
+    });
+    const first = h.live.delegationCreated(created("q2-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    const second = h.live.delegationCreated(created("q2-2", "상태"), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(1_000);
+    await until(() => h.prompts().length === 2);
+    const secondResult = await second;
+    assert.equal(secondResult.disposition, "delivered");
+    assert.equal((await first).disposition, "delivered");
+    assert.deepEqual(statusesFor(h, "q2-2"), ["queued", "delivered"], "a reconciled write never announces running");
+    assert.equal(framesFor(h, "q2-2").filter((text) => text.startsWith("끝났어.")).length, 1);
+    assert.equal(framesFor(h, "q2-2").filter((text) => text === "이제 시작할게.").length, 0);
+    assert.equal(h.prompts().length, 2);
+  });
+
+  it("(s) a held admission waits for the body state and speaks one held status", { timeout: 20_000 }, async (t) => {
+    const h = await harness(t, { promptPlan: (count) => (count === 1 ? "held" : "normal") });
+    const first = h.live.delegationCreated(created("s-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    await until(() => h.texts().includes("본체가 요청을 보관 중이야. 풀리면 이어서 할게."));
+    assert.equal(h.statuses.filter((status) => status.disposition === "held").length, 1);
+    const second = h.live.delegationCreated(created("s-2", "상태"), { callEpoch: 1, bodySession: "sess" });
+    h.state.isStreaming = true;
+    h.state.turn_epoch += 1;
+    h.publishNow();
+    h.state.isStreaming = false;
+    h.emitCompletion(h.state.turn_epoch);
+    const firstResult = await first;
+    assert.equal(firstResult.disposition, "delivered", "a held admission keeps its single prompt");
+    assert.equal(h.prompts().length, 1);
+    await until(() => h.prompts().length === 2);
+    h.clock.advance(1_000);
+    assert.equal((await second).disposition, "delivered");
+    assert.match(h.prompts()[1].message, /상태/u);
+  });
+
+  it("(u) an explicit body takes only its own fragment after a later transcript", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    h.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    const empty = h.live.delegationCreated(created("u-empty", ""), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(900);
+    h.live.noteOwnerUtterance({ text: "테스트해", callEpoch: 1 });
+    const explicit = h.live.delegationCreated(created("u-explicit", "테스트해"), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(2_000);
+    await until(() => h.prompts().length === 1);
+    assert.match(h.prompts()[0].message, /빌드해/u);
+    assert.doesNotMatch(h.prompts()[0].message, /테스트해/u);
+    h.clock.advance(1_000);
+    await until(() => h.prompts().length === 2);
+    assert.match(h.prompts()[1].message, /테스트해/u);
+    assert.doesNotMatch(h.prompts()[1].message, /빌드해/u);
+    h.clock.advance(1_000);
+    assert.equal((await empty).disposition, "delivered");
+    assert.equal((await explicit).disposition, "delivered");
+  });
+
+  it("(v) two empty delegations take one fragment each, and one empty merges both", { timeout: 25_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    h.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    const first = h.live.delegationCreated(created("v-a", ""), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(900);
+    h.live.noteOwnerUtterance({ text: "테스트해", callEpoch: 1 });
+    const second = h.live.delegationCreated(created("v-b", ""), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(2_000);
+    await until(() => h.prompts().length === 1);
+    assert.match(h.prompts()[0].message, /빌드해/u);
+    h.clock.advance(1_000);
+    await until(() => h.prompts().length === 2);
+    assert.match(h.prompts()[1].message, /테스트해/u);
+    h.clock.advance(1_000);
+    await Promise.all([first, second]);
+    assert.equal(h.texts().filter((text) => text.includes("다시 말해 줘")).length, 0);
+
+    const solo = await harness(t, { completionAtMs: 1_000 });
+    solo.live.noteOwnerUtterance({ text: "빌드해", callEpoch: 1, at: 0 });
+    const single = solo.live.delegationCreated(created("v-solo", ""), { callEpoch: 1, bodySession: "sess" });
+    solo.clock.advance(900);
+    solo.live.noteOwnerUtterance({ text: "테스트해", callEpoch: 1 });
+    solo.clock.advance(2_000);
+    await until(() => solo.prompts().length === 1);
+    assert.match(solo.prompts()[0].message, /빌드해 테스트해/u);
+    solo.clock.advance(1_000);
+    assert.equal((await single).disposition, "delivered");
+  });
+
+  it("(w) excludes the FIFO wait from the body_wait deadline", { timeout: 20_000 }, async (t) => {
+    const h = await harness(t, { completionsForPrompt: (count) => (count === 1 ? [{ atMs: 700_000, publish: true }] : [{ atMs: 1_000, publish: true }]) });
+    const first = h.live.delegationCreated(created("w-a", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => statusesFor(h, "w-a").includes("running"));
+    h.clock.advance(1_000);
+    const second = h.live.delegationCreated(created("w-b", "상태"), { callEpoch: 1, bodySession: "sess" });
+    h.clock.advance(599_000);
+    assert.equal((await first).disposition, "outcome_unknown");
+    await until(() => statusesFor(h, "w-b").includes("body_wait"));
+    assert.equal(h.prompts().length, 1);
+    h.clock.advance(5_000);
+    h.wakeState({ isStreaming: false });
+    await until(() => h.prompts().length === 2);
+    h.clock.advance(1_000);
+    assert.equal((await second).disposition, "delivered");
+    assert.equal(h.texts().filter((text) => text.startsWith("지금 본체가 다른 작업 중이야")).length, 0, "no body_busy after a 5 s wait");
+  });
+
+  it("(z) asks again immediately for an empty request with no utterance while another job runs", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { completions: [{ atMs: 120_000, publish: true }] });
+    const first = h.live.delegationCreated(created("z-a", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    const second = await h.live.delegationCreated(created("z-b", ""), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(second.disposition, "ask_again");
+    assert.equal(second.speech_delivered, true);
+    assert.equal(h.prompts().length, 1, "the empty request releases its slot with no write");
+    h.clock.advance(120_000);
+    assert.equal((await first).disposition, "delivered");
+  });
+
+  it("(x) retries a queue_full append once and reports it delivered", { timeout: 15_000 }, async (t) => {
+    let failures = 1;
+    const h = await harness(t, {
+      connect: () => new Promise(() => {}),
+      appendFault: (count, event) => {
+        if (failures > 0 && event.content[0].text.startsWith("지금은")) {
+          failures -= 1;
+          return { code: "RTC_SEND_FAILED" };
+        }
+      },
+    });
+    for (let index = 0; index < HANDOFF_LIMITS.queue; index += 1) {
+      void h.live.delegationCreated(created(`x-${index}`, `작업 ${index}`), { callEpoch: 1, bodySession: "sess" });
+    }
+    const overflow = await h.live.delegationCreated(created("x-8", "작업"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(overflow.disposition, "queue_full");
+    assert.equal(overflow.speech_delivered, true);
+    assert.deepEqual(framesFor(h, "x-8"), ["지금은 받지 못했어. 하나 끝나면 다시 말해 줘."]);
+    assert.equal(h.prompts().length, 0, "the refusal never resends the body");
+    h.live.close();
+  });
+
+  it("(x2) never retries an uncertain RTC timeout and never counts it delivered", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, {
+      connect: () => new Promise(() => {}),
+      appendFault: (_count, event) => (event.content[0].text.startsWith("지금은") ? { code: "RTC_TIMEOUT" } : undefined),
+    });
+    for (let index = 0; index < HANDOFF_LIMITS.queue; index += 1) {
+      void h.live.delegationCreated(created(`x2-${index}`, `작업 ${index}`), { callEpoch: 1, bodySession: "sess" });
+    }
+    const overflow = await h.live.delegationCreated(created("x2-8", "작업"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(overflow.disposition, "queue_full");
+    assert.equal(overflow.speech_delivered, false);
+    assert.equal(overflow.speechError, "RTC_TIMEOUT");
+    assert.equal(framesFor(h, "x2-8").length, 0, "zero extra append frame after the uncertain timeout");
+    assert.equal(h.prompts().length, 0);
+    h.live.close();
+  });
+
+  it("(y) saturates the per-epoch tombstones and announces a new call", { timeout: 180_000 }, async (t) => {
+    const h = await harness(t, {});
+    const active = h.live.delegationCreated(created("y-active", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    for (let index = 0; index < HANDOFF_LIMITS.tombstones - 1; index += 1) {
+      await h.live.delegationCreated(created(`y-fill-${index}`, ""), { callEpoch: 1, bodySession: "fill" });
+    }
+    const saturated = await h.live.delegationCreated(created("y-new", "새 작업"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(saturated.disposition, "queue_full");
+    assert.equal(saturated.reason, "tombstone_saturated");
+    assert.equal(saturated.speech_delivered, true);
+    assert.deepEqual(framesFor(h, "y-new"), ["이 통화에서는 더 받을 수 없어. 새 통화로 다시 말해 줘."]);
+    assert.equal(h.prompts().length, 1, "the saturated refusal writes nothing");
+    const alias = h.live.delegationCreated(created("y-alias", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await tick();
+    assert.equal(framesFor(h, "y-alias").length, 0, "a bound alias is silent even at saturation");
+    h.clock.advance(1_000);
+    assert.equal((await active).disposition, "delivered");
+    const aliasResult = await alias;
+    assert.equal(aliasResult.disposition, "duplicate_ignored");
+    assert.equal(aliasResult.aliasedTo, "y-active");
+    const again = await h.live.delegationCreated(created("y-alias", "배포"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(again.disposition, "queue_full");
+    assert.equal(again.reason, "tombstone_saturated");
+    assert.equal(framesFor(h, "y-alias").length, 1, "the unrecorded alias is announced once as a new refusal");
+    assert.equal(h.prompts().length, 1, "never evicts an old key and never writes");
+  });
+
+  for (const [name, probe] of [
+    ["throws", () => { throw new Error("probe down"); }],
+    ["returns {}", () => ({})],
+  ]) {
+    it(`(y2) a settlement probe that ${name} blocks the write until the deadline`, { timeout: 15_000 }, async (t) => {
+      let guardCalls = 0;
+      const h = await harness(t, { settlementProbe: probe, beforeBodyWrite: () => { guardCalls += 1; } });
+      const pending = h.live.delegationCreated(created("y2-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+      await until(() => guardCalls === 1);
+      h.clock.advance(HANDOFF_LIMITS.bodyWaitDeadlineMs - 1_000);
+      await tick();
+      assert.equal(h.prompts().length, 0);
+      h.clock.advance(HANDOFF_LIMITS.bodyWaitDeadlineMs);
+      const result = await pending;
+      assert.equal(result.disposition, "guard_refused");
+      assert.equal(result.speech_delivered, false);
+      assert.equal(h.prompts().length, 0);
+    });
+  }
+
+  it("(y3) ends guard_refused with zero wire prompts when no guard hook exists", { timeout: 10_000 }, async (t) => {
+    const h = await harness(t, { noGuard: true });
+    const result = await h.live.delegationCreated(created("y3-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(result.disposition, "guard_refused");
+    assert.equal(result.code, "HANDOFF_NO_GUARD_PATH");
+    assert.equal(result.speech_delivered, false);
+    assert.equal(h.prompts().length, 0);
+    assert.deepEqual(statusesFor(h, "y3-1"), ["accepted", "guard_refused"]);
+  });
+
+  it("(y4) re-sending a terminal ID is a silent duplicate_ignored", { timeout: 10_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    const first = h.live.delegationCreated(created("y4-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    h.clock.advance(1_000);
+    assert.equal((await first).disposition, "delivered");
+    const framesBefore = h.appended.length;
+    const again = await h.live.delegationCreated(created("y4-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    assert.equal(again.disposition, "duplicate_ignored");
+    assert.equal(again.reusedTerminal, true);
+    assert.equal(again.speech_delivered, false);
+    assert.equal(h.appended.length, framesBefore, "zero append");
+    assert.equal(h.prompts().length, 1, "zero prompt");
+  });
+});
+
 describe("live handoff teardown", () => {
-  it("settles an empty-content binding closed inside the 750 ms window", { timeout: 10_000 }, async (t) => {
+  it("settles an empty-content binding closed inside the merge window", { timeout: 10_000 }, async (t) => {
     const h = await harness(t);
     h.live.noteOwnerUtterance({ text: "배포", callEpoch: 1 });
     const pending = h.live.delegationCreated(created("close-bind", ""), { callEpoch: 1, bodySession: "sess" });
@@ -475,11 +1324,11 @@ describe("live handoff teardown", () => {
 
   it("settles a cap-bounded binding sleep closed", { timeout: 10_000 }, async (t) => {
     const h = await harness(t);
-    h.live.noteOwnerUtterance({ text: "배포", callEpoch: 1 });
+    h.live.noteOwnerUtterance({ text: "배포", callEpoch: 1, at: 0 });
     const pending = h.live.delegationCreated(created("close-cap", ""), { callEpoch: 1, bodySession: "sess" });
     await tick();
-    h.clock.advance(HANDOFF_LIMITS.utteranceSettleMs);
-    h.live.noteOwnerUtterance({ text: "부분", callEpoch: 1, at: 2_900 });
+    h.clock.advance(1_500);
+    h.live.noteOwnerUtterance({ text: "부분", callEpoch: 1 });
     await tick();
     h.clock.advance(1_000);
     h.live.close();
@@ -496,7 +1345,7 @@ describe("live handoff teardown", () => {
   });
 
   it("settles a delegation closed during prompt admission instead of rejecting", { timeout: 10_000 }, async (t) => {
-    const h = await harness(t, { unansweredFirstPrompt: true });
+    const h = await harness(t, { promptPlan: () => "silent" });
     const pending = h.live.delegationCreated(created("close-admit", "배포"), { callEpoch: 1, bodySession: "sess" });
     await until(() => h.prompts().length === 1);
     h.live.close();
