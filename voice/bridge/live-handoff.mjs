@@ -17,8 +17,12 @@ import { PREFACE_NEW, PREFACE_REDIRECT, withPreface } from "../src/adapters/body
 import { sanitizeForSpeech } from "../src/adapters/body-mcp/speakable.mjs";
 import { singleSendClient, WriteOutcomeUnknown } from "../src/adapters/body-mcp/single-send.mjs";
 import { evaluateConfirmChannel, isEligibleConfirmation, judgeConfirmation } from "../e2e/confirm-gate.mjs";
+import { REAL_CLOCK, splitSpeakable } from "../src/front/live-status.mjs";
 import * as phrases from "../src/front/phrases.mjs";
 import { extractTurnOutcomeFromEntries } from "./entries.mjs";
+
+// The splitter body lives in src/front/live-status.mjs; keep this import path for the bridge callers.
+export { splitSpeakable };
 
 export const HANDOFF_LIMITS = Object.freeze({
   queue: 8,
@@ -58,47 +62,6 @@ const SAY = Object.freeze({
 });
 
 const REFUSALS = new Set(["turn_conflict", "held_draft", "session_busy"]);
-const REAL_CLOCK = { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (timer) => clearTimeout(timer) };
-
-const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-const graphemeList = (text) => Array.from(GRAPHEMES.segment(text), (part) => part.segment);
-
-/** Split speech at word boundaries, then grapheme clusters, never past `maxBytes` of UTF-8. */
-export function splitSpeakable(text, maxBytes = HANDOFF_LIMITS.speakableBytes) {
-  const source = typeof text === "string" ? text : "";
-  const chunks = [];
-  let current = "";
-  const flush = () => {
-    const value = current.trim();
-    if (value !== "") chunks.push(value);
-    current = "";
-  };
-  for (const token of source.match(/\S+\s*/gu) ?? []) {
-    if (Buffer.byteLength(current + token, "utf8") <= maxBytes) {
-      current += token;
-      continue;
-    }
-    flush();
-    if (Buffer.byteLength(token, "utf8") <= maxBytes) {
-      current = token;
-      continue;
-    }
-    for (const cluster of graphemeList(token)) {
-      if (Buffer.byteLength(current + cluster, "utf8") > maxBytes) flush();
-      if (Buffer.byteLength(cluster, "utf8") > maxBytes) {
-        // A single cluster above the wire limit cannot stay atomic; the byte ceiling wins here.
-        for (const point of cluster) {
-          if (Buffer.byteLength(current + point, "utf8") > maxBytes) flush();
-          current += point;
-        }
-        continue;
-      }
-      current += cluster;
-    }
-  }
-  flush();
-  return chunks;
-}
 
 function requireDelegation(created, callEpoch, bodySession) {
   if (created?.kind !== "delegation.created" || typeof created.delegationItemId !== "string" || created.delegationItemId === "") {
