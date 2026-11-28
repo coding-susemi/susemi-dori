@@ -599,6 +599,15 @@ export class BackingTurnGuard {
     return typeof turn?.id === "string" && turn.id.trim().length > 0;
   }
 
+  _missingItemsError(turnId, status, verb) {
+    return new LiveError("LIVE_UNSAFE", `backing turn ${turnId} ${verb} without an items array; its execution count is unproven`, {
+      threadId: this.threadId,
+      turnId,
+      status,
+      items: null,
+    });
+  }
+
   _onStarted(turn) {
     if (!this._validTurnId(turn)) {
       this._violate(new LiveError("LIVE_UNSAFE", "backing turn started without a turn id"));
@@ -633,19 +642,62 @@ export class BackingTurnGuard {
       this._violate(new LiveError("LIVE_UNSAFE", "backing turn completed without a turn id"));
       return;
     }
+    const status = typeof turn.status === "string" ? turn.status : "unknown";
+    const itemsAreArray = Array.isArray(turn.items);
     let record = this.turns.get(turn.id);
     if (!record) {
       record = { id: turn.id, settled: false, status: "inProgress", items: 0, timer: null };
       this.turns.set(turn.id, record);
     }
-    if (record.settled) return;
+    if (record.settled) {
+      // A repeated completion is still a settlement claim: audit it, then hold it to the same
+      // proof instead of letting the turn's first completion vouch for the second.
+      this.onEvent("backing-turn-completed", {
+        turnId: turn.id,
+        status,
+        items: itemsAreArray ? turn.items.length : undefined,
+        duplicate: true,
+      });
+      if (!itemsAreArray) {
+        this._violate(this._missingItemsError(turn.id, status, "repeated its completion"));
+        return;
+      }
+      if (status !== "interrupted") {
+        this._violate(new LiveError("LIVE_UNSAFE", `backing turn ${turn.id} repeated its completion as ${status} instead of interrupted`, {
+          threadId: this.threadId,
+          turnId: turn.id,
+          status,
+          items: turn.items.length,
+        }));
+        return;
+      }
+      if (turn.items.length > 0) {
+        this._violate(new LiveError("LIVE_UNSAFE", `backing turn ${turn.id} repeated its completion with ${turn.items.length} item(s)`, {
+          threadId: this.threadId,
+          turnId: turn.id,
+          status,
+          items: turn.items.length,
+        }));
+      }
+      return;
+    }
     record.settled = true;
-    record.status = typeof turn.status === "string" ? turn.status : "unknown";
-    record.items = Array.isArray(turn.items) ? turn.items.length : 0;
+    record.status = status;
+    // Missing items are never zero items: only an observed empty array may claim an execution-free
+    // turn, so an absent or non-array `items` stays unproven and fails closed below.
+    record.items = itemsAreArray ? turn.items.length : null;
     if (record.timer) clearTimeout(record.timer);
     record.timer = null;
     this.pendingStarted.delete(turn.id);
-    this.onEvent("backing-turn-completed", { turnId: turn.id, status: record.status, items: record.items });
+    this.onEvent("backing-turn-completed", {
+      turnId: turn.id,
+      status: record.status,
+      items: itemsAreArray ? record.items : undefined,
+    });
+    if (!itemsAreArray) {
+      this._violate(this._missingItemsError(turn.id, record.status, "completed"));
+      return;
+    }
     if (turn.status !== "interrupted") {
       this._violate(new LiveError("LIVE_UNSAFE", `backing turn ${turn.id} ended ${String(turn.status)} instead of interrupted`, {
         threadId: this.threadId,
@@ -1089,6 +1141,25 @@ export class CodexAppServer extends EventEmitter {
     if (!this.guard) throw new LiveError("LIVE_UNSAFE", "the backing-turn guard is not armed");
     if (this.unsafeError) throw this.unsafeError;
     return this.guard.confirm(options);
+  }
+
+  /**
+   * Synchronous, side-effect-free view of the backing-turn guard for write gating: it never
+   * confirms, waits, arms a timer, or touches the process. `unsettled` stays true until a real
+   * interrupted settlement with an observed empty items array has been seen and every known turn
+   * and pending start is drained; an unarmed guard is reported as unsafe and unsettled.
+   */
+  backingGuardState() {
+    const guard = this.guard;
+    if (!guard) return { armed: false, unsafe: true, unsettled: true };
+    const settledProof = Boolean(guard.everSettled) && guard.lastSettlement != null;
+    return {
+      armed: true,
+      unsafe: Boolean(this.unsafeError) || (guard.violation ?? null) !== null,
+      unsettled: !settledProof
+        || [...guard.turns.values()].some((turn) => !turn.settled)
+        || guard.pendingStarted.size > 0,
+    };
   }
 
   async close() {

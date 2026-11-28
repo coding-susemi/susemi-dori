@@ -15,6 +15,7 @@ import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BackingTurnGuard, CodexAppServer, LiveOpenGate } from "../src/adapters/codex-live/app-server.mjs";
 import { LiveError, classifyRealtimeDiagnostic } from "../src/adapters/codex-live/errors.mjs";
+import { describeCallEvent } from "../src/cli/codex-discord.mjs";
 
 const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const FAKE = join(VOICE_ROOT, "test", "support", "fake-codex-app-server.mjs");
@@ -700,6 +701,122 @@ describe("backing-thread execution guard", () => {
     assert.equal(guard.lastSettlement, null, "a dirty interrupted turn must not become the proof");
   });
 
+  it("never reads a missing or non-array items field as zero executed items", { timeout: 20_000 }, async () => {
+    const turnShapes = [
+      { label: "missing items", turn: { id: "turn-1", status: "interrupted" } },
+      { label: "null items", turn: { id: "turn-1", status: "interrupted", items: null } },
+      { label: "string items", turn: { id: "turn-1", status: "interrupted", items: "0" } },
+      { label: "numeric items", turn: { id: "turn-1", status: "interrupted", items: 0 } },
+      { label: "object items", turn: { id: "turn-1", status: "interrupted", items: { length: 0 } } },
+    ];
+    for (const shape of turnShapes) {
+      const guard = new BackingTurnGuard({ settlementTimeoutMs: 2_000, interrupt: () => {}, onViolation: () => {} });
+      guard.arm("thread-1");
+      guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-1" } });
+      const pending = guard.confirm();
+      guard.handle("turn/completed", { threadId: "thread-1", turn: shape.turn });
+      await assert.rejects(pending, (error) => error?.code === "LIVE_UNSAFE", shape.label);
+      assert.equal(guard.lastSettlement, null, `${shape.label} must not become the proof`);
+      assert.equal(guard.everSettled, false, shape.label);
+      assert.equal(guard.turns.get("turn-1").items, null, shape.label);
+    }
+  });
+
+  it("refuses a settlement for a completion that arrived before the guard could confirm", { timeout: 20_000 }, async () => {
+    const guard = new BackingTurnGuard({ settlementTimeoutMs: 2_000, interrupt: () => {}, onViolation: () => {} });
+    guard.arm("thread-1");
+    guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted" } });
+    await assert.rejects(guard.confirm(), (error) => error?.code === "LIVE_UNSAFE");
+    assert.equal(guard.lastSettlement, null);
+  });
+
+  it("rejects an interrupted settlement whose items array is not empty, even for a no-op item", { timeout: 20_000 }, async () => {
+    const guard = new BackingTurnGuard({ settlementTimeoutMs: 2_000, interrupt: () => {}, onViolation: () => {} });
+    guard.arm("thread-1");
+    guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-1" } });
+    const pending = guard.confirm();
+    guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted", items: [{}] } });
+    await assert.rejects(pending, (error) => error?.code === "LIVE_UNSAFE");
+    assert.equal(guard.lastSettlement, null);
+    assert.equal(guard.violation?.code, "LIVE_UNSAFE");
+  });
+
+  it("audits a duplicate completion and refuses the settlement it would have reused", { timeout: 20_000 }, async () => {
+    const events = [];
+    const guard = new BackingTurnGuard({
+      settlementTimeoutMs: 2_000,
+      interrupt: () => {},
+      onViolation: () => {},
+      onEvent: (event, payload) => events.push({ event, payload }),
+    });
+    guard.arm("thread-1");
+    guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-1" } });
+    const pending = guard.confirm();
+    guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted", items: [] } });
+    const settlement = await pending;
+    assert.equal(settlement.items, 0);
+    const before = events.length;
+    guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted" } });
+    assert.equal(events.length, before + 1, "the duplicate completion must still emit its audit event");
+    assert.equal(events.at(-1).event, "backing-turn-completed");
+    assert.equal(events.at(-1).payload.duplicate, true);
+    assert.equal(events.at(-1).payload.items, undefined, "a missing items field must never be rendered as 0");
+    assert.equal(guard.violation?.code, "LIVE_UNSAFE");
+    await assert.rejects(guard.confirm(), (error) => error?.code === "LIVE_UNSAFE");
+    assert.equal(guard.lastSettlement.items, 0, "the earlier proof is not rewritten by the duplicate");
+  });
+
+  it("accepts a duplicate completion that repeats the same execution-free settlement", { timeout: 20_000 }, async () => {
+    const events = [];
+    const guard = new BackingTurnGuard({
+      settlementTimeoutMs: 2_000,
+      interrupt: () => {},
+      onViolation: () => {},
+      onEvent: (event, payload) => events.push({ event, payload }),
+    });
+    guard.arm("thread-1");
+    guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-1" } });
+    const pending = guard.confirm();
+    guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted", items: [] } });
+    assert.equal((await pending).items, 0);
+    const before = events.length;
+    guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted", items: [] } });
+    assert.equal(events.length, before + 1);
+    assert.equal(events.at(-1).payload.items, 0);
+    assert.equal(guard.violation, null, "a repeated clean settlement must not poison the guard");
+    const reused = await guard.confirm();
+    assert.equal(reused.reused, true);
+    assert.equal(reused.items, 0);
+  });
+
+  it("refuses confirmBackingGuard when the first completion omits items", { timeout: 20_000 }, async () => {
+    const context = await bootThread({}, { settlementMs: 5_000 });
+    context.app.guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-1" } });
+    context.app.guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted" } });
+    await expectLiveError(context.app.confirmBackingGuard(), "LIVE_UNSAFE");
+    const state = context.app.backingGuardState();
+    assert.equal(state.armed, true);
+    assert.equal(state.unsafe, true);
+    assert.equal(state.unsettled, true);
+  });
+
+  it("renders a missing-items duplicate as backing-turn completed ... items=? and fails closed", { timeout: 20_000 }, async () => {
+    const context = await bootThread({}, { settlementMs: 5_000 });
+    const completed = [];
+    context.app.on("backing-turn-completed", (payload) => completed.push(payload));
+    context.app.guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-1" } });
+    context.app.guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted", items: [] } });
+    assert.equal((await context.app.confirmBackingGuard()).items, 0);
+    context.app.guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted" } });
+    assert.equal(completed.length, 2, "the duplicate completion must still reach the audit log");
+    assert.match(
+      describeCallEvent("backing-turn-completed", completed[1]),
+      /^backing-turn completed id=sha256:[0-9a-f]+ status=interrupted items=\?$/u,
+    );
+    await expectLiveError(context.app.confirmBackingGuard(), "LIVE_UNSAFE");
+    assert.equal(context.app.backingGuardState().unsafe, true);
+  });
+
   it("waits for a backing turn that starts while a delegation is waiting", { timeout: 20_000 }, async () => {
     const guard = new BackingTurnGuard({ settlementTimeoutMs: 2_000, interrupt: () => {}, onViolation: () => {} });
     guard.arm("thread-1");
@@ -843,6 +960,48 @@ describe("backing-thread execution guard", () => {
     });
     await openRealtime(context.app);
     await expectLiveError(context.app.confirmBackingGuard(), "LIVE_UNAVAILABLE");
+  });
+});
+
+describe("backing guard state", () => {
+  it("reports armed/unsafe/unsettled synchronously without touching the process", { timeout: 20_000 }, async () => {
+    const fixture = harness();
+    const app = newApp(fixture);
+    assert.deepEqual(app.backingGuardState(), { armed: false, unsafe: true, unsettled: true });
+
+    await app.start();
+    assert.deepEqual(app.backingGuardState(), { armed: true, unsafe: false, unsettled: true });
+
+    // Drive the transitions on a guard with an inert interrupt so the state read is the only
+    // thing under test and no fake-app-server turn can settle behind the assertion.
+    app.guard = new BackingTurnGuard({ settlementTimeoutMs: 10_000, interrupt: () => {}, onViolation: () => {} });
+    app.guard.arm("thread-1");
+    assert.deepEqual(app.backingGuardState(), { armed: true, unsafe: false, unsettled: true });
+
+    let requests = 0;
+    let writes = 0;
+    const request = app.request.bind(app);
+    const write = app._write.bind(app);
+    app.request = (...args) => { requests += 1; return request(...args); };
+    app._write = (...args) => { writes += 1; return write(...args); };
+
+    app.guard.handle("turn/started", { threadId: "thread-1", turn: { id: "turn-1" } });
+    const during = app.backingGuardState();
+    assert.deepEqual(during, { armed: true, unsafe: false, unsettled: true });
+    assert.equal(typeof during.then, "undefined", "the state read must be synchronous");
+    assert.deepEqual(Object.keys(during).sort(), ["armed", "unsafe", "unsettled"]);
+    assert.equal(app.backingGuardState().unsettled, true);
+    assert.equal(requests, 0, "a state read must not issue a request");
+    assert.equal(writes, 0, "a state read must not write to the socket");
+
+    app.guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted", items: [] } });
+    assert.deepEqual(app.backingGuardState(), { armed: true, unsafe: false, unsettled: false });
+
+    app.guard.handle("turn/completed", { threadId: "thread-1", turn: { id: "turn-2", status: "completed", items: [] } });
+    assert.equal(app.backingGuardState().armed, true);
+    assert.equal(app.backingGuardState().unsafe, true);
+    assert.equal(requests, 0);
+    assert.equal(writes, 0);
   });
 });
 
