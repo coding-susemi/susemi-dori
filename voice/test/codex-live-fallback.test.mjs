@@ -170,11 +170,11 @@ function fakeAppServer(order, closeMode, startRealtimeImpl) {
 }
 
 function fakeHandoff(order) {
-  const calls = { options: null, created: [], close: 0, bargeIn: 0, cancel: 0 };
+  const calls = { options: null, created: [], close: 0, bargeIn: 0, cancel: 0, settleUnsafe: 0, settleUnsafeArgs: null };
   const held = new Map();
   const factory = (options) => {
     calls.options = options;
-    return {
+    const api = {
       delegationCreated(created, context) {
         calls.created.push({ created, context });
         if (created.delegationItemId === "d-held") {
@@ -199,6 +199,30 @@ function fakeHandoff(order) {
         calls.cancel += 1;
         return { disposition: "cancel_refused" };
       },
+      async settleUnsafe({ code = "HANDOFF_UNSAFE", reason } = {}) {
+        calls.settleUnsafe += 1;
+        calls.settleUnsafeArgs = { code, ...(reason === undefined ? {} : { reason }) };
+        order.push("handoff.settleUnsafe");
+        for (const [id, entry] of held) {
+          entry.resolveHeld({
+            disposition: "closed",
+            code,
+            ...(reason === undefined ? {} : { reason }),
+            callEpoch: entry.context.callEpoch,
+            delegationItemId: id,
+          });
+        }
+        held.clear();
+      },
+      snapshot() {
+        return {
+          queueDepth: 0,
+          activeJob: null,
+          statuses: {},
+          lastStatus: null,
+          settleUnsafe: (input) => api.settleUnsafe(input),
+        };
+      },
       close() {
         calls.close += 1;
         order.push("handoff.close");
@@ -212,6 +236,7 @@ function fakeHandoff(order) {
         held.clear();
       },
     };
+    return api;
   };
   return { factory, calls };
 }
@@ -547,14 +572,26 @@ describe("no-fallback guards", () => {
   it("closes immediately on LIVE_UNSAFE with no local fallback", async () => {
     const h = harness();
     await startLive(h);
+    const settled = onceEvent(h.call, "delegation-result", (result) => result.disposition === "closed");
+    h.rtc.emit("event", { kind: "delegation.created", delegationItemId: "d-held", text: "오래 걸리는 작업" });
+    await new Promise(setImmediate);
+    assert.equal(h.handoff.calls.created.length, 1);
     const closed = h.call.waitForState("CLOSED");
     h.app.emit("unsafe", { code: "LIVE_UNSAFE", message: "backing thread requested commandExecution" });
     const summary = await closed;
+    const closedResult = await settled;
     assert.equal(summary.code, "LIVE_UNSAFE");
     assert.equal(summary.state, "CLOSED");
     assert.equal(h.calls.stack, 0);
     assert.equal(h.calls.run, 0);
     assert.equal(h.duplex.calls.detach, 0);
+    assert.equal(h.handoff.calls.settleUnsafe, 1, "the unsafe handler skipped settleUnsafe");
+    assert.deepEqual(h.handoff.calls.settleUnsafeArgs, { code: "LIVE_UNSAFE", reason: "backing thread requested commandExecution" });
+    assert.ok(
+      h.order.indexOf("handoff.settleUnsafe") < h.order.indexOf("handoff.close"),
+      "handoff.close ran before settleUnsafe",
+    );
+    assert.equal(closedResult.disposition, "closed");
   });
 
   it("closes immediately when a third party occupies the voice room", async () => {

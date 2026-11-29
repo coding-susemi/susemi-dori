@@ -46,6 +46,8 @@ export const FALLBACK_TRIGGER_CODES = Object.freeze(["LIVE_SIN_QUOTA", "LIVE_UNA
 /** Privacy, DAVE, and backing-thread safety faults end the call; they never fall back. */
 export const TERMINAL_FAULT_CODES = Object.freeze(["LIVE_UNSAFE", "PRIVACY_GATE_VIOLATION", "DAVE_DECRYPT_BLOCKED"]);
 export const BARGE_IN_RMS = 0.04;
+/** Terminal call-side delegation records kept for duplicate suppression; tombstones live in the handoff. */
+const DELEGATED_TERMINAL_LIMIT = 128;
 const DEFAULT_CLOSE_TIMEOUT_MS = 8_000;
 export const DEFAULT_READY_TIMEOUT_MS = 45_000;
 const LOCAL_USAGE_UNKNOWN = null;
@@ -184,6 +186,14 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   const speakNotice = optionalFunction(adapters.speakNotice, "adapters.speakNotice");
   const localIo = adapters.localIo ?? null;
   if (localIo !== null && typeof localIo !== "object") throw new CallError("CALL_BAD_CONFIG", "adapters.localIo must be an object");
+  // One clock for utterance timestamps and every handoff timer; tests inject a fake clock.
+  const clock = adapters.clock ?? { now: Date.now, setTimeout, clearTimeout };
+  if (clock === null || typeof clock !== "object"
+    || typeof clock.now !== "function"
+    || typeof clock.setTimeout !== "function"
+    || typeof clock.clearTimeout !== "function") {
+    throw new CallError("CALL_BAD_CONFIG", "adapters.clock must expose now(), setTimeout(), and clearTimeout()");
+  }
 
   const line = typeof log?.line === "function" ? (message) => log.line(message) : () => {};
   const fail = typeof log?.fail === "function" ? (message) => log.fail(message) : () => {};
@@ -265,6 +275,10 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     delegations: 0,
     deliveries: 0,
     duplicatesIgnored: 0,
+    aliases: 0,
+    queueRejections: 0,
+    completions: 0,
+    statuses: {},
     bargeIns: 0,
     resubmissions: 0,
     localModelLoads: 0,
@@ -307,6 +321,9 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   let localRunCount = 0;
   let localEngine = null;
   let backingSettlementTurnId = null;
+  /** Serial lane for the per-job backing proof; two sessions never confirm concurrently. */
+  let guardLane = Promise.resolve();
+  let unsafeSettlePromise = null;
 
   function on(emitter, event, handler) {
     if (typeof emitter?.on !== "function") return;
@@ -339,6 +356,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   }
 
   function snapshot() {
+    const liveQueue = handoffQueue();
     return {
       state,
       code: lastError?.code ?? null,
@@ -355,8 +373,11 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         realtimeSessionId: realtimeInfo?.realtimeSessionId ?? null,
       },
       playback: { gen: playbackGen, active: playbackActive, activeGen },
+      queueDepth: liveQueue.queueDepth,
+      activeJob: liveQueue.activeJob,
       stats: {
         ...stats,
+        statuses: { ...stats.statuses },
         submittedClientMessageIds: [...submittedClientMessageIds],
       },
       delegated: [...delegated.entries()].map(([key, record]) => ({
@@ -448,7 +469,16 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     });
     on(instance, "unsafe", (error) => {
       if (state !== "LIVE" && state !== "LIVE_STARTING") return;
-      void closeObserved({ code: codeOf(error), reason: messageOf(error), terminal: true });
+      const code = codeOf(error);
+      // A broker fault may arrive as a LiveError or a plain `{code, message}` payload.
+      const reason = typeof error?.message === "string" && error.message !== "" ? error.message : messageOf(error);
+      // Stop new writes first, settle the handoff (guard_wait -> guard_refused, rest -> closed),
+      // and only then let closeInternal run handoff.close().
+      void settleHandoffUnsafe(code, reason)
+        .then(() => closeInternal({ code, reason, terminal: true }))
+        .catch((failure) => {
+          void closeObserved({ code: codeOf(failure), reason: messageOf(failure), terminal: true });
+        });
     });
     on(instance, "exit", (payload) => {
       // During LIVE_STARTING the pending startRealtime promise carries the typed failure; an
@@ -487,20 +517,22 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
 
   function handleOwnerFrames(frames) {
     if (state !== "LIVE" || closing) return;
+    // The owner's Discord audio is the Realtime model's only input; forward every frame in the
+    // batch even after the first one starts the cut. One cut and one audit call per batch.
+    let cutStarted = false;
     for (const frame of Array.isArray(frames) ? frames : [frames]) {
       if (!(frame?.pcm instanceof Uint8Array) || frame.pcm.byteLength !== FRAME_BYTES) continue;
-      // The owner's Discord audio is the Realtime model's only input; forward every frame.
       try {
         rtc?.sendAudio?.(frame.pcm);
       } catch (error) { // no-excuse-ok: catch - a closed lane is reported, not fatal to the call.
         events.emit("audio-send-error", { code: codeOf(error), message: messageOf(error) });
         continue;
       }
-      if (playbackActive && activeGen !== null && rms(frame) > BARGE_IN_RMS) {
+      if (!cutStarted && playbackActive && activeGen !== null && rms(frame) > BARGE_IN_RMS) {
+        cutStarted = true;
         void bargeIn({ gen: activeGen }).catch((error) => {
           events.emit("barge-in-error", { code: codeOf(error), message: messageOf(error) });
         });
-        return;
       }
     }
   }
@@ -538,7 +570,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         acceptOutbound = false;
         break;
       case "input_transcript.added":
-        handoff?.noteOwnerUtterance?.({ text: String(event.text ?? ""), callEpoch: liveEpoch, at: Date.now() });
+        handoff?.noteOwnerUtterance?.({ text: String(event.text ?? ""), callEpoch: liveEpoch, at: clock.now() });
         events.emit("owner-transcript", { text: String(event.text ?? "") });
         break;
       case "output_transcript.added":
@@ -548,6 +580,146 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         events.emit("rtc-event", event);
         break;
     }
+  }
+
+  /**
+   * Read the broker's synchronous backing state. Only an armed, non-unsafe, fully settled proof
+   * may release a body write; a missing/throwing/malformed view is conservatively unsettled.
+   */
+  function probeBackingSettlement(server) {
+    try {
+      const view = server?.backingGuardState?.();
+      if (view === null || typeof view !== "object") return { unsettledTurn: true };
+      if (view.armed !== true || view.unsafe !== false || view.unsettled !== false) return { unsettledTurn: true };
+      return { unsettledTurn: false };
+    } catch {
+      return { unsettledTurn: true };
+    }
+  }
+
+  /**
+   * One job's body-write proof: the broker's backing settlement, serialized on one lane so two
+   * sessions can never confirm the same settlement at once. A throw here is the typed guard
+   * refusal the handoff settles as guard_refused before it calls onGuardRefused.
+   */
+  async function confirmSettlementForWrite() {
+    if (state !== "LIVE" || closing) {
+      throw new CallError("CALL_STATE", "the call is not LIVE for a body write", { state });
+    }
+    if (typeof appServer?.confirmBackingGuard !== "function") {
+      // Fail closed: a broker-shaped app-server without the settlement method cannot prove the
+      // backing thread is execution-free. Never skip the gate; zero handoff/body writes.
+      stats.backingGuardFailClosed += 1;
+      throw new CallError("LIVE_UNSAFE", "the app-server does not expose confirmBackingGuard; the backing settlement is unproven");
+    }
+    let settlement;
+    try {
+      settlement = await appServer.confirmBackingGuard();
+    } catch (error) { // no-excuse-ok: catch - an unproven backing settle must stop the body write.
+      stats.backingGuardRefusals += 1;
+      throw new CallError(codeOf(error), messageOf(error), {}, error);
+    }
+    const isFreshInterrupted = settlement?.status === "interrupted"
+      && Number.isInteger(settlement?.items)
+      && settlement.items === 0
+      && typeof settlement?.turnId === "string"
+      && settlement.turnId !== "";
+    if (!isFreshInterrupted) {
+      stats.backingGuardRefusals += 1;
+      throw new CallError("LIVE_UNSAFE", "backing settlement is not an interrupted turn with zero execution items");
+    }
+    if (backingSettlementTurnId !== null && settlement.turnId === backingSettlementTurnId) {
+      if (settlement.reused === true) {
+        // No new backing turn started, so the broker returns its last interrupted settlement.
+        // Reusing it is safe (no tools ran, nothing new was executed).
+        stats.backingSettlementReuses += 1;
+      } else {
+        // The same settlement reported as fresh twice can never prove a new write.
+        stats.backingGuardRefusals += 1;
+        throw new CallError("LIVE_UNSAFE", `backing settlement ${settlement.turnId} was already used for a body write`);
+      }
+    } else {
+      backingSettlementTurnId = settlement.turnId;
+      stats.backingSettlements += 1;
+    }
+    // Re-check in the same tick the lane hands control back: a close, an unsafe settlement, or a
+    // fresh unsettled turn may have moved the call while confirmBackingGuard was awaited.
+    if (state !== "LIVE" || closing) {
+      throw new CallError("CALL_STATE", "the call changed state before the body write", { state });
+    }
+    return true;
+  }
+
+  /** The handoff's per-job body-write hook; it must never call closeInternal itself. */
+  function beforeBodyWrite() {
+    if (state !== "LIVE" || closing) {
+      throw new CallError("CALL_STATE", "the call is not LIVE for a body write", { state });
+    }
+    const run = guardLane.then(() => confirmSettlementForWrite());
+    guardLane = run.then(() => {}, () => {});
+    return run;
+  }
+
+  /**
+   * An unsafe backing turn: close the write gate immediately, settle the handoff exactly once
+   * (guard_wait -> guard_refused, the rest -> closed), and only then run closeInternal.
+   */
+  function settleHandoffUnsafe(code, reason) {
+    closing = true;
+    if (unsafeSettlePromise !== null) return unsafeSettlePromise;
+    unsafeSettlePromise = (async () => {
+      let view = null;
+      try {
+        view = handoff?.snapshot?.() ?? null;
+      } catch (error) { // no-excuse-ok: catch - a broken snapshot must not skip the close.
+        events.emit("settle-unsafe-error", { code: codeOf(error), message: messageOf(error) });
+      }
+      if (typeof view?.settleUnsafe !== "function") return;
+      try {
+        await view.settleUnsafe({ code, reason });
+      } catch (error) { // no-excuse-ok: catch - closeInternal still runs after a failed settle.
+        events.emit("settle-unsafe-error", { code: codeOf(error), message: messageOf(error) });
+      }
+    })();
+    return unsafeSettlePromise;
+  }
+
+  /** Terminal accounting: deliveries means the status speech actually reached the lane. */
+  function accountTerminalResult(result) {
+    const disposition = typeof result?.disposition === "string" ? result.disposition : "unknown";
+    if (disposition === "duplicate_ignored" && typeof result?.aliasedTo === "string") stats.aliases += 1;
+    if (disposition === "queue_full") stats.queueRejections += 1;
+    if (disposition === "delivered" || disposition === "no_speech") stats.completions += 1;
+    if (result?.speech_delivered === true) stats.deliveries += 1;
+  }
+
+  /** Bound the call-side terminal map independently of the handoff's 4,096 tombstones. */
+  function pruneDelegated() {
+    let terminal = 0;
+    for (const record of delegated.values()) if (record.terminal === true) terminal += 1;
+    if (terminal <= DELEGATED_TERMINAL_LIMIT) return;
+    for (const [entryKey, record] of delegated) {
+      if (terminal <= DELEGATED_TERMINAL_LIMIT) return;
+      if (record.terminal === true) {
+        delegated.delete(entryKey);
+        terminal -= 1;
+      }
+    }
+  }
+
+  function handoffQueue() {
+    try {
+      const view = handoff?.snapshot?.();
+      if (view !== null && typeof view === "object") {
+        return {
+          queueDepth: Number.isInteger(view.queueDepth) ? view.queueDepth : 0,
+          activeJob: view.activeJob ?? null,
+        };
+      }
+    } catch (error) { // no-excuse-ok: catch - a diagnostic snapshot must not break the call.
+      events.emit("snapshot-error", { code: codeOf(error), message: messageOf(error) });
+    }
+    return { queueDepth: 0, activeJob: null };
   }
 
   function handleDelegation(created) {
@@ -562,88 +734,45 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       stats.duplicatesIgnored += 1;
       return Promise.resolve({ disposition: "duplicate_ignored", key });
     }
-    // Reserve synchronously, before the backing-guard await, so two copies of one delegation
-    // cannot both pass the gate and write to the body.
-    const record = { key, disposition: "settling", clientMessageId: null, promise: null };
+    // Reserve the id synchronously so two copies of one delegation cannot both reach the
+    // handoff. The backing guard no longer runs here: it is the handoff's per-job
+    // beforeBodyWrite hook, immediately before the only body write.
+    const record = { key, disposition: "settling", clientMessageId: null, promise: null, terminal: false };
     delegated.set(key, record);
     stats.delegations += 1;
-    record.promise = (async () => {
-      // IS-3 body hold: a client-managed delegation may reach live-handoff only after the
-      // broker proves its backing turn settled interrupted with zero execution items. The
-      // broker's guard uses its 2 s settlement budget; a tool item, approval attempt, a
-      // non-interrupted completion, a missing settlement, or LIVE_UNSAFE closes the call
-      // here, before any handoff/body write and with no local fallback.
-      if (typeof appServer?.confirmBackingGuard === "function") {
-        let settlement;
-        try {
-          settlement = await appServer.confirmBackingGuard();
-        } catch (error) { // no-excuse-ok: catch - an unproven backing settle must stop the body write.
-          stats.backingGuardRefusals += 1;
-          const result = { disposition: "guard_refused", code: codeOf(error), message: messageOf(error), callEpoch: liveEpoch };
-          await closeInternal({ code: codeOf(error), reason: messageOf(error), terminal: true });
-          return result;
-        }
-        if (state !== "LIVE" || closing) {
-          return { disposition: "closed", callEpoch: liveEpoch, reason: "call changed state before the body write" };
-        }
-        const isFreshInterrupted = settlement?.status === "interrupted"
-          && Number.isInteger(settlement?.items)
-          && settlement.items === 0
-          && typeof settlement?.turnId === "string"
-          && settlement.turnId !== "";
-        if (!isFreshInterrupted) {
-          stats.backingGuardRefusals += 1;
-          const reason = "backing settlement is not an interrupted turn with zero execution items";
-          const result = { disposition: "guard_refused", code: "LIVE_UNSAFE", message: reason, callEpoch: liveEpoch };
-          await closeInternal({ code: "LIVE_UNSAFE", reason, terminal: true });
-          return result;
-        }
-        if (backingSettlementTurnId !== null && settlement.turnId === backingSettlementTurnId) {
-          if (settlement.reused === true) {
-            // No new backing turn started, so the broker returns its last interrupted
-            // settlement. Reusing it is safe (no tools ran, nothing new was executed); a
-            // follow-up delegation must not end the call.
-            stats.backingSettlementReuses += 1;
-          } else {
-            // The same settlement reported as fresh twice can never prove a new write.
-            stats.backingGuardRefusals += 1;
-            const reason = `backing settlement ${settlement.turnId} was already used for a body write`;
-            const result = { disposition: "guard_refused", code: "LIVE_UNSAFE", message: reason, callEpoch: liveEpoch };
-            await closeInternal({ code: "LIVE_UNSAFE", reason, terminal: true });
-            return result;
-          }
-        } else {
-          backingSettlementTurnId = settlement.turnId;
-          stats.backingSettlements += 1;
-        }
-      } else {
-        // Fail closed: a broker-shaped app-server without the settlement method cannot prove
-        // the backing thread is execution-free. Never skip the gate; close terminal with zero
-        // handoff/body writes and no local fallback.
-        stats.backingGuardFailClosed += 1;
-        const reason = "the app-server does not expose confirmBackingGuard; the backing settlement is unproven";
-        const result = { disposition: "guard_refused", code: "LIVE_UNSAFE", message: reason, callEpoch: liveEpoch };
-        await closeInternal({ code: "LIVE_UNSAFE", reason, terminal: true });
-        return result;
-      }
-      if (state !== "LIVE" || closing) {
-        return { disposition: "closed", callEpoch: liveEpoch, reason: "call changed state before the body write" };
-      }
-      return handoff.delegationCreated(created, { callEpoch: liveEpoch, bodySession: config.bodySession });
-    })()
+    record.promise = (async () => handoff.delegationCreated(created, { callEpoch: liveEpoch, bodySession: config.bodySession }))()
       .then((result) => {
+        record.terminal = true;
         record.disposition = typeof result?.disposition === "string" ? result.disposition : "unknown";
         if (typeof result?.clientMessageId === "string" && result.clientMessageId !== "") {
           record.clientMessageId = result.clientMessageId;
           submittedClientMessageIds.add(result.clientMessageId);
         }
-        if (record.disposition === "delivered") stats.deliveries += 1;
-        events.emit("delegation-result", { ...result, callEpoch: liveEpoch });
+        if (typeof result?.code === "string" && result.code !== "") record.code = result.code;
+        // An alias whose id never entered the handoff tombstone set must stay re-sendable so the
+        // re-receipt reaches the handoff for its tombstone_saturated announcement.
+        if (record.disposition === "duplicate_ignored" && result?.tombstoneRecorded === false) {
+          delegated.delete(key);
+        }
+        // Terminal results resolve only after speech finalization; count the real delivery, not
+        // the body outcome (a body-delivered answer whose RTC append timed out is not delivered).
+        accountTerminalResult(result);
+        pruneDelegated();
+        // A tombstone-deduped terminal re-receipt is not a new outcome: no result log or speech.
+        if (!(record.disposition === "duplicate_ignored" && result?.reusedTerminal === true)) {
+          events.emit("delegation-result", {
+            ...result,
+            ...(typeof result?.speechError === "string" ? { speech_error: result.speechError } : {}),
+            callEpoch: liveEpoch,
+          });
+        }
         return result;
       })
       .catch((error) => {
+        record.terminal = true;
         record.disposition = "error";
         record.code = codeOf(error);
+        pruneDelegated();
         const result = { disposition: "error", code: record.code, message: messageOf(error), callEpoch: liveEpoch };
         events.emit("delegation-result", result);
         return result;
@@ -696,9 +825,27 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     return factory({
       connectBody,
       appendSpeakable: (event) => {
-        if (rtc === null) throw new CallError("CALL_STATE", "appendSpeakable arrived before the rtc lane opened");
+        // The speech sink may still hold a queued status after a close or a state change; only a
+        // live, non-closing lane may append, and the refusal is the sink's typed error.
+        if (rtc === null || state !== "LIVE" || closing) {
+          throw new CallError("CALL_STATE", "appendSpeakable requires an open LIVE lane", { state });
+        }
         return rtc.sendEvent(event);
       },
+      beforeBodyWrite: () => beforeBodyWrite(),
+      onGuardRefused: ({ error }) => {
+        // The handoff already settled the current record guard_refused; this only closes the
+        // call and leaves the queued jobs to handoff.close().
+        const code = typeof error?.code === "string" && error.code !== "" ? error.code : "LIVE_UNSAFE";
+        void closeInternal({ code, reason: messageOf(error), terminal: true });
+      },
+      onStatus: (status) => {
+        const disposition = typeof status?.disposition === "string" ? status.disposition : "unknown";
+        stats.statuses[disposition] = (stats.statuses[disposition] ?? 0) + 1;
+        events.emit("delegation-status", { ...status, callEpoch: liveEpoch });
+      },
+      settlementProbe: () => probeBackingSettlement(appServer),
+      screenAvailable: false,
       ...(adapters.expectedSteerBuild ? { expectedSteerBuild: adapters.expectedSteerBuild } : {}),
       ...(adapters.confirmation ? { confirmation: adapters.confirmation } : {}),
       onNotice: (notice) => {
@@ -710,7 +857,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         }
       },
       onAudit: (row) => events.emit("audit", row),
-      ...(adapters.clock ? { clock: adapters.clock } : {}),
+      clock,
     });
   }
 
@@ -1123,6 +1270,13 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     stopReason = resolvedDetail === null ? { code, reason } : { code, reason, detail: resolvedDetail };
     lastError = resolvedDetail === null ? { code, message: reason } : { code, message: reason, detail: resolvedDetail };
     closePromise = (async () => {
+      // The unsafe path settles the handoff before any teardown; a concurrent close must respect
+      // that order instead of running handoff.close() first.
+      if (unsafeSettlePromise !== null) {
+        try {
+          await unsafeSettlePromise;
+        } catch { /* settleHandoffUnsafe never rejects */ } // no-excuse-ok: catch
+      }
       if (closingGen !== null) {
         try {
           duplex?.stopPlayback?.(closingGen);
