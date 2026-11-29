@@ -1551,6 +1551,35 @@ describe("live handoff async queue", () => {
     assert.equal(h.live.snapshot().retryWaits, 0, "zero retry waits after the job ends, before close");
     assert.equal(probeCalls, 4, "the probe sequence stayed at two settled read pairs");
   });
+
+  it("(n9) refuses when the final probe crosses the 600 s deadline during its own call", { timeout: 10_000 }, async () => {
+    const clock = fakeClock();
+    let probeCalls = 0;
+    let finalProbeStartedAt = null;
+    const h = stubHandoff({
+      clock,
+      settlementProbe: () => {
+        probeCalls += 1;
+        if (probeCalls === 1) return { unsettledTurn: true };
+        if (probeCalls === 2) return { unsettledTurn: false };
+        finalProbeStartedAt = clock.now();
+        clock.advance(1);
+        return { unsettledTurn: false };
+      },
+    });
+    const pending = h.live.delegationCreated(created("n9-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => probeCalls >= 1);
+    assert.equal(h.prompts.length, 0);
+    clock.advance(HANDOFF_LIMITS.bodyWaitDeadlineMs - 1);
+    const result = await guarded(pending);
+    assert.equal(probeCalls, 3);
+    assert.equal(finalProbeStartedAt, HANDOFF_LIMITS.bodyWaitDeadlineMs - 1);
+    assert.equal(clock.now(), HANDOFF_LIMITS.bodyWaitDeadlineMs);
+    assert.deepEqual(h.prompts, [], "a final probe that crosses the deadline must not authorize a write");
+    assert.equal(result.disposition, "guard_refused");
+    assert.equal(result.code, "HANDOFF_GUARD_UNSETTLED");
+    assert.deepEqual(h.terminal("n9-1"), ["guard_refused"], "exactly one terminal status");
+  });
 });
 
 describe("live handoff teardown", () => {

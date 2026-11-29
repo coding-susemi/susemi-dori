@@ -846,6 +846,11 @@ export function createLiveHandoff(options = {}) {
           if (settleExpired(settleStartedAt)) return refusedGuard(record, text, "HANDOFF_GUARD_UNSETTLED");
           continue;
         }
+        // The final synchronous probe may cross the 600 s deadline during its own body; re-check
+        // before setting writeAdmitted or calling admit.
+        if (clock.now() - settleStartedAt >= HANDOFF_LIMITS.bodyWaitDeadlineMs) {
+          return refusedGuard(record, text, "HANDOFF_GUARD_UNSETTLED");
+        }
         record.clientMessageId = clientMessageId;
         record.writeAdmitted = true;
         break;
