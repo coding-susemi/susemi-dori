@@ -1868,3 +1868,108 @@ describe("speakable chunking", () => {
     assert.ok(chunks.every((chunk) => Buffer.byteLength(chunk, "utf8") <= HANDOFF_LIMITS.speakableBytes));
   });
 });
+
+describe("stale call-control guard", () => {
+  it("refuses queued call-hangup requests even when age < staleCallControlMs, while forwarding non-control queries containing '통화 종료'", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    const first = h.live.delegationCreated(created("ctrl-1", "현재 상태 확인해 줘"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    const staleStop1 = h.live.delegationCreated(created("ctrl-2", "알았어, 그만, 전화를 끊자"), { callEpoch: 1, bodySession: "sess" });
+    const staleStop2 = h.live.delegationCreated(created("ctrl-3", "통화 좀 끊어 줘"), { callEpoch: 1, bodySession: "sess" });
+    const staleStop3 = h.live.delegationCreated(created("ctrl-4", "통화를 종료해 주세요"), { callEpoch: 1, bodySession: "sess" });
+    const staleStop4 = h.live.delegationCreated(created("ctrl-5", "이 통화 끊어 줘"), { callEpoch: 1, bodySession: "sess" });
+    const staleStop5 = h.live.delegationCreated(created("ctrl-6", "전화 끊어 줄래?"), { callEpoch: 1, bodySession: "sess" });
+    const logLookup = h.live.delegationCreated(created("ctrl-7", "통화 종료 로그를 찾아 줘"), { callEpoch: 1, bodySession: "sess" });
+
+    h.clock.advance(1_000);
+    assert.equal((await first).disposition, "delivered");
+
+    const stopResult1 = await staleStop1;
+    assert.equal(stopResult1.disposition, "input_refused");
+    assert.equal(stopResult1.staleCallControlRefused, true);
+    assert.deepEqual(framesFor(h, "ctrl-2"), [
+      "지금 하는 거 끝나면 이어서 할게.",
+      "본체가 그 요청을 받지 않았어. 다시 말해 줘",
+    ]);
+
+    const stopResult2 = await staleStop2;
+    assert.equal(stopResult2.disposition, "input_refused");
+    assert.equal(stopResult2.staleCallControlRefused, true);
+
+    const stopResult3 = await staleStop3;
+    assert.equal(stopResult3.disposition, "input_refused");
+    assert.equal(stopResult3.staleCallControlRefused, true);
+
+    const stopResult4 = await staleStop4;
+    assert.equal(stopResult4.disposition, "input_refused");
+    assert.equal(stopResult4.staleCallControlRefused, true);
+
+    const stopResult5 = await staleStop5;
+    assert.equal(stopResult5.disposition, "input_refused");
+    assert.equal(stopResult5.staleCallControlRefused, true);
+
+    await until(() => h.prompts().length === 2);
+    h.clock.advance(1_000);
+    assert.equal((await logLookup).disposition, "delivered");
+    assert.equal(h.prompts().length, 2, "stale hangups must never write to the body");
+    assert.match(h.prompts()[1].message, /통화 종료 로그를 찾아 줘/u);
+  });
+
+  it("preserves queuedBehind across empty-reservation takeover after prior active work finishes", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    const first = h.live.delegationCreated(created("ctrl-first", "현재 상태 확인해 줘"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    h.live.noteOwnerUtterance({ text: "통화를 종료해 주세요", callEpoch: 1, at: 0 });
+    const emptyQueued = h.live.delegationCreated(created("ctrl-empty-q", ""), { callEpoch: 1, bodySession: "sess" });
+
+    h.clock.advance(1_000);
+    assert.equal((await first).disposition, "delivered");
+    const takeover = h.live.delegationCreated(created("ctrl-takeover-q", "통화를 종료해 주세요"), { callEpoch: 1, bodySession: "sess" });
+
+    assert.equal((await emptyQueued).disposition, "duplicate_ignored");
+    const res = await takeover;
+    assert.equal(res.disposition, "input_refused");
+    assert.equal(res.staleCallControlRefused, true);
+    assert.equal(h.prompts().length, 1, "takeover of a previously queued reservation must not write a hangup prompt");
+  });
+
+  it("does not mark a fresh head-slot takeover hangup as queued behind a later waiting job", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    h.live.noteOwnerUtterance({ text: "통화를 종료해 주세요", callEpoch: 1, at: 0 });
+    const emptyHead = h.live.delegationCreated(created("ctrl-head-empty", ""), { callEpoch: 1, bodySession: "sess" });
+    const laterJob = h.live.delegationCreated(created("ctrl-later", "깃 상태 확인해 줘"), { callEpoch: 1, bodySession: "sess" });
+    const takeoverHangup = h.live.delegationCreated(created("ctrl-takeover", "통화를 종료해 주세요"), { callEpoch: 1, bodySession: "sess" });
+
+    assert.equal((await emptyHead).disposition, "duplicate_ignored");
+    await until(() => h.prompts().length === 1);
+    assert.match(h.prompts()[0].message, /통화를 종료해 주세요/u);
+    h.clock.advance(1_000);
+    assert.equal((await takeoverHangup).disposition, "delivered");
+
+    await until(() => h.prompts().length === 2);
+    h.clock.advance(1_000);
+    assert.equal((await laterJob).disposition, "delivered");
+  });
+
+  it("refuses an empty-queue call-hangup at the write boundary if body/guard wait ages past staleCallControlMs", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { state: { isStreaming: true } });
+    const stopReq = h.live.delegationCreated(created("ctrl-age", "통화 좀 끊어 줘"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.statuses.some((s) => s.delegationItemId === "ctrl-age" && s.disposition === "body_wait"));
+
+    h.clock.advance(HANDOFF_LIMITS.staleCallControlMs + 500);
+    h.wakeState({ isStreaming: false });
+
+    const result = await stopReq;
+    assert.equal(result.disposition, "input_refused");
+    assert.equal(result.staleCallControlRefused, true);
+    assert.equal(h.prompts().length, 0, "aged hangup must be refused at the write boundary without writing a prompt");
+  });
+
+  it("still forwards an immediate fresh call-hangup request when the queue is empty", { timeout: 15_000 }, async (t) => {
+    const h = await harness(t, { completionAtMs: 1_000 });
+    const immediate = h.live.delegationCreated(created("ctrl-imm", "전화 끊자"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    h.clock.advance(1_000);
+    assert.equal((await immediate).disposition, "delivered");
+  });
+});

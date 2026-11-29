@@ -8,7 +8,7 @@
 // the sticky local cosyvoice3/supertonic3 fallback. The Discord token is read by the committed
 // auth helper and is never printed, logged, or written to --out.
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +19,7 @@ import { TTS_ENGINES, TTS_VOICE_STYLES } from "../../tts/engine-config.mjs";
 import { createCodexDiscordCall } from "../front/codex-discord-call.mjs";
 
 const VOICE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+export const DEFAULT_CONTEXT_FILE = join(VOICE_DIR, "docs", "voice-piomo-context.md");
 
 export const CLI_USAGE = `usage: node voice/src/cli/codex-discord.mjs [options]
 
@@ -30,6 +31,9 @@ export const CLI_USAGE = `usage: node voice/src/cli/codex-discord.mjs [options]
                                (default: ${DEFAULT_CONFIRM_CHANNEL_ID})
   --voice <name>               Realtime V3 voice; omitted uses haetsal
   --codex-agent-model <model>  Backing Codex model; omitted keeps the app-server default
+  --context-file <path>        Minimal Korean project context file for the voice model
+                               (default: voice/docs/voice-piomo-context.md if present)
+  --no-context                 Start without loading the default project context file
   --fallback-tts-engine <name> cosyvoice3 | supertonic3 | fish | xtts
                                (omitted preserves the owner-confirmed default)
   --fallback-tts-style <style> Supertonic 3 preset F1 | F2 | F3 | F4 | F5
@@ -47,6 +51,7 @@ const VALUE_FLAGS = Object.freeze({
   "--confirm-channel-id": "confirmChannelId",
   "--voice": "voice",
   "--codex-agent-model": "codexAgentModel",
+  "--context-file": "contextFile",
   "--fallback-tts-engine": "fallbackTtsEngine",
   "--fallback-tts-style": "fallbackTtsStyle",
   "--idle-timeout-ms": "idleTimeoutMs",
@@ -63,6 +68,8 @@ function baseOptions() {
     confirmChannelId: DEFAULT_CONFIRM_CHANNEL_ID,
     voice: null,
     codexAgentModel: null,
+    contextFile: null,
+    noContext: false,
     fallbackTtsEngine: null,
     fallbackTtsStyle: null,
     idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
@@ -85,6 +92,10 @@ export function parseCodexDiscordArgs(argv) {
     }
     if (flag === "--offline-check") {
       options.offlineCheck = true;
+      continue;
+    }
+    if (flag === "--no-context") {
+      options.noContext = true;
       continue;
     }
     const key = VALUE_FLAGS[flag];
@@ -421,6 +432,22 @@ async function createAdapters({ options, io, controller, opsLog }) {
   return { adapters, authSource: auth.source ?? "unknown", outDir, runStamp };
 }
 
+export function loadVoiceContext(options, { exists = existsSync, read = (filePath) => readFileSync(filePath, "utf8") } = {}) {
+  if (options?.noContext) return null;
+  const explicit = typeof options?.contextFile === "string" && options.contextFile.trim() !== "";
+  const target = explicit ? resolve(options.contextFile) : DEFAULT_CONTEXT_FILE;
+  if (!exists(target)) {
+    if (explicit) {
+      const error = new Error(`voice context file not found: ${target}`);
+      error.code = "CLI_INVALID_VALUE";
+      throw error;
+    }
+    return null;
+  }
+  const text = String(read(target) ?? "").trim();
+  return text === "" ? null : text;
+}
+
 async function runCall(options, io) {
   const opsLog = createOpsLog(options.opsLogPath, io.stderr);
   const controller = new AbortController();
@@ -433,6 +460,7 @@ async function runCall(options, io) {
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
   try {
+    const agentInstructions = loadVoiceContext(options);
     const wired = await createAdapters({ options, io, controller, opsLog });
     opsLog.line(`call: auth-source=${wired.authSource} guild=${options.guildId} channel=${options.channelId}`);
     call = createCodexDiscordCall({
@@ -444,6 +472,7 @@ async function runCall(options, io) {
         confirmChannelId: options.confirmChannelId,
         voice: resolveCallVoice(options),
         codexAgentModel: options.codexAgentModel,
+        agentInstructions,
         idleTimeoutMs: options.idleTimeoutMs,
       },
       adapters: wired.adapters,
@@ -602,7 +631,7 @@ export function describeCallEvent(event, payload, { includeText = false } = {}) 
         parts.push(`speech_code=${speechCode}`);
       }
       if (includeText) {
-        parts.push(`message="${clipEventText(payload?.message)}"`);
+        parts.push(`message="${clipEventText(payload?.message ?? payload?.speechText)}"`);
       }
       return parts.join(" ");
     }

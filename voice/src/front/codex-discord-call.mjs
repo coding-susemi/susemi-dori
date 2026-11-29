@@ -920,6 +920,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         model: startInfo.model,
         prompt: startInfo.prompt,
         realtimeStartInstructions: startInfo.realtimeStartInstructions,
+        initialItems: startInfo.initialItems,
         onStage: (payload) => recordRealtimeStage(payload, "onStage"),
         mediaReady: async (answerSdp, reportStage) => {
           if (token !== liveToken || state !== "LIVE_STARTING") return false;

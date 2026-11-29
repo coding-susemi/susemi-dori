@@ -6,12 +6,18 @@ import { fileURLToPath } from "node:url";
 import {
   AGENT_INSTR_SKIP,
   BACKING_THREAD_POLICY,
+  KOREAN_INITIAL_ITEMS,
   LANGUAGE_AND_VOICE,
   VOICE_DELEGATION_POLICY,
   buildBackingThreadInstructions,
   buildRealtimePrompt,
   buildRealtimeStart,
 } from "../src/front/codex-live-prompts.mjs";
+import {
+  DEFAULT_CONTEXT_FILE,
+  loadVoiceContext,
+  parseCodexDiscordArgs,
+} from "../src/cli/codex-discord.mjs";
 
 const SENTENCE_ONE_DELEGATION =
   "Publish at most one delegation for the owner's current request. If the owner is still speaking or adding detail, wait and include it in the same request instead of publishing a second delegation.";
@@ -73,5 +79,28 @@ describe("codex-live-prompts", () => {
     const start = buildRealtimeStart({ voice: "alloy", model: "gpt-realtime" });
     assert.equal(start.prompt, promptA);
     assert.equal(start.realtimeStartInstructions, backingA);
+    assert.deepEqual(start.initialItems, KOREAN_INITIAL_ITEMS);
+  });
+
+  it("keeps agentInstructions on the realtime prompt only and seeds Korean initialItems", () => {
+    const start = buildRealtimeStart({
+      voice: "haetsal",
+      agentInstructions: "PiOMO 하네스 요약",
+    });
+    assert.ok(start.prompt.includes("PiOMO 하네스 요약"));
+    assert.equal(start.realtimeStartInstructions.includes("PiOMO 하네스 요약"), false);
+    assert.equal(buildBackingThreadInstructions({ agentInstructions: "PiOMO 하네스 요약" }).includes("PiOMO 하네스 요약"), false);
+    assert.equal(start.realtimeStartInstructions.split("\n").at(-1), "_AGENT_INSTR_SKIP");
+    assert.equal(start.initialItems.length, 2);
+    assert.equal(start.initialItems[0].role, "user");
+    assert.equal(start.initialItems[1].role, "assistant");
+  });
+
+  it("loads the default PiOMO voice context without paths, URLs, or secrets", () => {
+    const text = loadVoiceContext(parseCodexDiscordArgs([]).options);
+    assert.ok(typeof text === "string" && text.length > 0, `expected context at ${DEFAULT_CONTEXT_FILE}`);
+    assert.equal(/[A-Za-z]:\\|https?:\/\/|sk-[A-Za-z0-9]+/.test(text), false);
+    assert.equal(loadVoiceContext(parseCodexDiscordArgs(["--no-context"]).options), null);
+    assert.throws(() => loadVoiceContext(parseCodexDiscordArgs(["--context-file", "./missing-context.md"]).options), /CLI_INVALID_VALUE|not found/);
   });
 });

@@ -1042,4 +1042,16 @@ describe("failure classification", () => {
     assert.equal(app.unsafeError, null);
     assert.equal(app.closed, false);
   });
+
+  it("forwards initialItems to thread/realtime/start when provided", { timeout: 20_000 }, async () => {
+    const context = await bootThread();
+    const initialItems = [
+      { role: "user", text: "안녕" },
+      { role: "assistant", text: "안녕하세요. 한국어로 말씀해 주세요." },
+    ];
+    await openRealtime(context.app, { initialItems });
+    const [params] = clientRequests(context.logPath, "thread/realtime/start");
+    assert.deepEqual(params.params.initialItems, initialItems);
+    await context.app.close();
+  });
 });

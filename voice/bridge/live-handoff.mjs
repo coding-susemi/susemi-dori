@@ -54,7 +54,26 @@ export const HANDOFF_LIMITS = Object.freeze({
   completedHistory: 64,
   /** Per callEpoch duplicate-ID tombstones; saturation refuses new IDs, never evicts. */
   tombstones: 4_096,
+  /** Queued call-hangup/end phrasing older than this or queued behind prior work is refused before reaching the body. */
+  staleCallControlMs: 15_000,
 });
+
+const REQ_TAIL = "(?:줘|줘요|주세요|주실래요|주겠니|주겠어요|주시겠어요|주십시오|줄래|줄래요|줄\\s*수\\s*있어|줄\\s*수\\s*있어요|줄\\s*수\\s*있나요)";
+const CALL_CONTROL_RE = new RegExp(
+  "^(?:(?:알았어|알겠어|응|어|그래|자|그럼|이제|그만|잠깐|제발)[,\\s]+)*"
+  + "(?:(?:이제|이|그|저|지금|이번|현재)\\s*)*(?:전화|통화)(?:를|을|도|는|만)?\\s*(?:좀\\s*|그만\\s*|바로\\s*)?"
+  + `(?:끊(?:자|어(?:\\s*${REQ_TAIL})?|어요|으세요|으시죠|으라|자고|자며|을게|을래|을래요|읍시다|을까요)`
+  + `|끝내(?:자|요|시죠|자고|읍시다|볼까|볼래|볼래요|(?:\\s*${REQ_TAIL}))`
+  + `|종료(?:해(?:\\s*${REQ_TAIL})?|하자|합시다|하시죠|할게|할래|할래요|할까요)`
+  + `|그만(?:해(?:\\s*${REQ_TAIL})?|하자|합시다|하시죠|할래|할래요|할까요|둬|두자|둘래)`
+  + `|나가(?:자|시죠|자고|(?:\\s*${REQ_TAIL})))(?:[\\s,.!?~]*)$`,
+  "u",
+);
+
+/** True when a delegated request asks to hang up or terminate the active call itself. */
+export function isCallControlText(text) {
+  return typeof text === "string" && CALL_CONTROL_RE.test(text.trim());
+}
 
 export const HANDOFF_CODES = Object.freeze(["HANDOFF_BAD_ARGUMENT", "HANDOFF_DUPLICATE_CONFLICT", "HANDOFF_CLOSED"]);
 
@@ -240,7 +259,7 @@ export function createLiveHandoff(options = {}) {
   function sessionFor(bodySession) {
     let session = sessions.get(bodySession);
     if (session === undefined) {
-      session = { queue: [], order: [], running: false };
+      session = { queue: [], order: [], running: false, dispatchingRecord: null };
       sessions.set(bodySession, session);
     }
     return session;
@@ -851,6 +870,12 @@ export function createLiveHandoff(options = {}) {
         if (clock.now() - settleStartedAt >= HANDOFF_LIMITS.bodyWaitDeadlineMs) {
           return refusedGuard(record, text, "HANDOFF_GUARD_UNSETTLED");
         }
+        // Re-check stale call-control at the synchronous write boundary (body/guard waits may have
+        // aged an originally empty-queue hangup past staleCallControlMs).
+        if (isCallControlText(text) && (record.queuedBehind || clock.now() - record.arrivedAt >= HANDOFF_LIMITS.staleCallControlMs)) {
+          const speech = await speakStatus(record, "input_refused");
+          return withSpeech({ ...base, disposition: "input_refused", staleCallControlRefused: true }, speech);
+        }
         record.clientMessageId = clientMessageId;
         record.writeAdmitted = true;
         break;
@@ -950,12 +975,27 @@ export function createLiveHandoff(options = {}) {
             session.queue.shift();
             continue;
           }
+          if (isCallControlText(text) && (record.queuedBehind || clock.now() - record.arrivedAt >= HANDOFF_LIMITS.staleCallControlMs)) {
+            const speech = await speakStatus(record, "input_refused");
+            settleOnce(record, withSpeech({
+              disposition: "input_refused",
+              callEpoch: record.callEpoch,
+              delegationItemId: record.delegationItemId,
+              bodySession: record.bodySession,
+              staleCallControlRefused: true,
+            }, speech), "input_refused");
+            session.queue = session.queue.filter((entry) => entry !== record);
+            continue;
+          }
           record.state = "dispatching";
+          session.dispatchingRecord = record;
           let result;
           try {
             result = await execute(record, text);
           } catch (error) {
             result = closed ? closedResult(record) : failRecord(record, error);
+          } finally {
+            if (session.dispatchingRecord === record) session.dispatchingRecord = null;
           }
           // The ops log reports the lifecycle word once; delegation-result keeps delivered/no_speech.
           settleOnce(record, result, terminalStatus(result.disposition));
@@ -987,6 +1027,7 @@ export function createLiveHandoff(options = {}) {
       state: "accepted",
       settled: false,
       active: true,
+      queuedBehind: false,
       arrivedAt: clock.now(),
       promise,
       settledPromise: settled,
@@ -1143,6 +1184,11 @@ export function createLiveHandoff(options = {}) {
 
     recordTombstone(callEpoch, created.delegationItemId);
     const record = makeRecord({ key, rawText, callEpoch, delegationItemId: created.delegationItemId, bodySession });
+    const targetQueueIndex = queueIndex !== undefined && queueIndex >= 0
+      ? Math.min(queueIndex, session.queue.length)
+      : session.queue.length;
+    if (takeover !== undefined) record.arrivedAt = Math.min(record.arrivedAt, takeover.arrivedAt);
+    record.queuedBehind = Boolean(takeover?.queuedBehind) || session.dispatchingRecord !== null || targetQueueIndex > 0;
     seen.set(key, record);
     enqueueAt(session, record, orderIndex, queueIndex);
     if (rawText === "") {

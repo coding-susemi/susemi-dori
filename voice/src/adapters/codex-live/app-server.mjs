@@ -993,7 +993,16 @@ export class CodexAppServer extends EventEmitter {
    * `realtimeStageSnapshot()`.
    */
   async startRealtime(options = {}) {
-    const { sdp, voice = null, prompt = null, realtimeStartInstructions = null, model = null, mediaReady, onStage = null } = options;
+    const {
+      sdp,
+      voice = null,
+      prompt = null,
+      realtimeStartInstructions = null,
+      initialItems = null,
+      model = null,
+      mediaReady,
+      onStage = null,
+    } = options;
     if (this.closing || this.closed) throw new LiveError("LIVE_UNAVAILABLE", "codex app-server is closed");
     if (this.unsafeError) throw this.unsafeError;
     if (!this.threadId) throw new LiveError("LIVE_UNSAFE", "thread/start must complete before realtime start");
@@ -1035,6 +1044,7 @@ export class CodexAppServer extends EventEmitter {
     if (voice) params.voice = voice;
     if (prompt) params.prompt = prompt;
     if (realtimeStartInstructions) params.realtimeStartInstructions = realtimeStartInstructions;
+    if (Array.isArray(initialItems) && initialItems.length > 0) params.initialItems = initialItems;
     if (model) params.model = model;
     const startPromise = this.request("thread/realtime/start", params, {
       timeoutMs: this.timeouts.sdpMs,

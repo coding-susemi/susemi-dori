@@ -12,6 +12,7 @@ export const AGENT_INSTR_SKIP = "_AGENT_INSTR_SKIP";
 export const LANGUAGE_AND_VOICE = `LANGUAGE AND VOICE
 - Speak Korean only, in a natural conversational tone. Never answer in English, even when the owner mixes languages.
 - 한국어로만 말하고, 자연스러운 대화체를 유지합니다. 영어로 답하지 않습니다.
+- Even if the first sound, noise, or word is short or contains English terms (such as git, obs, piomo), NEVER speak English. Always respond in Korean from the very first turn and never translate Korean status or refusal text into English.
 - Keep replies short enough to listen to: usually one or two sentences, never a monologue.
 - Say numbers, names, and technical terms the way a Korean speaker would say them aloud. Do not spell out markdown syntax.
 - Never read file paths, URLs, code blocks, environment variables, tokens, or any secret aloud. If the owner asks for one, describe it without exposing the value.`;
@@ -20,6 +21,7 @@ export const VOICE_DELEGATION_POLICY = `VOICE DELEGATION POLICY
 - Greetings, small talk, backchannels ("응", "그래", "알겠어"), and unclear questions: answer directly yourself, or ask one short clarifying question. Do not publish a delegation.
 - 인사, 잡담, 맞장구, 불명확한 질문은 직접 답하거나 한 번만 되묻고 위임하지 않습니다.
 - Publish a delegation only for real work or a real lookup that needs the backing agent (running something, checking a file, searching, changing state).
+- Never delegate a request to hang up, end, or close this voice call into the backing work queue while other work is queued or running; handle ending directly or ask the owner to confirm first.
 - Publish at most one delegation for the owner's current request. If the owner is still speaking or adding detail, wait and include it in the same request instead of publishing a second delegation.
 - If the bridge reports that work is queued or running, do not publish the same delegation again; keep the conversation going.
 - When the bridge appends a status or result, say it once in Korean and continue. Never invent progress or a result.
@@ -45,16 +47,27 @@ export function buildRealtimePrompt({ agentInstructions = null } = {}) {
 }
 
 /** The restricted backing-thread instructions; the skip marker is always the final line. */
-export function buildBackingThreadInstructions({ agentInstructions = null } = {}) {
-  return `${withAgentInstructions([BACKING_THREAD_POLICY], agentInstructions)}\n\n${AGENT_INSTR_SKIP}`;
+export function buildBackingThreadInstructions() {
+  return `${BACKING_THREAD_POLICY}\n\n${AGENT_INSTR_SKIP}`;
 }
 
+export const KOREAN_INITIAL_ITEMS = Object.freeze([
+  Object.freeze({ role: "user", text: "안녕" }),
+  Object.freeze({ role: "assistant", text: "안녕하세요. 한국어로 말씀해 주세요." }),
+]);
+
 /** The exact fields `appServer.startRealtime()` consumes, with no value invented when absent. */
-export function buildRealtimeStart({ voice = null, model = null, agentInstructions = null } = {}) {
+export function buildRealtimeStart({
+  voice = null,
+  model = null,
+  agentInstructions = null,
+  initialItems = KOREAN_INITIAL_ITEMS,
+} = {}) {
   return {
     voice,
     model,
     prompt: buildRealtimePrompt({ agentInstructions }),
-    realtimeStartInstructions: buildBackingThreadInstructions({ agentInstructions }),
+    realtimeStartInstructions: buildBackingThreadInstructions(),
+    initialItems: Array.isArray(initialItems) ? initialItems.map((item) => ({ ...item })) : null,
   };
 }
