@@ -222,3 +222,8 @@ node voice/e2e/roundtrip.mjs \
 - **중지**: 실행 터미널에서 `Ctrl+C` 1회. 두 번째 `Ctrl+C`는 강제 종료이며, 본체·감시기·게임 프로세스는 건드리지 않는다.
 - **폴백**: `LIVE_SIN_QUOTA` 또는 Live 레인 상실 시에만 검증된 종료 후 같은 Discord 세션에서 `cosyvoice3`/`supertonic3`로 1회 고정 전환한다(프라이버시/DAVE/`LIVE_UNSAFE`는 폴백 없이 종료).
 - **한도/보안**: Pro 실시간 음성 한도 소진은 `LIVE_SIN_QUOTA`로만 분류하며, API 키 우회·병렬 통화·본체 재전송은 금지한다. 토큰/인증값은 로그·증거·채팅에 남기지 않는다.
+- **위임 큐**: Codex Live는 본체가 바빠도 위임을 거절하지 않는다. 본체 세션마다 최대 8개 FIFO에 넣고 하나씩 실행하며, 접수(`accepted`/`queued`), 시작(`running`), 120초 진행 안내(`progress`, 작업당 한 번), 완료(`completed`)/실패(`failed`)를 음성으로 알린다. 턴제 왕복(`roundtrip.mjs`)에는 이 큐가 없다.
+- **상태별 복구**: `queue_full reason=capacity`는 하나 끝난 뒤 다시 요청하고, `queue_full reason=tombstone_saturated`는 새 통화를 시작한다. `body_busy`/`body_paused`는 본체 작업을 끝내거나 다시 켠 뒤 다시 말하고, `ask_again`은 할 일을 한 문장으로 다시 말한다. `turn_error`는 `failed`와 같이 본체 화면을 확인한 뒤 새로 요청하고, `outcome_unknown`(600초 마감)은 재전송하지 말고 본체 화면에서 결과를 확인한다. 전체 표는 Codex Live 문서 3.4절에 있다.
+- **로그 읽기**: `codex-live-ops.log`의 `delegation-status disposition=<단계> queue=<n> position=<n>`은 생애주기 단계와 세션 미완료 작업 수(`queue`), 큐 안 순서(`position`, 0이 실행 중)다. 성공한 작업의 마지막 `delegation-status`는 `completed`, 본체 턴 오류는 `failed`다. `delegation-result`는 최종 영수증으로 `delivered`/`no_speech`를 유지하고 `speech=delivered|failed`, `speech_code=<허용 코드>`, `queue_full`이면 `reason=` 토큰을 붙인다.
+- **모바일 화면 안내**: 휴대폰 음성 통화는 본체 답변의 `상황판:` 줄이나 표를 읽지 않고, "화면에 적어 뒀어" 같은 화면 안내도 말하지 않는다. 데스크톱/로컬 TTS 경로는 기존 기본 동작을 유지한다.
+- **바뀌지 않은 것**: 600초 하드 마감, 마감 후 재전송 없음, 실행 중인 작업에만 적용되는 취소/조향 경계는 그대로다.

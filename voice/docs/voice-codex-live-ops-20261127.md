@@ -24,7 +24,7 @@
 | `voice/src/adapters/codex-live/app-server.mjs` | `codex app-server` stdio JSON-RPC 브로커, 백킹 스레드 도구 차단 |
 | `voice/src/adapters/codex-live/rtc-peer.py` | aiortc WebRTC 사이드카(48 kHz, `oai-events`) |
 | `voice/src/adapters/codex-live/discord-duplex.mjs` | Discord DAVE 48 kHz 양방향, 단독 점유 게이트 |
-| `voice/bridge/live-handoff.mjs` | 위임 큐, 120초 소프트 안내, 600초 하드 마감, 500 UTF-8 바이트 분할 |
+| `voice/bridge/live-handoff.mjs` | 세션별 8개 FIFO 위임 큐, 상태 음성, 120초 진행 안내, 600초 하드 마감, 500 UTF-8 바이트 분할 |
 | `voice/src/front/codex-discord-call.mjs` | 상태 머신, 말 끊기, 검증된 종료 후 로컬 폴백 |
 | `voice/src/cli/codex-discord.mjs` | 실행/중지 CLI, 오프라인 점검, 증거 JSON |
 
@@ -120,7 +120,7 @@ node voice/src/cli/codex-discord.mjs \
 2. 휴대폰 Discord로 음성방 `1471365370723176550`에 **소유자 혼자** 입장한다. 봇 외 다른 사람이 들어오면 즉시 `PRIVACY_GATE_VIOLATION`으로 종료된다.
 3. 한국어로 짧게 말해 응답이 들리는지 확인한다. 실제 작업은 "배포 상태 알려줘"처럼 명확한 요청만 본체로 넘어간다.
 4. 확인 채널에는 봇을 `@멘션`하지 않고 `확인`, `수정: <정정문>`, `취소`만 입력한다.
-5. 작업이 길어지면 120초에 "아직 본체가 작업 중이야" 안내가 나오고, 600초가 넘으면 결과를 재전송하지 않고 "확인하지 못했어"로 끝난다.
+5. 요청을 말하면 바로 "알겠어, 맡아둘게."(앞 작업이 있으면 "지금 하는 거 끝나면 이어서 할게.")가 들린다. 작업이 길어지면 120초에 "아직 본체가 작업 중이야" 안내가 한 번 나오고, 600초가 넘으면 결과를 재전송하지 않고 "확인하지 못했어"로 끝난다. 자세한 흐름은 3.4를 본다.
 
 ### 3.3 하지 말 것
 
@@ -128,6 +128,66 @@ node voice/src/cli/codex-discord.mjs \
 - 음성방에 다른 사람을 초대하지 않는다(즉시 종료, 폴백 없음).
 - `voice/codex-relay/.codex/config.toml`을 통해 실행하지 않는다(MCP 주입 금지).
 - 실통화를 자동화 스크립트로 반복하지 않는다(F3 소유자 실통화 1회만).
+
+### 3.4 위임 큐와 음성 상태
+
+본체가 바빠도 위임을 거절하지 않는다. 요청은 **본체 세션마다 최대 8개까지 FIFO 큐**에 들어가고, 한 번에 하나씩 순서대로 실행된다. 8개는 실행 중인 1개를 포함한 미완료 작업 수다. 상태가 바뀔 때마다 아래 문장 하나를 음성으로 들려준다.
+
+1. 접수: 큐가 비어 있으면 `accepted`("알겠어, 맡아둘게."), 앞 작업이 있으면 `queued`("지금 하는 거 끝나면 이어서 할게.").
+2. 시작: 본체가 요청을 받으면 `running`("이제 시작할게.").
+3. 진행: 시작 후 120초가 지나도 끝나지 않으면 `progress`("아직 본체가 작업 중이야. 조금만 더 기다려 줘")를 작업당 한 번만 말한다.
+4. 완료: `completed`("끝났어." 뒤에 답변 요약). 실패하면 `failed`("본체가 작업을 끝내지 못했어.").
+
+상태별 의미와 1줄 복구:
+
+| 상태 | 들리는 문장(요지) | 1줄 복구 |
+| --- | --- | --- |
+| `accepted` | 알겠어, 맡아둘게. | 조치 없음. 곧 `running`이 이어진다. |
+| `queued` | 지금 하는 거 끝나면 이어서 할게. | 조치 없음. 앞 작업이 끝나면 자동으로 시작한다. 같은 요청을 또 말하지 않는다. |
+| `running` | 이제 시작할게. | 조치 없음. 본체 화면에서 진행을 볼 수 있다. |
+| `progress` | 아직 본체가 작업 중이야. | 기다린다. 120초에 한 번만 나오며 재전송은 일어나지 않는다. |
+| `completed` | 끝났어. + 요약 | 조치 없음. 답이 말로 하기 어려운 내용뿐이면 "끝났어."만 들린다. |
+| `failed` | 본체가 작업을 끝내지 못했어. | 본체 화면에서 오류를 확인하고 새 요청으로 다시 말한다(자동 재전송 없음). |
+| `queue_full` (`reason=capacity`) | 지금은 받지 못했어. 하나 끝나면 다시 말해 줘. | 큐 8개가 찼다. 작업 하나가 끝난 뒤 다시 요청한다. |
+| `queue_full` (`reason=tombstone_saturated`) | 이 통화에서는 더 받을 수 없어. 새 통화로 다시 말해 줘. | 이 통화의 위임 ID 기록이 한도(4,096개)에 닿았다. 통화를 끝내고 새 통화를 시작한다. |
+| `body_busy` | 지금 본체가 다른 작업 중이야. | 본체가 600초 동안 한가해지지 않았다. 본체 작업을 끝내거나 정리한 뒤 다시 말한다. |
+| `body_paused` | 본체가 멈춰 있어. 화면에서 다시 켜 줘 | PiOMO 화면에서 본체를 다시 켜고 다시 말한다. |
+| `ask_again` | 무엇을 말했는지 못 알아들었어. 다시 말해 줘 | 빈 위임을 발화에 묶지 못했다. 할 일을 한 문장으로 다시 말한다. |
+| `turn_error` | 본체가 작업을 끝내지 못했어. | 본체 턴이 오류로 끝난 경우다. 로그에는 `failed`로 남는다. `failed`와 같이 복구한다. |
+| `outcome_unknown` | 본체가 작업을 끝냈는지 확인하지 못했어. | 600초 안에 결과를 확인하지 못했다. 재전송하지 말고 본체 화면에서 실제 결과를 확인한다. |
+
+참고: 본체가 이미 다른 턴을 진행 중이면 `body_wait`("본체가 아직 작업 중이라 기다릴게.")로 최대 600초 기다린 뒤 실행하고, 그래도 바쁘면 `body_busy`로 끝난다. 본체가 요청을 보관하면 `held`("본체가 요청을 보관 중이야. 풀리면 이어서 할게.")가 나온다.
+
+#### 3.4.1 운영 로그 읽는 법
+
+`--ops-log`에는 위임마다 두 종류의 줄이 남는다.
+
+```text
+delegation-status disposition=accepted queue=1 position=0
+delegation-status disposition=running queue=1 position=0
+delegation-status disposition=queued queue=2 position=1
+delegation-status disposition=progress queue=2 position=0
+delegation-status disposition=completed queue=1 position=?
+delegation-result disposition=delivered code=<코드> speech=delivered
+delegation-result disposition=queue_full code=<코드> reason=capacity speech=delivered
+```
+
+- `delegation-status`는 **생애주기 단계**다. `disposition=`은 `accepted`/`queued`/`running`/`progress`/`completed`/`failed`/`ask_again`/`body_wait`/`held` 같은 단계 이름이다. `queue=`는 그 세션의 미완료 작업 수(0~8), `position=`은 큐 안 순서(0이 맨 앞, 실행 중)다. 끝난 작업은 큐에서 빠진 뒤 기록되므로 `position=?`로 찍힌다.
+- 성공한 작업의 마지막 `delegation-status`는 항상 `disposition=completed`다. 답을 말로 할 내용이 없었던 경우도 마찬가지다. 본체 턴 오류는 `disposition=failed`로 끝난다.
+- `delegation-status disposition=progress`는 120초 진행 안내 시점에 작업당 **한 번** 찍힌다.
+- `delegation-result`는 **최종 결과 영수증**이다. 성공이면 `disposition=delivered`(답을 말함) 또는 `disposition=no_speech`(말할 답 없이 "끝났어."만 말함)를 유지한다. 그래서 같은 작업이 `delegation-status`에서는 `completed`, `delegation-result`에서는 `delivered`/`no_speech`로 보이는 것이 정상이다.
+- `speech=delivered|failed`는 마지막 상태 문장이 실제로 통화에 전달됐는지다. `speech=failed`이면 본체 작업은 끝났어도 소유자가 못 들었을 수 있으니 본체 화면에서 결과를 확인한다. `speech_code=`에는 허용 목록에 있는 오류 코드(예: `RTC_TIMEOUT`)만 찍힌다.
+- `queue_full`은 큐에 들어가지 못한 요청이라 `delegation-status` 줄이 없고 `delegation-result`에만 남는다. `reason=capacity`면 하나 끝난 뒤 다시 요청하고, `reason=tombstone_saturated`면 새 통화를 시작한다.
+
+#### 3.4.2 모바일 통화의 화면 안내
+
+본체 답변에 `상황판:` 줄, 표, 코드 블록이 있으면 말로 읽지 않는다. 휴대폰 Discord 음성 통화(Codex Live)는 볼 화면이 없다고 보고 "자세한 건 화면에 적어 뒀어" 같은 화면 안내도 **말하지 않는다**. 데스크톱/로컬 TTS 경로는 기존 기본 동작대로 이 안내를 덧붙인다. 말할 내용이 모두 걸러지면 "끝났어."만 들리고 `delegation-result disposition=no_speech`로 기록된다.
+
+#### 3.4.3 바뀌지 않은 것
+
+- 120초 진행 안내, 600초 하드 마감(`outcome_unknown`), 마감 후 재전송 없음은 그대로다.
+- 취소와 조향 경계도 그대로다. 둘 다 본체에 연결돼 실제로 실행 중인 작업에만 적용되며, 큐에서 기다리는 작업에는 적용되지 않는다. 취소는 위임당 한 번만, 확인 채널 승인을 거쳐 시도한다.
+- 각 작업은 여전히 본체 쓰기 1회만 한다. 쓰기 결과가 불확실하면 다시 보내지 않고 읽기 기록으로만 확인한다.
 
 ## 4. 중지 절차 (Ctrl+C)
 
@@ -219,7 +279,7 @@ VOICE_TTS_ENGINE=supertonic3 node voice/src/cli/codex-discord.mjs ...
 | 코드 | 의미 | 1줄 복구 |
 | --- | --- | --- |
 | `BRIDGE_BODY_PAUSED` | 본체가 일시정지 상태 | PiOMO 화면에서 본체를 다시 켜고 새 요청으로 말한다. |
-| `BRIDGE_BODY_BUSY` | 본체가 다른 턴을 진행 중 | 조용히 큐잉되지 않는다. 현재 작업이 끝난 뒤 다시 말한다. |
+| `BRIDGE_BODY_BUSY` | 본체가 다른 턴을 진행 중 | Codex Live는 `body_wait`로 최대 600초 기다린다. `body_busy`로 끝났다면 본체 작업이 끝난 뒤 다시 말한다. |
 | `BRIDGE_INPUT_REFUSED` | 본체가 입력을 거절 | 요청을 짧고 명확하게 다시 말하거나 본체 화면에서 상태를 확인한다. |
 | `BRIDGE_COMPLETION_TIMEOUT` | 600초 안에 완료를 확인하지 못함 | 재전송하지 말고 본체 화면에서 실제 결과를 확인한다. |
 | `BRIDGE_TURN_ERROR` | 본체 턴이 오류로 끝남 | 본체 로그를 확인하고 새 요청으로 다시 말한다(자동 재전송 금지). |
@@ -230,10 +290,8 @@ VOICE_TTS_ENGINE=supertonic3 node voice/src/cli/codex-discord.mjs ...
 | `HANDOFF_BAD_ARGUMENT` | 위임 이벤트/에포크/세션 인자 형식 오류 | 통화를 중지하고 새로 시작한다(잘못된 위임을 억지로 보내지 않는다). |
 | `HANDOFF_CLOSED` | 통화가 닫힌 뒤 새 위임이 들어옴 | 정상적인 종료 경계다. 새 통화를 시작한다. |
 | `HANDOFF_DUPLICATE_CONFLICT` | 같은 위임 ID에 다른 내용이 재도착 | 프로토콜 오류다. 통화를 새로 시작하고 로그를 보존한다. |
-| `handoff_busy` (결과) | 위임 큐가 가득 참 | 진행 중 작업을 기다린 뒤 다시 말한다(강제로 밀어내지 않음). |
-| `outcome_unknown` (결과) | 600초 마감, 결과 미확인 | 재전송 금지. 본체 화면에서 확인하고 새 요청으로 말한다. |
-| `body_paused` / `body_busy` (결과) | 본체 일시정지/작업 중 | 본체를 재개하거나 작업이 끝난 뒤 다시 말한다. |
-| `ask_again` (결과) | 빈 위임 내용을 특정 발화에 결속하지 못함 | 무엇을 할지 한 문장으로 다시 말한다. |
+| `queue_full` (결과) | 세션 큐 8개가 참(`reason=capacity`) 또는 통화 위임 ID 기록이 한도에 닿음(`reason=tombstone_saturated`) | `capacity`는 하나 끝난 뒤 다시 요청, `tombstone_saturated`는 새 통화 시작. 기존 작업을 밀어내지 않는다(3.4). |
+| `outcome_unknown` / `body_paused` / `body_busy` / `ask_again` / `turn_error` (결과) | 위임 상태 결과 | 3.4 상태 표의 1줄 복구를 따른다. |
 | `BODY_ENDPOINT_CONNECT` / `BODY_ENDPOINT_CLOSED` | 본체 소켓 연결 실패/종료 | 본체 세션이 살아 있는지 확인하고 `--body-session`을 다시 확인한다. |
 | `BODY_ENDPOINT_TIMEOUT` | 본체 응답 시간 초과(쓰기 결과 불확실) | 재전송 금지. `get_entries` 재조정 결과를 기다리고 본체 화면을 확인한다. |
 | `WRITE_OUTCOME_UNKNOWN` | 쓰기 결과를 확정할 수 없어 읽기 기록으로만 확인 가능 | 재전송 금지. `get_entries` 재조정과 본체 화면으로 실제 반영 여부를 확인한다. |
@@ -291,7 +349,7 @@ node -e "const fs=require('fs');const text=fs.readFileSync(process.argv[1],'utf8
 
 | 경로 | 내용 |
 | --- | --- |
-| `voice/e2e/out/codex-live-ops.log` | 실행 시작, 상태 전이, 폴백, 실패 코드(추가 전용) |
+| `voice/e2e/out/codex-live-ops.log` | 실행 시작, 상태 전이, 폴백, 실패 코드, `delegation-status`/`delegation-result` 줄(추가 전용, 3.4.1) |
 | `voice/e2e/out/codex-live-<ts>.json` | 통화 종료 스냅샷: 상태, 코드, 폴백 엔진, 위임 결과, 통계 |
 | `voice/e2e/out/codex-live-offline.json` | `--offline-check` 사전점검 보고서 |
 | `voice/e2e/out/codex-discord-local-usage.jsonl` | 로컬 폴백 사용량(`audio_duration_ms`만, 비밀값 없음) |
@@ -319,7 +377,7 @@ node voice/src/cli/codex-discord.mjs --offline-check --out voice/e2e/out/codex-l
 - F3 소유자 실통화 1회는 아직 사람 확인 대기다(`PENDING_OWNER_LIVE_SPEECH`). 오프라인 스위트는 프로토콜·차단·폴백 계약만 증명하며, 실제 한도 수치와 음질을 대신하지 않는다.
 - V3에는 원격 오디오 truncate가 없다. 말 끊기는 로컬 재생 중단 + `flushOutbound`로만 처리한다.
 - 소유자 1명 + 봇 1명만 허용한다. 다중 사용자·비암호화 수신은 지원하지 않는다.
-- 본체 위임은 120초 소프트 안내, 600초 하드 마감, 500 UTF-8 바이트 분할을 따른다. 마감 후 재전송은 없다.
+- 본체 위임은 세션별 8개 FIFO로 하나씩 실행되며, 120초 진행 안내, 600초 하드 마감, 500 UTF-8 바이트 분할을 따른다. 마감 후 재전송은 없다.
 - 백킹 Codex 스레드는 읽기 전용·도구 비활성·승인 전면 거절이며, 도구 실행이 관찰되면 `LIVE_UNSAFE`로 즉시 종료한다.
 
 ---
