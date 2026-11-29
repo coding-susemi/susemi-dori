@@ -68,13 +68,13 @@ function guarded(promise, timeoutMs = 1_000) {
   ]);
 }
 
-const assistant = (id, text) => ({ id, type: "message", message: { role: "assistant", stopReason: "endTurn", content: [{ type: "text", text }] } });
+const assistant = (id, text, stopReason = "endTurn") => ({ id, type: "message", message: { role: "assistant", stopReason, content: [{ type: "text", text }] } });
 
-function deliveryFor(clientMessageId, message, answer) {
+function deliveryFor(clientMessageId, message, answer, stopReason = "endTurn") {
   return [
     { id: `admission-${clientMessageId}`, type: "custom", customType: "rpc_client_message_admission", data: { clientMessageId } },
     { id: `user-${clientMessageId}`, type: "message", message: { role: "user", content: [{ type: "text", text: message }], clientMessageId } },
-    assistant(`answer-${clientMessageId}`, answer),
+    assistant(`answer-${clientMessageId}`, answer, stopReason),
   ];
 }
 
@@ -132,7 +132,7 @@ async function harness(t, options = {}) {
       received.push(command);
       promptCount += 1;
       const plan = options.promptPlan?.(promptCount, command) ?? "normal";
-      delivery = deliveryFor(command.clientMessageId, command.message, answer);
+      delivery = deliveryFor(command.clientMessageId, command.message, answer, options.answerStopReason ?? "endTurn");
       if (plan === "silent") {
         publish();
         return null;
@@ -304,6 +304,12 @@ describe("live handoff delivery", () => {
       "아직 본체가 작업 중이야. 조금만 더 기다려 줘",
       "끝났어. 작업이 끝났어.",
     ]);
+    assert.deepEqual(statusesFor(h, "dlg_127"), ["accepted", "running", "completed"]);
+    assert.equal(
+      h.statuses.filter((status) => status.delegationItemId === "dlg_127" && status.disposition === "completed").length,
+      1,
+      "the terminal lifecycle status is emitted exactly once",
+    );
     assert.equal(h.prompts().length, 1);
   });
 
@@ -499,6 +505,39 @@ describe("live handoff speakable output", () => {
     assert.equal(result.disposition, "delivered");
     assert.doesNotMatch(result.speechText, /화면에 적어 뒀어/u);
   });
+
+  it("reports completed for a no_speech answer while the result keeps no_speech", { timeout: 10_000 }, async (t) => {
+    const h = await harness(t, { answer: "상황판: C:/x", completionAtMs: 1_000 });
+    const pending = h.live.delegationCreated(created("dlg_no_speech", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    h.clock.advance(1_000);
+    const result = await pending;
+    assert.equal(result.disposition, "no_speech");
+    assert.equal(result.speechText, "");
+    assert.deepEqual(statusesFor(h, "dlg_no_speech"), ["accepted", "running", "completed"]);
+    assert.equal(
+      h.statuses.filter((status) => status.delegationItemId === "dlg_no_speech" && status.disposition === "completed").length,
+      1,
+      "the terminal lifecycle status is emitted exactly once",
+    );
+    assert.deepEqual(framesFor(h, "dlg_no_speech").filter((text) => text === "끝났어."), ["끝났어."]);
+  });
+
+  it("reports failed exactly once for a turn error and never completed", { timeout: 10_000 }, async (t) => {
+    const h = await harness(t, { answerStopReason: "error", completionAtMs: 1_000 });
+    const pending = h.live.delegationCreated(created("dlg_turn_error", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => h.prompts().length === 1);
+    h.clock.advance(1_000);
+    const result = await pending;
+    assert.equal(result.disposition, "failed");
+    assert.deepEqual(statusesFor(h, "dlg_turn_error"), ["accepted", "running", "failed"]);
+    assert.equal(
+      h.statuses.filter((status) => status.delegationItemId === "dlg_turn_error" && status.disposition === "completed").length,
+      0,
+      "a turn error never reports the completed lifecycle status",
+    );
+    assert.equal(h.texts().filter((text) => text.startsWith("끝났어.")).length, 0, "a turn error never speaks completion");
+  });
 });
 
 describe("live handoff reservation", () => {
@@ -574,7 +613,7 @@ describe("live handoff async queue", () => {
     assert.equal(secondResult.disposition, "delivered");
     assert.equal(h.prompts().length, 2, "one prompt per job");
     assert.equal(h.texts().filter((text) => text.startsWith("끝났어.")).length, 2, "one completion speech per job");
-    assert.deepEqual(statusesFor(h, "a-2"), ["queued", "running", "delivered"]);
+    assert.deepEqual(statusesFor(h, "a-2"), ["queued", "running", "completed"]);
   });
 
   it("(b) keeps eight same-session prompts and refuses only the ninth", { timeout: 30_000 }, async (t) => {
@@ -885,6 +924,7 @@ describe("live handoff async queue", () => {
     assert.ok(result.chunks.length > 0);
     assert.equal(result.speech_delivered, false);
     assert.equal(result.speechError, "RTC_SEND_FAILED");
+    assert.deepEqual(statusesFor(h, "h-1"), ["accepted", "running", "completed"], "the terminal status survives a failed completion speech");
     assert.equal(h.prompts().length, 1);
   });
 
@@ -1090,7 +1130,7 @@ describe("live handoff async queue", () => {
     const secondResult = await second;
     assert.equal(secondResult.disposition, "delivered");
     assert.equal((await first).disposition, "delivered");
-    assert.deepEqual(statusesFor(h, "q2-2"), ["queued", "delivered"], "a reconciled write never announces running");
+    assert.deepEqual(statusesFor(h, "q2-2"), ["queued", "completed"], "a reconciled write never announces running");
     assert.equal(framesFor(h, "q2-2").filter((text) => text.startsWith("끝났어.")).length, 1);
     assert.equal(framesFor(h, "q2-2").filter((text) => text === "이제 시작할게.").length, 0);
     assert.equal(h.prompts().length, 2);

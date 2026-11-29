@@ -407,7 +407,7 @@ function fakeHandoff({ result = { disposition: "delivered", clientMessageId: "vo
     }
     if (!entry.settled) {
       value = { callEpoch: entry.context.callEpoch, delegationItemId: entry.created.delegationItemId, ...value };
-      emitStatus(entry, value?.disposition === "delivered" ? "completed" : (value?.disposition ?? "failed"));
+      emitStatus(entry, value?.disposition === "delivered" || value?.disposition === "no_speech" ? "completed" : (value?.disposition ?? "failed"));
       settle(entry, value);
     }
     current = null;
@@ -1321,21 +1321,36 @@ describe("Korean realtime call lifecycle", () => {
     assert.equal(typeof options.settlementProbe, "function");
     assert.equal(options.screenAvailable, false);
     const statuses = [];
-    h.call.on("delegation-status", (status) => statuses.push(status.disposition));
+    const opsLines = [];
+    registerCallLogging(h.call, { line: (message) => opsLines.push(message), fail: () => {}, close: () => {} });
+    h.call.on("delegation-status", (status) => statuses.push(status));
     const first = onceEvent(h.call, "delegation-result", (result) => result.delegationItemId === "delegation-1");
     h.rtc.emit("event", { kind: "delegation.created", delegationItemId: "delegation-1", text: "첫 작업" });
     const second = onceEvent(h.call, "delegation-result", (result) => result.delegationItemId === "delegation-2");
     h.rtc.emit("event", { kind: "delegation.created", delegationItemId: "delegation-2", text: "두 번째 작업" });
-    assert.equal((await first).disposition, "delivered");
-    assert.equal((await second).disposition, "delivered");
+    const firstResult = await first;
+    const secondResult = await second;
+    assert.equal(firstResult.disposition, "delivered");
+    assert.equal(secondResult.disposition, "delivered");
     assert.equal(h.handoff.calls.writes, 2, "one body write per job");
     assert.equal(h.app.calls.confirmBackingGuard, 2, "the guard runs per job, not at intake");
     assert.equal(h.handoff.calls.steer, 0);
     assert.equal(h.handoff.calls.cancel, 0);
     for (const disposition of ["accepted", "queued", "running", "completed"]) {
-      assert.ok(statuses.includes(disposition), `missing ${disposition}: ${statuses.join(",")}`);
+      assert.ok(statuses.some((status) => status.disposition === disposition), `missing ${disposition}: ${statuses.map((status) => status.disposition).join(",")}`);
     }
+    for (const id of ["delegation-1", "delegation-2"]) {
+      const dispositions = statuses.filter((status) => status.delegationItemId === id).map((status) => status.disposition);
+      assert.equal(dispositions.at(-1), "completed", `${id} did not finish with the lifecycle status`);
+      assert.equal(dispositions.includes("delivered"), false, `${id} forwarded the result disposition as its terminal status`);
+    }
+    const statusLines = opsLines.filter((line) => line.startsWith("call: delegation-status "));
+    assert.equal(statusLines.filter((line) => line.startsWith("call: delegation-status disposition=completed ")).length, 2, `missing the completed ops-log lines: ${statusLines.join(" | ")}`);
+    assert.equal(statusLines.some((line) => line.includes("disposition=delivered")), false, `the result disposition leaked into delegation-status: ${statusLines.join(" | ")}`);
+    assert.ok(opsLines.includes("call: delegation-result disposition=delivered code=none"), `delegation-result lost the delivered disposition: ${opsLines.join(" | ")}`);
     const stats = h.call.snapshot().stats;
+    assert.equal(stats.statuses.completed, 2);
+    assert.equal(stats.statuses.delivered, undefined);
     assert.equal(stats.statuses.queued, 1);
     assert.equal(stats.completions, 2);
     assert.equal(stats.deliveries, 0, "the shared fixture result carries no speech_delivered proof");

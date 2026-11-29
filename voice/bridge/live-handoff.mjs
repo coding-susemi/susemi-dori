@@ -828,6 +828,11 @@ export function createLiveHandoff(options = {}) {
   // ---------------------------------------------------------------------------------------------
   // FIFO drain: one job per session at a time, in reservation order.
 
+  /** Terminal lifecycle word for a settled job; the result keeps its delivery disposition. */
+  function terminalStatus(disposition) {
+    return disposition === "delivered" || disposition === "no_speech" ? "completed" : disposition;
+  }
+
   function drain(session) {
     if (session.running) return;
     session.running = true;
@@ -868,7 +873,8 @@ export function createLiveHandoff(options = {}) {
           }
           if (!record.settled) {
             settleRecord(record, result);
-            emitStatus(record, result.disposition);
+            // The ops log reports the lifecycle word once; delegation-result keeps delivered/no_speech.
+            emitStatus(record, terminalStatus(result.disposition));
           }
           session.queue = session.queue.filter((entry) => entry !== record);
         }
