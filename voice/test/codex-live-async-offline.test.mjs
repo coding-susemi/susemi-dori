@@ -403,7 +403,13 @@ const countOf = (values, value) => values.filter((entry) => entry === value).len
 // -------------------------------------------------------------------------------------------------
 describe("offline async E2E: queue and status speech", () => {
   it("scenario 1: queues two delegations behind a 127 s job and speaks each transition in order", { timeout: 20_000 }, async () => {
-    const h = await handoffHarness({ bodyOptions: { completionsForPrompt: (count) => (count === 1 ? [{ atMs: 127_000, publish: true }] : [{ atMs: 1_000, publish: true }]) } });
+    const clock = fakeClock();
+    const statusLog = [];
+    const h = await handoffHarness({
+      clock,
+      bodyOptions: { completionsForPrompt: (count) => (count === 1 ? [{ atMs: 127_000, publish: true }] : [{ atMs: 1_000, publish: true }]) },
+      onStatus: (status) => statusLog.push({ delegationItemId: status.delegationItemId, disposition: status.disposition, atMs: clock.now() }),
+    });
     const first = h.created("s1-a", "배포 상태 알려줘");
     await until(() => h.prompts().length === 1, "the first prompt");
     await until(() => h.statusesFor("s1-a").includes("running"), "the first running status");
@@ -416,9 +422,14 @@ describe("offline async E2E: queue and status speech", () => {
     h.clock.advance(119_000);
     await until(() => h.texts().filter((text) => text.includes("아직 본체가 작업 중이야")).length === 1, "the 120 s progress speech");
     assert.equal(h.prompts().length, 1, "progress speech does not write to the body");
-    // The progress sentence is spoken. The plan also asks for a `progress` lifecycle status;
-    // this revision speaks it without emitting that status, so the evidence records the gap
-    // and this assertion stays neutral instead of pinning the defect.
+    // The spoken sentence and the `progress` lifecycle status are one transition: the status is
+    // emitted just before the speech, while the fake clock sits exactly on the 120 s soft notice.
+    assert.deepEqual(h.statusesFor("s1-a"), ["accepted", "running", "progress"], "the 120 s speech carries exactly one progress status");
+    assert.deepEqual(
+      statusLog.filter((entry) => entry.delegationItemId === "s1-a" && entry.disposition === "progress").map((entry) => entry.atMs),
+      [120_000],
+      "progress fires at the 120 s fake-clock point",
+    );
 
     h.clock.advance(7_000);
     await until(() => h.prompts().length === 2, "the second prompt");
@@ -433,11 +444,13 @@ describe("offline async E2E: queue and status speech", () => {
     assert.equal(h.prompts().length, 3, "exactly one prompt per accepted job");
     assert.deepEqual(bodies(h), ["배포 상태 알려줘", "테스트 상태 알려줘", "로그 확인해줘"]);
     // Todo 4 maps the terminal lifecycle token back to `completed`; the result keeps delivered.
-    // A `progress` status, when present, may sit between running and completed.
-    const lifecycle = (id) => h.statusesFor(id).filter((status) => status !== "progress");
-    assert.deepEqual(lifecycle("s1-a"), ["accepted", "running", "completed"]);
-    assert.deepEqual(lifecycle("s1-b"), ["queued", "running", "completed"]);
-    assert.deepEqual(lifecycle("s1-c"), ["queued", "running", "completed"]);
+    // The plan's ordered lifecycle is unfiltered: the slow head job has exactly one `progress`
+    // between `running` and `completed`, and the jobs queued behind it never emit one.
+    assert.deepEqual(h.statusesFor("s1-a"), ["accepted", "running", "progress", "completed"], "head job lifecycle is exactly accepted, running, progress, completed");
+    assert.equal(countOf(h.statusesFor("s1-a"), "progress"), 1, "the head job emits exactly one progress status");
+    assert.deepEqual(h.statusesFor("s1-b"), ["queued", "running", "completed"], "the second job never emits progress while queued");
+    assert.deepEqual(h.statusesFor("s1-c"), ["queued", "running", "completed"], "the third job never emits progress while queued");
+    assert.equal(statusLog.filter((entry) => entry.delegationItemId !== "s1-a" && entry.disposition === "progress").length, 0, "queued jobs never emit a progress status");
     assert.equal(h.appended.filter((event) => frameText(event).startsWith("끝났어.")).length, 3, "one completion speech per job");
   });
 
