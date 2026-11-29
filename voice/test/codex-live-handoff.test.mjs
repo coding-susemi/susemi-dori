@@ -247,6 +247,46 @@ async function drainJobs(h, count, timeoutMs = 10_000) {
   }
 }
 
+/**
+ * Socket-free handoff over a stub client: exactly the three commands a guarded write uses are
+ * answered, and the prompt records the fake-clock instant it reached the wire. The settlement
+ * probe is the only decision input, so a test can pin the pre-write boundary without a socket.
+ */
+function stubHandoff(options = {}) {
+  const clock = options.clock ?? fakeClock();
+  const prompts = [];
+  const statuses = [];
+  const appended = [];
+  const client = {
+    onEvent() { return () => {}; },
+    async request(type, fields) {
+      if (type === "get_state") {
+        return { isStreaming: false, turn_epoch: 5, compacting: false, editor_has_draft: false, paused: false };
+      }
+      if (type === "subscribe") return { cursor: 0 };
+      if (type === "prompt") {
+        prompts.push(clock.now());
+        return options.prompt === undefined ? { disposition: "input_refused" } : options.prompt(fields);
+      }
+      throw new Error(`stub client received unexpected command ${type}`);
+    },
+  };
+  const live = createLiveHandoff({
+    clock,
+    connectBody: async () => ({ client, generation: Symbol("stub-body"), close: () => {} }),
+    appendSpeakable: (event) => { appended.push(event); },
+    beforeBodyWrite: options.beforeBodyWrite ?? (() => undefined),
+    ...(options.settlementProbe === undefined ? {} : { settlementProbe: options.settlementProbe }),
+    onStatus: (status) => { statuses.push(status); },
+  });
+  CLEANUPS.push(() => live.close());
+  const terminal = (id) => statuses
+    .filter((status) => status.delegationItemId === id)
+    .map((status) => status.disposition)
+    .filter((status) => TERMINAL_STATUSES.has(status));
+  return { clock, live, prompts, statuses, appended, terminal };
+}
+
 function isolatedConfirmation(wait, overrides = {}) {
   return {
     channel: { channelId: CONFIRM_CHANNEL, parentId: null, guildId: "guild", isDMBased: false },
@@ -1461,6 +1501,55 @@ describe("live handoff async queue", () => {
     assert.equal(again.speech_delivered, false);
     assert.equal(h.appended.length, framesBefore, "zero append");
     assert.equal(h.prompts().length, 1, "zero prompt");
+  });
+
+  it("(n7) refuses at the deadline when the probe flips settled on the deadline wake", { timeout: 10_000 }, async () => {
+    const clock = fakeClock();
+    let probeCalls = 0;
+    const h = stubHandoff({
+      clock,
+      // Unsettled before the deadline wake, settled for every probe after it: the write-boundary
+      // probe must not be the thing that decides whether an expired budget may still write.
+      settlementProbe: () => {
+        probeCalls += 1;
+        return { unsettledTurn: clock.now() === 0 };
+      },
+    });
+    const pending = h.live.delegationCreated(created("n7-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => probeCalls >= 1);
+    assert.equal(h.prompts.length, 0);
+    clock.advance(HANDOFF_LIMITS.bodyWaitDeadlineMs);
+    const result = await guarded(pending);
+    assert.deepEqual(h.prompts, [], "a settled probe at the deadline must not authorize a write");
+    assert.equal(result.disposition, "guard_refused");
+    assert.equal(result.code, "HANDOFF_GUARD_UNSETTLED");
+    assert.deepEqual(h.terminal("n7-1"), ["guard_refused"], "exactly one terminal status");
+  });
+
+  it("(n8) releases the retry wait when the poll timer wins", { timeout: 10_000 }, async () => {
+    const clock = fakeClock();
+    let probeCalls = 0;
+    const h = stubHandoff({
+      clock,
+      // Reviewer sequence: settled, unsettled (arm one retry turn), then settled for both
+      // write-boundary probes. The retry must release its shutdown wait when the timer wins.
+      settlementProbe: () => {
+        probeCalls += 1;
+        return { unsettledTurn: probeCalls === 2 };
+      },
+    });
+    const pending = h.live.delegationCreated(created("n8-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => probeCalls >= 2);
+    assert.equal(h.live.snapshot().retryWaits, 1, "the retry turn registered one shutdown wait");
+    clock.advance(HANDOFF_LIMITS.idlePollMs);
+    assert.equal(h.live.snapshot().retryWaits, 0, "the winning timer released the retry wait");
+    const result = await guarded(pending);
+    assert.equal(h.prompts.length, 1);
+    assert.equal(h.prompts[0], HANDOFF_LIMITS.idlePollMs, "the prompt followed the one poll turn");
+    assert.equal(result.disposition, "input_refused");
+    assert.deepEqual(h.terminal("n8-1"), ["input_refused"], "exactly one terminal status");
+    assert.equal(h.live.snapshot().retryWaits, 0, "zero retry waits after the job ends, before close");
+    assert.equal(probeCalls, 4, "the probe sequence stayed at two settled read pairs");
   });
 });
 

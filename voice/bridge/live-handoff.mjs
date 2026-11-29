@@ -166,6 +166,15 @@ export function createLiveHandoff(options = {}) {
     timers.add(timer);
   });
   const sleepOrClosed = (ms) => Promise.race([sleep(ms), shutdown.then(() => "closed")]);
+
+  // One call-level reaction on `shutdown` releases every pending retry turn; each turn removes its
+  // own registration when another arm wins. No retry attaches its own reaction to `shutdown`, so a
+  // finished job leaves no wait behind (snapshot().retryWaits returns to zero).
+  const retryWaiters = new Set();
+  shutdown.then(() => {
+    for (const wake of [...retryWaiters]) wake("closed");
+    retryWaiters.clear();
+  });
   const audit = (row) => onAudit(row);
 
   function closedResult(record) {
@@ -618,19 +627,48 @@ export function createLiveHandoff(options = {}) {
     }
   }
 
+  const settleExpired = (startedAt) => startedAt + HANDOFF_LIMITS.bodyWaitDeadlineMs - clock.now() <= 0;
+
   async function waitForSettlement({ record, feed, startedAt = clock.now() }) {
     while (!closed && !record.settled) {
+      // Deadline before probe: a probe that flips settled on the deadline wake must not win.
+      if (settleExpired(startedAt)) return "deadline";
       if (!probeUnsettled()) return "settled";
       const left = startedAt + HANDOFF_LIMITS.bodyWaitDeadlineMs - clock.now();
-      if (left <= 0) return "deadline";
       const wake = await Promise.race([
         feed.next(),
         sleep(Math.min(left, HANDOFF_LIMITS.idlePollMs)).then(() => "poll"),
         shutdown.then(() => "closed"),
       ]);
       if (wake === "closed") return "closed";
+      // After every await, expiry is re-checked before the next probe can report settled.
+      if (settleExpired(startedAt)) return "deadline";
     }
     return "closed";
+  }
+
+  /**
+   * One poll turn of the pre-write wait. The timer, a feed event, the record's settlement or close
+   * releases the turn; the registration is removed in the same turn the wait settles, so a
+   * finished job never holds a retry shutdown wait.
+   */
+  function waitRetryTurn({ record, feed, ms }) {
+    if (closed || record.settled) return Promise.resolve("closed");
+    return new Promise((resolve) => {
+      let done = false;
+      let timer;
+      const finish = (wake) => {
+        if (done) return;
+        done = true;
+        retryWaiters.delete(finish);
+        clock.clearTimeout(timer);
+        resolve(wake);
+      };
+      timer = clock.setTimeout(() => finish("poll"), Math.max(0, ms));
+      retryWaiters.add(finish);
+      void feed.next().then(() => finish("feed"));
+      void record.settledPromise.then(() => finish("settled"));
+    });
   }
 
   async function waitForIdle({ port, feed }) {
@@ -791,7 +829,9 @@ export function createLiveHandoff(options = {}) {
         }
         const settlement = await waitForSettlement({ record, feed, startedAt: settleStartedAt });
         if (settlement === "closed" || closed || record.settled) return closedResult(record);
-        if (settlement === "deadline") {
+        // The wait can be woken by a poll at/after the deadline: re-check expiry before consulting
+        // the probe or admitting the write, so a probe flip cannot authorize an expired write.
+        if (settlement === "deadline" || settleExpired(settleStartedAt)) {
           return refusedGuard(record, text, "HANDOFF_GUARD_UNSETTLED");
         }
         if (closed || record.settled || record.writeAdmitted) return closedResult(record);
@@ -800,12 +840,10 @@ export function createLiveHandoff(options = {}) {
           // spinning microtasks, so timers, I/O and the shared deadline can make progress.
           const retryLeft = settleStartedAt + HANDOFF_LIMITS.bodyWaitDeadlineMs - clock.now();
           if (retryLeft <= 0) continue;
-          const woke = await Promise.race([
-            feed.next(),
-            sleep(Math.min(retryLeft, HANDOFF_LIMITS.idlePollMs)),
-            shutdown.then(() => "closed"),
-          ]);
+          const woke = await waitRetryTurn({ record, feed, ms: Math.min(retryLeft, HANDOFF_LIMITS.idlePollMs) });
           if (woke === "closed" || closed || record.settled) return closedResult(record);
+          // After every await, expiry is re-checked before the next probe or any write.
+          if (settleExpired(settleStartedAt)) return refusedGuard(record, text, "HANDOFF_GUARD_UNSETTLED");
           continue;
         }
         record.clientMessageId = clientMessageId;
@@ -1319,6 +1357,8 @@ export function createLiveHandoff(options = {}) {
       activeJob: activeJob ?? null,
       statuses: { ...statusCounts },
       lastStatus,
+      // Live per-retry shutdown waits; a settled job must report zero.
+      retryWaits: retryWaiters.size,
       settleUnsafe,
     };
   }
