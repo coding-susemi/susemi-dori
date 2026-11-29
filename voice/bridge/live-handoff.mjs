@@ -530,6 +530,7 @@ export function createLiveHandoff(options = {}) {
     const announce = () => {
       announced = true;
       onNotice({ kind: "soft_pending", callEpoch: record.callEpoch, delegationItemId: record.delegationItemId, clientMessageId, elapsedMs: clock.now() - startedAt, say: SAY.pending });
+      emitStatus(record, "progress");
       void speakStatus(record, "progress");
     };
     while (!closed) {

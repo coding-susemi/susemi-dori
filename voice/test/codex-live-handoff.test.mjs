@@ -281,6 +281,7 @@ describe("live handoff delivery", () => {
     assert.equal(h.prompts().length, 1, "exactly one wire prompt frame");
     assert.equal(h.subscriptions(), 1, "subscribe happens before the write");
     assert.deepEqual(statusesFor(h, "dlg_127"), ["accepted", "running"]);
+    assert.equal(h.statuses.filter((status) => status.delegationItemId === "dlg_127" && status.disposition === "progress").length, 0, "no progress status before the 120 s soft notice");
 
     h.clock.advance(40_000);
     await tick();
@@ -291,6 +292,14 @@ describe("live handoff delivery", () => {
     assert.equal(h.notices[0].kind, "soft_pending");
     assert.equal(h.notices[0].clientMessageId, h.prompts()[0].clientMessageId);
     await until(() => h.texts().includes("아직 본체가 작업 중이야. 조금만 더 기다려 줘"));
+    const progressStatuses = h.statuses.filter((status) => status.delegationItemId === "dlg_127" && status.disposition === "progress");
+    assert.equal(progressStatuses.length, 1, "the 120 s soft notice emits exactly one progress status");
+    assert.deepEqual(
+      { queueDepth: progressStatuses[0].queueDepth, position: progressStatuses[0].position },
+      { queueDepth: 1, position: 0 },
+      "the progress status carries the queue depth and position",
+    );
+    assert.deepEqual(statusesFor(h, "dlg_127"), ["accepted", "running", "progress"]);
 
     h.clock.advance(7_000);
     const result = await pending;
@@ -304,7 +313,12 @@ describe("live handoff delivery", () => {
       "아직 본체가 작업 중이야. 조금만 더 기다려 줘",
       "끝났어. 작업이 끝났어.",
     ]);
-    assert.deepEqual(statusesFor(h, "dlg_127"), ["accepted", "running", "completed"]);
+    assert.deepEqual(statusesFor(h, "dlg_127"), ["accepted", "running", "progress", "completed"]);
+    assert.equal(
+      h.statuses.filter((status) => status.delegationItemId === "dlg_127" && status.disposition === "progress").length,
+      1,
+      "the progress status is emitted exactly once and never repeats after completion",
+    );
     assert.equal(
       h.statuses.filter((status) => status.delegationItemId === "dlg_127" && status.disposition === "completed").length,
       1,

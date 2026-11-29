@@ -1357,6 +1357,34 @@ describe("Korean realtime call lifecycle", () => {
     await h.call.stop();
   });
 
+  it("mirrors the handoff progress status into the ops log of a long-running job", async () => {
+    let release;
+    const runningJob = new Promise((resolveJob) => { release = resolveJob; });
+    const h = harness({
+      handoff: {
+        result: () => runningJob.then(() => ({ disposition: "delivered", clientMessageId: "voice-msg-progress", speech_delivered: true })),
+      },
+    });
+    await h.call.start();
+    const opsLines = [];
+    registerCallLogging(h.call, { line: (message) => opsLines.push(message), fail: () => {}, close: () => {} });
+    const running = onceEvent(h.call, "delegation-status", (status) => status.disposition === "running");
+    const result = onceEvent(h.call, "delegation-result", (value) => value.delegationItemId === "delegation-progress");
+    h.rtc.emit("event", { kind: "delegation.created", delegationItemId: "delegation-progress", text: "긴 작업" });
+    await running;
+    assert.equal(opsLines.filter((line) => line.includes("disposition=progress")).length, 0, "no progress line before the handoff reports it");
+    // The handoff calls this same callback once at its 120 s soft notice while the job still runs.
+    h.handoff.calls.options.onStatus({ disposition: "progress", callEpoch: 1, delegationItemId: "delegation-progress", queueDepth: 1, position: 0 });
+    const progressLines = opsLines.filter((line) => line.startsWith("call: delegation-status disposition=progress "));
+    assert.equal(progressLines.length, 1, `the progress status was not logged: ${opsLines.join(" | ")}`);
+    assert.equal(progressLines[0], "call: delegation-status disposition=progress queue=1 position=0");
+    assert.equal(h.call.snapshot().stats.statuses.progress, 1, "the call counted the progress status once");
+    release();
+    assert.equal((await result).disposition, "delivered");
+    assert.equal(opsLines.filter((line) => line.startsWith("call: delegation-status disposition=progress ")).length, 1, "the progress line is not repeated after completion");
+    await h.call.stop();
+  });
+
   it("serializes the guard lane and refuses the same turn id reported fresh twice", async () => {
     let active = 0;
     let maxActive = 0;
