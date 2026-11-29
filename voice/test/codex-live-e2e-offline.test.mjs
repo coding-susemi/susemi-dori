@@ -273,7 +273,7 @@ function fakeRtc(order = []) {
 
 function fakeAppServer(order = []) {
   const bus = new EventEmitter();
-  const calls = { start: 0, startThread: 0, startRealtime: 0, close: 0, confirmBackingGuard: 0, params: null };
+  const calls = { start: 0, startThread: 0, startRealtime: 0, close: 0, confirmBackingGuard: 0, backingGuardState: 0, params: null };
   let guardSequence = 0;
   const app = {
     closed: false,
@@ -293,6 +293,11 @@ function fakeAppServer(order = []) {
       calls.confirmBackingGuard += 1;
       guardSequence += 1;
       return { threadId: "thread-1", turnId: `turn-e2e-${guardSequence}`, status: "interrupted", items: 0 };
+    },
+    backingGuardState() {
+      // The fake broker reports the same post-settlement view the strict guard returns.
+      calls.backingGuardState += 1;
+      return { armed: true, unsafe: false, unsettled: false };
     },
     async close() { calls.close += 1; order.push("appServer.close"); app.closed = true; bus.emit("closed"); },
   };
@@ -593,17 +598,19 @@ describe("offline E2E: backing-thread guard", () => {
     const clock = fakeClock();
     const body = await startBody({ clock, completions: [{ atMs: 1_000, publish: true }] });
     const appended = [];
-    let connectEntered = false;
+    let guardEntered = false;
     const live = createLiveHandoff({
       clock,
-      connectBody: async () => {
-        connectEntered = true;
+      connectBody: body.connectBody,
+      appendSpeakable: (event) => { appended.push(event); },
+      beforeBodyWrite: async () => {
+        guardEntered = true;
         const settlement = await guardPromise;
         assert.equal(settlement.status, "interrupted");
         assert.equal(settlement.items, 0);
-        return body.connectBody();
+        return true;
       },
-      appendSpeakable: (event) => { appended.push(event); },
+      settlementProbe: () => ({ unsettledTurn: false }),
     });
     CLEANUPS.push(() => live.close());
 
@@ -611,7 +618,7 @@ describe("offline E2E: backing-thread guard", () => {
       { kind: "delegation.created", delegationItemId: "dlg-hold", text: "배포 상태 알려줘" },
       { callEpoch: 1, bodySession: BODY_SESSION },
     );
-    await until(() => connectEntered, "the handoff reaches the pre-write hold");
+    await until(() => guardEntered, "the handoff reaches the pre-write guard");
     assert.equal(body.received.length, 0, "no body command crosses the seam before settlement");
 
     const opened = await app.startRealtime({ sdp: "v=0\r\no=loopback-offer\r\ns=-\r\n", mediaReady: async () => true });
@@ -620,8 +627,21 @@ describe("offline E2E: backing-thread guard", () => {
     clock.advance(1_000);
     const delivered = await guarded(pending, 5_000, "the held delegation result");
     assert.equal(delivered.disposition, "delivered");
-    assert.equal(appended.length, 1);
-    assert.equal(appended[0].channel, "speakable");
+    // Receipt -> running -> completion frame classification; the answer body is lossless.
+    const frames = appended.map((event) => ({
+      type: event.type,
+      channel: event.channel,
+      text: event.content?.[0]?.text,
+      bytes: Buffer.byteLength(event.content?.[0]?.text ?? "", "utf8"),
+    }));
+    assert.deepEqual(frames.map((frame) => frame.text), ["알겠어, 맡아둘게.", "이제 시작할게.", "끝났어. 작업이 끝났어."]);
+    for (const frame of frames) {
+      assert.equal(frame.type, "delegation.context.append");
+      assert.equal(frame.channel, "speakable");
+      assert.ok(frame.bytes <= 500, `frame exceeds the 500-byte wire ceiling: ${frame.bytes}`);
+    }
+    assert.match(frames[2].text, /작업이 끝났어/u, "the completion frame carries the answer body");
+    assert.equal(body.prompts().length, 1, "one prompt for the single job");
 
     const log = readJsonl(fixture.logPath);
     const interrupts = log.filter((entry) => entry.type === "turn-interrupt");
@@ -668,7 +688,7 @@ function emitDelegation(rtc, id, text) {
 }
 
 describe("offline E2E: handoff through the live call", () => {
-  it("delivers a 127 s turn through 200+ pages with a soft notice and one wire prompt", { timeout: 20_000 }, async () => {
+  it("delivers a 127 s turn through 200+ pages with a soft notice and classified status frames", { timeout: 20_000 }, async () => {
     const clock = fakeClock();
     const body = await startBody({
       clock,
@@ -699,8 +719,20 @@ describe("offline E2E: handoff through the live call", () => {
     const result = await guarded(delivered, 5_000, "the 127 s delivery");
     assert.equal(result.clientMessageId, body.prompts()[0].clientMessageId);
     assert.ok(body.pages() > 1, `the 200+ entry history was paged (pages=${body.pages()})`);
-    assert.equal(h.rtcCalls.sendEvent.length, 1);
-    assert.equal(h.rtcCalls.sendEvent[0].type, "delegation.context.append");
+    // Receipt -> running -> progress -> completion; every frame stays under the wire ceiling.
+    const frames = h.rtcCalls.sendEvent;
+    assert.deepEqual(frames.map((event) => event.content[0].text), [
+      "알겠어, 맡아둘게.",
+      "이제 시작할게.",
+      "아직 본체가 작업 중이야. 조금만 더 기다려 줘",
+      "끝났어. 작업이 끝났어.",
+    ]);
+    for (const event of frames) {
+      assert.equal(event.type, "delegation.context.append");
+      assert.equal(event.channel, "speakable");
+      assert.ok(Buffer.byteLength(event.content[0].text, "utf8") <= 500, "a status frame crossed the 500-byte ceiling");
+    }
+    assert.match(frames.at(-1).content[0].text, /작업이 끝났어/u, "the completion frame carries the answer body");
     assert.equal(body.prompts().length, 1, "no resend after the repeated delegation");
     await h.call.stop();
   });
@@ -716,15 +748,30 @@ describe("offline E2E: handoff through the live call", () => {
     await until(() => body.prompts().length === 1, "the body prompt");
     await until(() => clock.pending() >= 3, "the handoff observation timers");
     clock.advance(120_000);
-    assert.equal(h.rtcCalls.sendEvent.length, 0, "no append before the completion");
+    await until(() => h.rtcCalls.sendEvent.length === 3, "the receipt, running, and progress frames");
+    const beforeCompletion = h.rtcCalls.sendEvent;
+    const beforeCompletionCount = beforeCompletion.length;
+    assert.deepEqual(beforeCompletion.map((event) => event.content[0].text), [
+      "알겠어, 맡아둘게.",
+      "이제 시작할게.",
+      "아직 본체가 작업 중이야. 조금만 더 기다려 줘",
+    ], "only receipt, running, and progress frames precede the completion");
+    assert.equal(beforeCompletion.some((event) => event.content[0].text.includes(answer)), false, "the answer body never appears before the completion");
     clock.advance(479_000);
     const result = await guarded(delivered, 5_000, "the 599 s delivery");
     assert.equal(result.disposition, "delivered");
     assert.ok(body.pages() > 1, `the 200+ entry history was paged (pages=${body.pages()})`);
     const appended = h.rtcCalls.sendEvent;
-    assert.equal(appended.length, 2);
-    assert.deepEqual(appended.map((event) => Buffer.byteLength(event.content[0].text, "utf8")), [498, 3]);
-    assert.equal(appended.map((event) => event.content[0].text).join(""), answer);
+    for (const event of appended) {
+      assert.equal(event.type, "delegation.context.append");
+      assert.equal(event.channel, "speakable");
+      assert.ok(Buffer.byteLength(event.content[0].text, "utf8") <= 500, "a status frame crossed the 500-byte ceiling");
+    }
+    const completionFrames = appended.slice(beforeCompletionCount);
+    assert.equal(completionFrames[0].content[0].text, "끝났어.", "the completion status frame leads the answer");
+    const answerFrames = completionFrames.slice(1);
+    assert.deepEqual(answerFrames.map((event) => Buffer.byteLength(event.content[0].text, "utf8")), [498, 3]);
+    assert.equal(answerFrames.map((event) => event.content[0].text).join(""), answer, "the 501-byte answer body is lossless");
     assert.equal(body.prompts().length, 1);
     await h.call.stop();
   });
