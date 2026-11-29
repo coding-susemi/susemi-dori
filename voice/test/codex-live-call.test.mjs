@@ -63,6 +63,20 @@ function onceEventWithin(call, event, timeoutMs, label) {
   });
 }
 
+/**
+ * Bounded turn-based wait for the offline harness: each turn is one macrotask. Every state here
+ * is reached within a handful of turns, so a lost event fails the test at the cap instead of
+ * polling forever; no real-time sleep is involved.
+ */
+async function waitFor(predicate, label, limit = 1_000) {
+  for (let turn = 0; turn < limit; turn += 1) {
+    if (predicate()) return;
+    await new Promise(setImmediate);
+  }
+  if (predicate()) return;
+  assert.fail(`timed out after ${limit} turns waiting for ${label}`);
+}
+
 function fakeDuplex() {
   const bus = new EventEmitter();
   const calls = { open: null, write: [], stop: [], detach: 0, close: 0 };
@@ -1575,6 +1589,13 @@ describe("Korean realtime call lifecycle", () => {
     await absent.call.stop();
   });
 
+  it("fails a lost result at the finite wait cap instead of polling forever", async () => {
+    await assert.rejects(
+      waitFor(() => false, "a delegation-result that never arrives", 5),
+      /timed out after 5 turns waiting for a delegation-result that never arrives/u,
+    );
+  });
+
   it("caps the call-side terminal map at 128 and ignores a pruned re-receipt", async () => {
     let turn = 0;
     const h = harness({
@@ -1588,7 +1609,7 @@ describe("Korean realtime call lifecycle", () => {
     h.call.on("delegation-result", (result) => results.push(result));
     for (let index = 0; index < 129; index += 1) {
       h.rtc.emit("event", { kind: "delegation.created", delegationItemId: `m-${index}`, text: `작업 ${index}` });
-      while (results.length <= index) await new Promise(setImmediate);
+      await waitFor(() => results.length > index, `delegation-result for m-${index}`);
     }
     const snapshot = h.call.snapshot();
     assert.equal(snapshot.delegated.length, 128);
@@ -1631,7 +1652,7 @@ describe("Korean realtime call lifecycle", () => {
     h.call.on("delegation-result", (result) => events.push(result));
     for (const [id, text] of [["s-origin", "원래 작업"], ["s-alias", "같은 작업"], ["s-full", "가득 참"]]) {
       h.rtc.emit("event", { kind: "delegation.created", delegationItemId: id, text });
-      while (!events.some((event) => event.delegationItemId === id)) await new Promise(setImmediate);
+      await waitFor(() => events.some((event) => event.delegationItemId === id), `delegation-result for ${id}`);
     }
     const stats = h.call.snapshot().stats;
     assert.equal(stats.completions, 1);
@@ -1667,9 +1688,9 @@ describe("Korean realtime call lifecycle", () => {
     const results = [];
     h.call.on("delegation-result", (result) => results.push(result));
     h.rtc.emit("event", { kind: "delegation.created", delegationItemId: "alias-a", text: "원래 작업" });
-    while (!results.some((result) => result.delegationItemId === "alias-a")) await new Promise(setImmediate);
+    await waitFor(() => results.some((result) => result.delegationItemId === "alias-a"), "delegation-result for alias-a");
     h.rtc.emit("event", { kind: "delegation.created", delegationItemId: "alias-b", text: "같은 작업" });
-    while (!results.some((result) => result.delegationItemId === "alias-b")) await new Promise(setImmediate);
+    await waitFor(() => results.some((result) => result.delegationItemId === "alias-b"), "delegation-result for alias-b");
     const keys = h.call.snapshot().delegated.map((row) => row.key);
     assert.ok(keys.some((key) => key.endsWith(":alias-a")));
     assert.equal(keys.some((key) => key.endsWith(":alias-b")), false, "an untombstoned alias stayed in the delegated map");

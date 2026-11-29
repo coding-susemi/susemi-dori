@@ -233,6 +233,9 @@ async function harness(t, options = {}) {
 
 const created = (id, text) => ({ kind: "delegation.created", delegationItemId: id, text });
 const statusesFor = (h, id) => h.statuses.filter((status) => status.delegationItemId === id).map((status) => status.disposition);
+/** Every status that ends a record's lifecycle; a record may emit exactly one of these. */
+const TERMINAL_STATUSES = new Set(["completed", "failed", "guard_refused", "connect_failed", "body_paused", "body_busy", "outcome_unknown", "queue_full", "input_refused", "ask_again", "closed"]);
+const terminalStatusesFor = (h, id) => statusesFor(h, id).filter((status) => TERMINAL_STATUSES.has(status));
 const framesFor = (h, id) => h.appended.filter((event) => event.delegation_item_id === id).map((event) => event.content[0].text);
 
 /** Drains `count` FIFO jobs one completion at a time (each prompt completes after 1 s). */
@@ -1069,6 +1072,69 @@ describe("live handoff async queue", () => {
     assert.equal(h.prompts().length, 1, "zero prompt for the unsettled turn");
   });
 
+  it("(n4) a guard throw after settleUnsafe and close keeps one terminal status", { timeout: 15_000 }, async (t) => {
+    let rejectGuard;
+    const h = await harness(t, {
+      beforeBodyWrite: () => new Promise((_resolve, reject) => { rejectGuard = reject; }),
+    });
+    const pending = h.live.delegationCreated(created("n4-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => rejectGuard !== undefined);
+    await h.live.snapshot().settleUnsafe({ code: "TURN_UNSAFE", reason: "unsafe_event" });
+    h.live.close();
+    const guardError = new Error("guard saw the unsafe turn while pending");
+    guardError.code = "BACKING_ITEM_MISSING";
+    rejectGuard(guardError);
+    const result = await guarded(pending);
+    await tick();
+    await tick();
+    assert.equal(result.disposition, "guard_refused");
+    assert.equal(result.code, "TURN_UNSAFE", "the first settlement keeps its result");
+    assert.deepEqual(terminalStatusesFor(h, "n4-1"), ["guard_refused"], "exactly one terminal status per record");
+  });
+
+  it("(n5) re-probes in the prompt tick and never writes into a fresh unsettled turn", { timeout: 15_000 }, async (t) => {
+    let probeCalls = 0;
+    let settledAgain = false;
+    let probesAtPrompt = 0;
+    const h = await harness(t, {
+      settlementProbe: () => {
+        probeCalls += 1;
+        return { unsettledTurn: probeCalls > 1 && !settledAgain };
+      },
+      promptPlan: () => { probesAtPrompt = probeCalls; return "normal"; },
+      completionAtMs: 1_000,
+    });
+    const pending = h.live.delegationCreated(created("n5-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => probeCalls >= 2 || h.prompts().length > 0, 2_000);
+    assert.ok(probeCalls >= 2, "the pre-write probe did not run again in the write tick");
+    assert.equal(h.prompts().length, 0, "a prompt was written into an unsettled turn");
+    settledAgain = true;
+    h.wakeState({});
+    await until(() => h.prompts().length === 1);
+    assert.ok(probesAtPrompt >= 2, "the prompt was not preceded by a same-tick re-probe");
+    h.clock.advance(1_000);
+    assert.equal((await pending).disposition, "delivered");
+    assert.deepEqual(terminalStatusesFor(h, "n5-1"), ["completed"], "exactly one terminal status per record");
+  });
+
+  it("(n6) a fresh turn does not restart the pre-write settlement deadline", { timeout: 15_000 }, async (t) => {
+    let probeCalls = 0;
+    const h = await harness(t, {
+      settlementProbe: () => {
+        probeCalls += 1;
+        return { unsettledTurn: probeCalls !== 1 };
+      },
+    });
+    const pending = h.live.delegationCreated(created("n6-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    await until(() => probeCalls >= 2);
+    h.clock.advance(HANDOFF_LIMITS.bodyWaitDeadlineMs);
+    const result = await guarded(pending);
+    assert.equal(result.disposition, "guard_refused");
+    assert.equal(result.code, "HANDOFF_GUARD_UNSETTLED");
+    assert.equal(h.prompts().length, 0);
+    assert.deepEqual(terminalStatusesFor(h, "n6-1"), ["guard_refused"], "exactly one terminal status per record");
+  });
+
   it("(o) reports connect_failed once and keeps the call live for the next request", { timeout: 15_000 }, async (t) => {
     let attempts = 0;
     const h = await harness(t, {
@@ -1406,6 +1472,44 @@ describe("live handoff teardown", () => {
     const result = await guarded(pending);
     assert.equal(result.disposition, "closed");
     assert.equal(h.prompts().length, 1);
+  });
+
+  it("settles a throwing connection close into a typed notice, never an unhandled rejection", { timeout: 10_000 }, async (t) => {
+    let release;
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const h = await harness(t, {
+        beforeBodyWrite: () => new Promise((resolve) => { release = resolve; }),
+        connectFactory: (fake) => async () => {
+          const socket = await connectPlain(fake.path);
+          return {
+            client: createClient(socket, { timeoutMs: 2_000 }),
+            socket,
+            generation: Symbol("body-generation-close"),
+            close: () => {
+              socket.destroy();
+              const error = new Error("adapter close exploded");
+              error.code = "CLOSE_EXPLODED";
+              throw error;
+            },
+          };
+        },
+      });
+      const pending = h.live.delegationCreated(created("close-throw", "배포"), { callEpoch: 1, bodySession: "sess" });
+      await until(() => release !== undefined);
+      h.live.close();
+      const result = await guarded(pending);
+      assert.equal(result.disposition, "closed");
+      await tick();
+      await tick();
+      assert.deepEqual(unhandled, [], "a throwing adapter close surfaced as an unhandled rejection");
+      assert.equal(h.notices.filter((notice) => notice.kind === "connection_close_failed" && notice.code === "CLOSE_EXPLODED").length, 1);
+      assert.equal(h.audit.filter((row) => row.kind === "connection_close_failed" && row.code === "CLOSE_EXPLODED").length, 1);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("rejects a new delegation after close with one typed code", { timeout: 10_000 }, async (t) => {

@@ -10,8 +10,9 @@
 // `delegation.context.append`. Each job keeps the single-write path: one pre-reserved
 // clientMessageId, one wire `prompt` frame, and an uncertain write is reconciled by reading the
 // delivery record back, never by resending. `beforeBodyWrite` is awaited before the actual
-// `prompt`; the handoff then re-checks closing/settlement synchronously and refuses to write while
-// a turn is unsettled. close() settles every in-flight delegation exactly once as
+// `prompt`; the handoff then re-checks closing/settlement and probes the backing guard in the same
+// synchronous tick as the prompt frame, and refuses to write while a turn is unsettled. close()
+// settles every in-flight delegation exactly once as
 // { disposition: "closed" } and rejects later ones with HANDOFF_CLOSED.
 import { randomUUID } from "node:crypto";
 import { BodyEndpointError } from "../src/adapters/body-endpoint/errors.mjs";
@@ -259,10 +260,20 @@ export function createLiveHandoff(options = {}) {
       code: typeof error?.code === "string" ? error.code : "HANDOFF_INTERNAL_ERROR",
       speech_delivered: false,
     };
-    if (!record.settled) {
-      settleRecord(record, result);
-      emitStatus(record, "failed");
-    }
+    if (!record.settled) settleOnce(record, result, "failed");
+    return result;
+  }
+
+  /**
+   * Settle a record and emit its lifecycle status exactly once. Settlement is synchronous, so the
+   * settled check, the result and the status cannot interleave with another terminal path; a path
+   * that loses the race returns the first result and never emits a second terminal status. The
+   * status is emitted only after `settled` is marked.
+   */
+  function settleOnce(record, result, disposition) {
+    if (record.settled) return record.result;
+    settleRecord(record, result);
+    emitStatus(record, disposition);
     return result;
   }
 
@@ -607,8 +618,7 @@ export function createLiveHandoff(options = {}) {
     }
   }
 
-  async function waitForSettlement({ record, feed }) {
-    const startedAt = clock.now();
+  async function waitForSettlement({ record, feed, startedAt = clock.now() }) {
     while (!closed && !record.settled) {
       if (!probeUnsettled()) return "settled";
       const left = startedAt + HANDOFF_LIMITS.bodyWaitDeadlineMs - clock.now();
@@ -662,6 +672,14 @@ export function createLiveHandoff(options = {}) {
   }
 
   function refusedGuard(record, text, code, message) {
+    // The guard can throw after settleUnsafe/close already settled this record while
+    // `beforeBodyWrite` was pending; that first result owns the one terminal status.
+    if (record.settled) return record.result;
+    if (closed) {
+      const result = closedResult(record);
+      settleRecord(record, result);
+      return result;
+    }
     const result = {
       disposition: "guard_refused",
       code,
@@ -671,9 +689,7 @@ export function createLiveHandoff(options = {}) {
       text,
       speech_delivered: false,
     };
-    settleRecord(record, result);
-    emitStatus(record, "guard_refused");
-    return result;
+    return settleOnce(record, result, "guard_refused");
   }
 
   async function execute(record, text) {
@@ -760,17 +776,25 @@ export function createLiveHandoff(options = {}) {
         }
         return current;
       }
-      // Same tick as the write: a close, a settle, or a fresh turn between the guard and here blocks it.
-      if (closed || record.settled || record.writeAdmitted) return closedResult(record);
-      const settlement = await waitForSettlement({ record, feed });
-      if (settlement === "closed" || closed || record.settled) return closedResult(record);
-      if (settlement === "deadline") {
-        return refusedGuard(record, text, "HANDOFF_GUARD_UNSETTLED");
-      }
-
+      // Wait for a settled body, then probe once more in the very same synchronous tick as the
+      // prompt frame: no await may run between that probe and `tracked.request("prompt")`. If a
+      // fresh turn appeared in the gap, do not write and wait for its settlement instead.
       const clientMessageId = `voice-${randomUUID()}`;
-      record.clientMessageId = clientMessageId;
-      record.writeAdmitted = true;
+      // One deadline for the whole pre-write wait: a fresh turn must not restart the 600 s window.
+      const settleStartedAt = clock.now();
+      for (;;) {
+        const settlement = await waitForSettlement({ record, feed, startedAt: settleStartedAt });
+        if (settlement === "closed" || closed || record.settled) return closedResult(record);
+        if (settlement === "deadline") {
+          return refusedGuard(record, text, "HANDOFF_GUARD_UNSETTLED");
+        }
+        if (closed || record.settled || record.writeAdmitted) return closedResult(record);
+        if (probeUnsettled()) continue;
+        record.clientMessageId = clientMessageId;
+        record.writeAdmitted = true;
+        break;
+      }
+      // admit() reaches tracked.request("prompt") before its first await; the write starts now.
       const admission = await admit({ tracked, port, text, clientMessageId });
       if (admission.disposition === "held") {
         record.state = "held";
@@ -872,11 +896,8 @@ export function createLiveHandoff(options = {}) {
           } catch (error) {
             result = closed ? closedResult(record) : failRecord(record, error);
           }
-          if (!record.settled) {
-            settleRecord(record, result);
-            // The ops log reports the lifecycle word once; delegation-result keeps delivered/no_speech.
-            emitStatus(record, terminalStatus(result.disposition));
-          }
+          // The ops log reports the lifecycle word once; delegation-result keeps delivered/no_speech.
+          settleOnce(record, result, terminalStatus(result.disposition));
           session.queue = session.queue.filter((entry) => entry !== record);
         }
       } finally {
@@ -1174,6 +1195,21 @@ export function createLiveHandoff(options = {}) {
     return { disposition: "barge_in_no_cancel", cancelled: false };
   }
 
+  /** Adapter teardown must never turn a throwing connection close into an unhandled rejection. */
+  function closeConnectionQuietly(conn) {
+    try {
+      conn.close?.();
+    } catch (error) {
+      const row = {
+        kind: "connection_close_failed",
+        code: typeof error?.code === "string" && error.code !== "" ? error.code : "HANDOFF_CLOSE_FAILED",
+        message: typeof error?.message === "string" ? error.message : String(error),
+      };
+      try { onNotice(row); } catch { /* a listener must not break teardown */ }
+      try { audit(row); } catch { /* audit is best effort */ }
+    }
+  }
+
   function close() {
     if (closed) return;
     closed = true;
@@ -1186,7 +1222,9 @@ export function createLiveHandoff(options = {}) {
     }
     sink.close();
     for (const pending of connections.values()) {
-      Promise.resolve(pending).then((conn) => conn.close?.(), () => {});
+      // No `await` in close(): every close runs before this function returns, and a throw is
+      // reported as a typed notice/audit row instead of a rejected promise nobody handles.
+      void Promise.resolve(pending).then((conn) => closeConnectionQuietly(conn), () => {});
     }
     connections.clear();
   }
@@ -1212,15 +1250,14 @@ export function createLiveHandoff(options = {}) {
       for (const record of [...session.order]) {
         if (record.settled) continue;
         if (record === guardRecord) {
-          settleRecord(record, {
+          settleOnce(record, {
             disposition: "guard_refused",
             code,
             ...(reason === undefined ? {} : { reason }),
             callEpoch: record.callEpoch,
             delegationItemId: record.delegationItemId,
             speech_delivered: false,
-          });
-          emitStatus(record, "guard_refused");
+          }, "guard_refused");
         } else {
           settleRecord(record, closedResult(record));
         }
