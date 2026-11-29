@@ -1403,6 +1403,41 @@ describe("live handoff async queue", () => {
     });
   }
 
+  it("(y2b) a probe that keeps alternating cannot skip the shared deadline or spin the loop", { timeout: 20_000 }, async (t) => {
+    let probeCalls = 0;
+    let guardCalls = 0;
+    let steps = 0;
+    const h = await harness(t, {
+      // Settled on every even probe and a fresh unsettled turn on every odd one: the two probes
+      // that guard the write flip forever, so a check that runs only after an unsettled probe is
+      // never reached. The 600 s window still belongs to the job.
+      settlementProbe: () => {
+        probeCalls += 1;
+        return { unsettledTurn: probeCalls % 2 === 1 };
+      },
+      beforeBodyWrite: () => { guardCalls += 1; },
+    });
+    let result;
+    const pending = h.live.delegationCreated(created("y2b-1", "배포"), { callEpoch: 1, bodySession: "sess" });
+    pending.then((value) => { result = value; }, () => {});
+    await until(() => guardCalls === 1);
+    // Each step releases the retry path's one poll turn; 60 x 10 s crosses the 600 s deadline while
+    // keeping the fake-clock iterations (and the probe count) bounded.
+    const stepMs = HANDOFF_LIMITS.bodyWaitDeadlineMs / 60;
+    for (let step = 0; step < 90 && result === undefined; step += 1) {
+      steps += 1;
+      h.clock.advance(stepMs);
+      await tick();
+    }
+    assert.ok(result !== undefined, "the job never reached the shared 600 s deadline");
+    assert.equal(result.disposition, "guard_refused");
+    assert.equal(result.code, "HANDOFF_GUARD_UNSETTLED");
+    assert.equal(h.prompts().length, 0, "an unsettled turn must never receive a prompt");
+    assert.deepEqual(terminalStatusesFor(h, "y2b-1"), ["guard_refused"], "exactly one terminal status");
+    assert.ok(steps >= 60, `the deadline was not actually crossed (${steps} steps)`);
+    assert.ok(probeCalls <= 3 * steps + 8, `the retry path spun: ${probeCalls} probes over ${steps} steps`);
+  });
+
   it("(y3) ends guard_refused with zero wire prompts when no guard hook exists", { timeout: 10_000 }, async (t) => {
     const h = await harness(t, { noGuard: true });
     const result = await h.live.delegationCreated(created("y3-1", "배포"), { callEpoch: 1, bodySession: "sess" });
@@ -1507,6 +1542,48 @@ describe("live handoff teardown", () => {
       assert.deepEqual(unhandled, [], "a throwing adapter close surfaced as an unhandled rejection");
       assert.equal(h.notices.filter((notice) => notice.kind === "connection_close_failed" && notice.code === "CLOSE_EXPLODED").length, 1);
       assert.equal(h.audit.filter((row) => row.kind === "connection_close_failed" && row.code === "CLOSE_EXPLODED").length, 1);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("(close-null) a null-prototype close() throw is reported safely and rejects nothing", { timeout: 10_000 }, async (t) => {
+    let release;
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const h = await harness(t, {
+        beforeBodyWrite: () => new Promise((resolve) => { release = resolve; }),
+        connectFactory: (fake) => async () => {
+          const socket = await connectPlain(fake.path);
+          return {
+            client: createClient(socket, { timeoutMs: 2_000 }),
+            socket,
+            generation: Symbol("body-generation-close-null"),
+            close: () => {
+              socket.destroy();
+              // String(Object.create(null)) itself throws: the notice builder must not.
+              throw Object.create(null);
+            },
+          };
+        },
+      });
+      const pending = h.live.delegationCreated(created("close-null", "배포"), { callEpoch: 1, bodySession: "sess" });
+      await until(() => release !== undefined);
+      h.live.close();
+      const result = await guarded(pending);
+      assert.equal(result.disposition, "closed");
+      await tick();
+      await tick();
+      const notices = h.notices.filter((notice) => notice.kind === "connection_close_failed");
+      assert.equal(notices.length, 1, "exactly one typed teardown notice");
+      assert.equal(notices[0].code, "HANDOFF_CLOSE_FAILED");
+      assert.equal(notices[0].message, "non-stringifiable-error");
+      const auditRows = h.audit.filter((row) => row.kind === "connection_close_failed");
+      assert.equal(auditRows.length, 1, "exactly one typed audit row");
+      assert.equal(auditRows[0].message, "non-stringifiable-error");
+      assert.deepEqual(unhandled, [], "a null-prototype close surfaced as an unhandled rejection");
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }

@@ -783,13 +783,31 @@ export function createLiveHandoff(options = {}) {
       // One deadline for the whole pre-write wait: a fresh turn must not restart the 600 s window.
       const settleStartedAt = clock.now();
       for (;;) {
+        if (closed || record.settled) return closedResult(record);
+        if (settleStartedAt + HANDOFF_LIMITS.bodyWaitDeadlineMs - clock.now() <= 0) {
+          // The deadline belongs to this whole pre-write wait, not to the latest probe result: a
+          // fresh turn must neither restart it nor let a flipping probe skip the check.
+          return refusedGuard(record, text, "HANDOFF_GUARD_UNSETTLED");
+        }
         const settlement = await waitForSettlement({ record, feed, startedAt: settleStartedAt });
         if (settlement === "closed" || closed || record.settled) return closedResult(record);
         if (settlement === "deadline") {
           return refusedGuard(record, text, "HANDOFF_GUARD_UNSETTLED");
         }
         if (closed || record.settled || record.writeAdmitted) return closedResult(record);
-        if (probeUnsettled()) continue;
+        if (probeUnsettled()) {
+          // A probe that alternates settled/unsettled must yield: wait one poll turn instead of
+          // spinning microtasks, so timers, I/O and the shared deadline can make progress.
+          const retryLeft = settleStartedAt + HANDOFF_LIMITS.bodyWaitDeadlineMs - clock.now();
+          if (retryLeft <= 0) continue;
+          const woke = await Promise.race([
+            feed.next(),
+            sleep(Math.min(retryLeft, HANDOFF_LIMITS.idlePollMs)),
+            shutdown.then(() => "closed"),
+          ]);
+          if (woke === "closed" || closed || record.settled) return closedResult(record);
+          continue;
+        }
         record.clientMessageId = clientMessageId;
         record.writeAdmitted = true;
         break;
@@ -1195,16 +1213,34 @@ export function createLiveHandoff(options = {}) {
     return { disposition: "barge_in_no_cancel", cancelled: false };
   }
 
+  /** `String()` throws for a null-prototype value; teardown still needs one safe audit line. */
+  function safeErrorText(error) {
+    try {
+      return String(error);
+    } catch {
+      return "non-stringifiable-error";
+    }
+  }
+
+  /** One typed teardown row; a hostile thrown value must not throw again inside teardown. */
+  function closeFailureRow(error) {
+    try {
+      return {
+        kind: "connection_close_failed",
+        code: typeof error?.code === "string" && error.code !== "" ? error.code : "HANDOFF_CLOSE_FAILED",
+        message: typeof error?.message === "string" ? error.message : safeErrorText(error),
+      };
+    } catch {
+      return { kind: "connection_close_failed", code: "HANDOFF_CLOSE_FAILED", message: "non-stringifiable-error" };
+    }
+  }
+
   /** Adapter teardown must never turn a throwing connection close into an unhandled rejection. */
   function closeConnectionQuietly(conn) {
     try {
       conn.close?.();
     } catch (error) {
-      const row = {
-        kind: "connection_close_failed",
-        code: typeof error?.code === "string" && error.code !== "" ? error.code : "HANDOFF_CLOSE_FAILED",
-        message: typeof error?.message === "string" ? error.message : String(error),
-      };
+      const row = closeFailureRow(error);
       try { onNotice(row); } catch { /* a listener must not break teardown */ }
       try { audit(row); } catch { /* audit is best effort */ }
     }
