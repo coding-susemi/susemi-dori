@@ -1,0 +1,198 @@
+import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai';
+import { readFileSync } from 'node:fs';
+import { noticePrefix, createDiscordTransport, createTrace } from './config.mjs';
+import { Type } from 'typebox';
+import { loadRuntime } from './runtime.mjs';
+
+const provider = 'dori-google';
+function parts(message) {
+  const blocks = typeof message.content === 'string' ? [{type:'text', text:message.content}] : message.content;
+  return blocks.flatMap(b => b.type === 'image'
+    ? [{ type:'image', data:b.data, mimeType:b.mimeType }]
+    : b.type === 'text' ? [{type:'text', text:b.text}] : []);
+}
+
+function schema(value) {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(schema);
+  const copy = Object.fromEntries(Object.entries(value).map(([k,v]) => [k, schema(v)]));
+  if (copy.type === 'array' && !copy.items) copy.items = {};
+  return copy;
+}
+
+export default async function register(pi, config, {transport=createDiscordTransport(config)} = {}) {
+  const { profile, agyBin, bootBrief, stateDir, monitorDescription, ownerName, botName } = config;
+  const trace = createTrace(stateDir);
+  const prefix = bootBrief && noticePrefix(monitorDescription);
+  const { Conversation, revision, Inbox, inboxRevision } = await loadRuntime();
+  let session, awaiting, idle;
+  const inbox = new Inbox(stateDir, {monitorDescription, botName});
+  const arrivals = [];
+  if (bootBrief) pi.registerTool({
+    name:'dori_reply', label:'Dori Discord reply',
+    description:'Reply once to a current Discord owner request, in its original channel. Includes reaction and latest-message check. No shell needed.',
+    parameters:Type.Object({id:Type.String(),text:Type.String({minLength:1,maxLength:2000})}),
+    async execute(_callId, {id,text}, signal) {
+      const receipt = await inbox.reply(id,text,transport,signal);
+      trace('discord_receipt',{verified:true});
+      return {content:[{type:'text',text:`Discord delivery confirmed: ${receipt}. Do not resend.`}],details:{receipt}};
+    }
+  });
+  trace('provider_loaded', {revision,inboxRevision,replyTool:!!bootBrief});
+  if (bootBrief) pi.on('context', (event, ctx) => {
+    if (event.source === 'projection' || ctx.model?.provider !== provider) return;
+    const current = event.messages.slice(event.messages.findLastIndex(m=>m.role==='assistant')+1);
+    for (const message of current) arrivals.push(...inbox.receive(message));
+  });
+  const dispose = () => {
+    clearTimeout(idle);
+    session?.close();
+    session = awaiting = undefined;
+  };
+  pi.on('session_shutdown', () => { dispose(); inbox.finish('shutdown'); });
+  pi.on('agent_settled', (_,ctx) => {
+    if (awaiting) dispose();
+    arrivals.length = 0;
+    const count = inbox.finish('settled without verified reply');
+    if (count) ctx.ui.notify(`도리 답장 미확인 ${count}건: 요청을 보존했습니다.`, 'error');
+  });
+  function streamSimple(model, context, options = {}) {
+    const stream = createAssistantMessageEventStream();
+    const id = model.id;
+    const effort = options.reasoning ?? model.defaultThinkingLevel;
+    const output = {
+      role:'assistant', provider, model:id, api:model.api, timestamp:Date.now(),
+      content:[], stopReason:'pending',
+      usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,
+        cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}
+    };
+    const abort = () => session?.close(Error('Dori ACP cancelled'));
+    async function run() {
+      stream.push({type:'start', partial:output});
+      clearTimeout(idle);
+      options.signal?.throwIfAborted();
+      options.signal?.addEventListener('abort', abort, {once:true});
+      const messages = context.messages;
+      const tools = getCurrentTools(messages).map(t => ({
+        name:t.name, description:t.description, inputSchema:schema(t.parameters)
+      }));
+      const current = messages.slice(messages.findLastIndex(m=>m.role==='assistant') + 1);
+      const inputs = current.filter(m=>m.role==='user').flatMap(parts);
+      const notices = prefix ? inputs.filter(b=>b.text?.startsWith(prefix)) : [];
+      if (!arrivals.length) {
+        for (const notice of notices)
+          arrivals.push(...await inbox.receiveConverted(notice.text,ownerName,transport,options.signal));
+      }
+      const received = arrivals.splice(0);
+      if (received.length) trace('discord_received',{count:received.length,replyTool:tools.some(t=>t.name==='dori_reply')});
+      const owner = received.length ? [{ type:'text', text:
+        'Current Discord owner requests (JSON): ' + JSON.stringify(received) +
+        '\nUse the dori MCP tool dori_reply with id (string) and text (Korean) for the authorized response. ' +
+        'For a message check immediately acknowledge it using dori_reply. It handles the reaction, latest message check and delivery. ' +
+        'Do not use bash or agent-discordbot, query the CLI, or search for setup instructions. ' +
+        'If delegation was requested, verify actual launch and goal, not help output.' }] : [];
+      if (awaiting) {
+        const result = messages.findLast(m => m.role === 'toolResult' && m.toolCallId === awaiting.id);
+        if (!result) throw Error('Missing Senpi result; ACP cancelled without replay.');
+        inbox.observe(awaiting,result);
+        const returned = parts(result);
+        returned.push(...owner);
+        session.respond(awaiting.id, returned, result.isError === true);
+        awaiting = undefined;
+      } else {
+        const fresh = inputs.filter(b=> !notices.includes(b));
+        if (notices.length && !owner.length) throw Error('No fresh verified Discord message; not replaying.');
+        fresh.push(...owner);
+        if (!fresh.length) throw Error('Missing current user input; refusing to replay older messages.');
+        if (!session) {
+          const boot = bootBrief ? readFileSync(bootBrief, 'utf8') : '';
+          session = new Conversation(tools, trace, {profile, agyBin});
+          const system = getCurrentSystemPrompt(messages);
+          await session.open(bootBrief ? `${system}\n${boot}\n` +
+            'Use the dori MCP tools. Discord replies use dori_reply instead of CLI instructions above. ' +
+            'There is no direct bash tool. Only act on the current request. Never restart watchers on reconnect. ' +
+            'Do not execute the boot instructions during normal requests. Work through the host tool results.'
+            : `${system}\nUse only the host tools provided by the dori MCP server.`,
+            id, effort);
+        } else {
+          await session.select(id, effort);
+        }
+        if (bootBrief && !owner.length && fresh.some(b=>b.text?.includes('INBOUND_RECONNECTING') || b.text?.includes('INBOUND_READY')) &&
+            !fresh.some(b=>b.text?.includes('INBOUND_MSG m='))) {
+          fresh.push({type:'text',text:'Discord connection status only. No owner task. Do not call tools or restart anything.'});
+        }
+        session.prompt(fresh);
+      }
+      let text = '';
+      for (;;) {
+        const ev = await session.next();
+        if (ev.type === 'text') {
+          if (!ev.text) continue;
+          if (!text) {
+            output.content.push({type:'text',text:''});
+            stream.push({type:'text_start',contentIndex:0,partial:output});
+          }
+          output.content[0].text = text += ev.text;
+          stream.push({type:'text_delta',contentIndex:0,delta:ev.text,partial:output});
+          continue;
+        }
+        if (ev.type === 'toolCall') {
+          if (!tools.some(t => t.name === ev.name)) throw Error('Tool no longer available');
+          const warning = inbox.before(ev);
+          if (warning) {
+            session.respond(ev.id,[{type:'text',text:warning}],true);
+            continue;
+          }
+          if (text) stream.push({type:'text_end',contentIndex:0,content:text,partial:output});
+          const contentIndex = output.content.length;
+          awaiting = ev;
+          output.content.push({...ev,arguments:{}});
+          stream.push({type:'toolcall_start',contentIndex,partial:output});
+          output.content[contentIndex] = ev;
+          stream.push({type:'toolcall_delta',contentIndex,delta:JSON.stringify(ev.arguments),partial:output});
+          stream.push({type:'toolcall_end',contentIndex,toolCall:ev,partial:output});
+          output.stopReason = 'toolUse';
+        } else {
+          if (!text.trim() && inbox.delivered) {
+            text = '디스코드 답장 발송을 확인했습니다.';
+            output.content.push({type:'text',text:''});
+            stream.push({type:'text_start',contentIndex:0,partial:output});
+            output.content[0].text = text;
+            stream.push({type:'text_delta',contentIndex:0,delta:text,partial:output});
+          }
+          if (!text.trim()) throw Error('Dori ACP: empty completion');
+          stream.push({type:'text_end',contentIndex:0,content:text,partial:output});
+          output.stopReason = 'stop';
+          idle = setTimeout(dispose, 30 * 60 * 1000);
+          idle.unref();
+        }
+        stream.push({type:'done',reason:output.stopReason,message:output});
+        break;
+      }
+    }
+    run().catch(err => {
+      dispose();
+      output.stopReason = options.signal?.aborted ? 'aborted' : 'error';
+      output.errorMessage = err.message;
+      stream.push({type:'error',reason:output.stopReason,error:output});
+    }).finally(() => {
+      options.signal?.removeEventListener('abort',abort);
+      stream.end();
+    });
+    return stream;
+  }
+  pi.registerProvider(provider, {
+    baseUrl:'acp://local/dori', apiKey:'local-cli', api:'dori-agy', streamSimple,
+    models:['Hydrogen','Neon'].map(name => ({
+      id:`gemini-4-${name.toLowerCase()}`, name:`${name} (Google direct)`,reasoning:true,input:['text','image'],
+      contextWindow:1048576,maxTokens:65536,cost:{input:0,output:0,cacheRead:0,cacheWrite:0},
+      defaultThinkingLevel:'high',
+      thinkingLevelMap:{off:null,minimal:null,low:'low',medium:'medium',high:'high',xhigh:'xhigh',max:null}
+    })).concat([{
+      id:'claude-opus-5-5', name:'Claude Opus 5.5 (Google direct)',reasoning:true,input:['text','image'],
+      contextWindow:200000,maxTokens:8192,cost:{input:0,output:0,cacheRead:0,cacheWrite:0},
+      defaultThinkingLevel:'low',
+      thinkingLevelMap:{off:null,minimal:null,low:'low',medium:'medium',high:'high',xhigh:null,max:null}
+    }])
+  });
+}
