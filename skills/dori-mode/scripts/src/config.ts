@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { currentPane } from "./backend.ts";
 import type { SupervisionOptions } from "./supervision.ts";
 import type { CommitIdentity } from "./verify-pr.ts";
 
@@ -146,7 +147,7 @@ export const loadConfig = async (path = configPath(), home = homedir()): Promise
     stateDir: expandHome(process.env.DORI_STATE_DIR ?? merged.stateDir, home),
     defaultCwd: expandHome(merged.defaultCwd, home),
     sessionsDir: expandHome(merged.sessionsDir, home),
-    leadPane: process.env.DORI_LEAD_PANE ?? merged.leadPane,
+    leadPane: process.env.DORI_LEAD_PANE ?? (merged.leadPane || currentPane()),
   };
 };
 

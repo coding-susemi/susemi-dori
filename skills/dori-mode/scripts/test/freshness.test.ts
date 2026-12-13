@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 
 import { freshnessTick, anchoredReportLine } from "../src/freshness.ts";
-import { depsFor, fakeClock, newWorld, withState } from "./fakes.ts";
+import { depsFor, fakeClock, newWorld, useHerdr, withState } from "./fakes.ts";
+
+useHerdr();
 
 // Rendered rows in the shapes real panes show: an instruction, a prompt, argv, and a wrapped report.
 const instruction = " truthful [REPORT] docs-research | milestone | current completed axes\n and remaining checks to lead lead:p1 using safe argv herdr pane run.";

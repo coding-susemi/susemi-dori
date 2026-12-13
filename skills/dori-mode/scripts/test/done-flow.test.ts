@@ -3,7 +3,9 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { claimDone, closeLane, objectDone, watchTick } from "../src/done-flow.ts";
 import { sendVerified, UnsafeTextError } from "../src/panes.ts";
 import { type Lane, statusOf } from "../src/registry.ts";
-import { depsFor, fakeClock, newWorld, sent, withState, type World, WT } from "./fakes.ts";
+import { depsFor, fakeClock, newWorld, sent, useHerdr, withState, type World, WT } from "./fakes.ts";
+
+useHerdr();
 
 const T0 = Date.parse("2026-01-01T12:00:00.000Z");
 const MIN = 60_000;

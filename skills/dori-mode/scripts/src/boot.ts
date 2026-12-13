@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import type { FlowDeps } from "./done-flow.ts";
 import { shellQuote } from "./launch.ts";
+import { backendName } from "./backend.ts";
 import { listPanes, type Pane } from "./panes.ts";
 import type { Slack } from "./messenger/slack.ts";
 import { type Lane, statusOf } from "./registry.ts";
@@ -205,7 +206,7 @@ export const bootCheck = async (deps: BootDeps): Promise<{ exitCode: number; lin
     panes = await listPanes(deps.run);
   } catch {
     failed = true;
-    lines.push("PANES unavailable (herdr pane list failed)");
+    lines.push(`PANES unavailable (${backendName() === "herdr" ? "herdr pane list" : "hc ls"} failed)`);
   }
   if (panes) {
     const result = reconcilePanes(lanes, panes);

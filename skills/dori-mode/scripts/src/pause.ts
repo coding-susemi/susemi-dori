@@ -1,3 +1,4 @@
+import { terminalBackend } from "./backend.ts";
 import type { FlowDeps } from "./done-flow.ts";
 import { readScreen, sendVerified, statusLookup } from "./panes.ts";
 import { type Lane, type LaneStatus, statusOf, withStatus } from "./registry.ts";
@@ -45,7 +46,9 @@ export const pauseLane = async (deps: FlowDeps, lane: Lane, note: string): Promi
   const paused = withStatus(lane, "paused", note, at, { pausedFrom: status, pausedSeenWorking: undefined, lastFreshnessNote: undefined });
   await deps.registry.write(paused);
   const running = (await statusLookup(deps.run, lane.pane)).status === "working";
-  if (running) await deps.run(["herdr", "pane", "send-keys", lane.pane, "escape"]);
+  if (running && (await terminalBackend(deps.run).escape(lane.pane)).code !== 0) {
+    return { lane: paused, lines: [`PAUSE_UNVERIFIED ${lane.key} goal paused, running turn interruption failed`], code: 3 };
+  }
   return { lane: paused, lines: [`PAUSED ${lane.key} goal paused${running ? ", running turn interrupted" : ""}`], code: 0 };
 };
 

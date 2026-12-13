@@ -9,7 +9,9 @@ import { launchLane } from "../src/launch.ts";
 import type { Lane } from "../src/registry.ts";
 import { Reports } from "../src/reports.ts";
 import { run } from "../src/run.ts";
-import { depsFor, fakeClock, newWorld, withState } from "./fakes.ts";
+import { depsFor, fakeClock, newWorld, useHerdr, withState } from "./fakes.ts";
+
+useHerdr();
 
 const T0 = Date.parse("2026-01-01T12:00:00Z");
 const MIN = 60_000;

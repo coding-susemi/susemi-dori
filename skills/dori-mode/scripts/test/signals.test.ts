@@ -8,7 +8,9 @@ import type { Http } from "../src/messenger/http.ts";
 import { statusOf } from "../src/registry.ts";
 import { run } from "../src/run.ts";
 import { checkDone, checkSignal, doneSyntaxErrors, splitDone } from "../src/signals.ts";
-import { depsFor, fakeClock, newWorld, withState } from "./fakes.ts";
+import { depsFor, fakeClock, newWorld, useHerdr, withState } from "./fakes.ts";
+
+useHerdr();
 
 const state = withState();
 afterAll(() => state.done());

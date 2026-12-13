@@ -1,3 +1,4 @@
+import { terminalBackend } from "./backend.ts";
 import type { Clock, Runner } from "./run.ts";
 
 export type Pane = {
@@ -9,24 +10,21 @@ export type Pane = {
   readonly title?: string;
   readonly terminal_title_stripped?: string;
   readonly cwd?: string;
+  readonly labels?: Readonly<Record<string, string>>;
 };
 
 export class UnsafeTextError extends Error {}
 
-export const listPanes = async (run: Runner): Promise<Pane[]> => {
-  const r = await run(["herdr", "pane", "list"]);
-  if (r.code !== 0) throw new Error(`herdr pane list failed: ${r.err || r.out}`);
-  return (JSON.parse(r.out) as { result: { panes: Pane[] } }).result.panes;
-};
+export const listPanes = (run: Runner): Promise<Pane[]> => terminalBackend(run).list();
 
-export const readScreen = async (run: Runner, pane: string, lines?: number): Promise<string> =>
-  (await run(["herdr", "pane", "read", pane, "--source", lines ? "recent" : "visible", ...(lines ? ["--lines", String(lines)] : [])])).out;
+export const readScreen = (run: Runner, pane: string, lines?: number): Promise<string> =>
+  terminalBackend(run).read(pane, lines);
 
-/** States herdr reports for a pane whose agent is running. A screen read never stands in for these. */
+/** States reported for a pane whose agent is running. A screen read never stands in for these. */
 export const ALIVE_STATUSES: ReadonlySet<string> = new Set(["idle", "working", "blocked", "done"]);
 
 export const agentStatus = async (run: Runner, pane: string): Promise<string | undefined> =>
-  (await listPanes(run)).find((p) => p.pane_id === pane)?.agent_status;
+  (await terminalBackend(run).get(pane))?.agent_status;
 
 /** Like agentStatus, but a failed lookup comes back as its error text instead of being swallowed. */
 export const statusLookup = async (run: Runner, pane: string): Promise<{ readonly status?: string; readonly error?: string }> => {
@@ -46,10 +44,10 @@ export type Delivery = "delivered" | "unconfirmed" | "failed";
  */
 export const sendVerified = async (run: Runner, clock: Clock, pane: string, text: string): Promise<Delivery> => {
   if (/`|\$\(/.test(text)) throw new UnsafeTextError("refusing to send text containing a backtick or $(");
+  if (/[\x00-\x1f\x7f-\x9f]/.test(text)) throw new UnsafeTextError("refusing to send control characters");
   const before = await statusLookup(run, pane);
   if (before.error) console.error(`sendVerified ${pane}: status lookup failed before send: ${before.error}`);
-  if ((await run(["herdr", "pane", "send-text", pane, text])).code !== 0) return "failed";
-  await run(["herdr", "pane", "send-keys", pane, "enter"]);
+  if (!await terminalBackend(run).submit(pane, text)) return "failed";
   if (before.status === "working") return "unconfirmed";
   for (let attempt = 0; attempt < 6; attempt++) {
     await clock.sleep(700);

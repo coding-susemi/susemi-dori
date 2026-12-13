@@ -3,7 +3,9 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { freshnessTick } from "../src/freshness.ts";
 import { pauseLane, resumeLane } from "../src/pause.ts";
 import { type Lane, statusOf } from "../src/registry.ts";
-import { depsFor, fakeClock, newWorld, sent, withState, type World } from "./fakes.ts";
+import { depsFor, fakeClock, newWorld, sent, useHerdr, withState, type World } from "./fakes.ts";
+
+useHerdr();
 
 // Issue #11: telling Dori to wait must stick. One paused state silences the freshness sweep and pauses the goal,
 // and the lane is marked paused only once the pane shows the goal paused.

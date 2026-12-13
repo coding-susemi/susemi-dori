@@ -1,12 +1,13 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 
+import { terminalBackend } from "./backend.ts";
 import type { Runner } from "./run.ts";
 
 export type Proc = { readonly pid: number; readonly ppid: number; readonly cmd: string };
 export type SessionHit = { readonly id: string; readonly via: "argv" | "child-env" | "start-time" | "none"; readonly pid?: number };
 
-const AGENT = /senpi\/dist\/bundle\/cli\.js|(^|\/)omo(\s|$)/;
+const AGENT = /senpi[\\/]dist[\\/]bundle[\\/]cli\.js|(^|[\\/])omo(?:\.exe|\.cmd)?(\s|$)/i;
 const ENV_ID = /(?:^|\s)PI_SESSION_ID=([0-9a-f-]{36})(?:\s|$)/;
 const SESSION_FILE = /^(\d{4}-\d\d-\d\dT\d\d)-(\d\d)-(\d\d)-(\d{3})Z_([0-9a-f-]{36})\.jsonl$/;
 const START_WINDOW_MS = 180_000;
@@ -34,20 +35,23 @@ export const sessionDirFor = (sessionsDir: string, cwd: string): string => join(
 export type SessionDeps = { readonly run: Runner; readonly sessionsDir: string; readonly listDir?: (dir: string) => readonly string[] };
 
 export const resolveSession = async (pane: string, cwd: string, table: readonly Proc[], deps: SessionDeps): Promise<SessionHit> => {
-  const info = await deps.run(["herdr", "pane", "process-info", "--pane", pane]);
-  const shellPid = info.code === 0 ? Number((JSON.parse(info.out) as { result?: { process_info?: { shell_pid?: number } } }).result?.process_info?.shell_pid ?? 0) : 0;
-  const agent = shellPid ? descendants(table, shellPid).find((p) => AGENT.test(p.cmd) && !/\bmcp\b/.test(p.cmd)) : undefined;
+  const program = await terminalBackend(deps.run).program(pane);
+  // hc may run the agent directly. Its foreground argv is usable even without Unix ps on Windows.
+  const direct = program.argv?.some((arg) => AGENT.test(arg)) && !program.argv.includes("mcp");
+  const agent = direct ? { pid: program.pid, cmd: "" } : program.pid
+    ? descendants(table, program.pid).find((p) => AGENT.test(p.cmd) && !/\bmcp\b/.test(p.cmd)) : undefined;
   if (!agent) return { id: "", via: "none" };
-  const argv = agent.cmd.split(/\s+/);
+  const argv = direct && program.argv ? program.argv : agent.cmd.split(/\s+/);
   const flagAt = argv.indexOf("--session");
   const fromFlag = flagAt >= 0 ? (argv[flagAt + 1] ?? "") : "";
   if (fromFlag) return { id: fromFlag, via: "argv", pid: agent.pid };
-  for (const child of descendants(table, agent.pid).slice(0, 40)) {
+  for (const child of agent.pid ? descendants(table, agent.pid).slice(0, 40) : []) {
     const env = await deps.run(["ps", "eww", "-o", "command=", "-p", String(child.pid)]);
     const hit = ENV_ID.exec(env.out);
     if (hit?.[1]) return { id: hit[1], via: "child-env", pid: agent.pid };
   }
-  const started = Date.parse((await deps.run(["ps", "-o", "lstart=", "-p", String(agent.pid)])).out);
+  const started = direct && program.createdMs !== undefined ? program.createdMs
+    : agent.pid ? Date.parse((await deps.run(["ps", "-o", "lstart=", "-p", String(agent.pid)])).out) : NaN;
   if (Number.isNaN(started)) return { id: "", via: "none", pid: agent.pid };
   const list = deps.listDir ?? ((d: string) => { try { return readdirSync(d); } catch { return []; } });
   const near = list(sessionDirFor(deps.sessionsDir, cwd)).flatMap((name) => {

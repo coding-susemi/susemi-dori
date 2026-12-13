@@ -118,6 +118,7 @@ export class Registry {
   }
 
   async byPane(pane: string): Promise<Lane | null> {
+    if (!pane) return null;
     return (await this.open()).find((l) => l.pane === pane) ?? null;
   }
 }

@@ -2,6 +2,7 @@
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
+import { currentPane } from "./backend.ts";
 import { bootCheck, slackAuthCheck } from "./boot.ts";
 import { ConfigError, loadConfig } from "./config.ts";
 import { deadPaneTick, newDeadPaneState } from "./dead-panes.ts";
@@ -36,14 +37,14 @@ const USAGE = `dori <command> [options]
   adopt  <key> --pane ID --title T --brief FILE --done "..." [--thread REF]
   sync   [--write]                     registry vs live panes; read-only unless --write
   boot                                 read-only check after a restart: Slack auth, vanished panes, journals, stale watches
-  report <key> --kind milestone|blocker|question|halted|done --text TEXT
+  report [<key>] --kind milestone|blocker|question|halted|done --text TEXT
                                        append a durable progress report and print its [REPORT] line
   checkpoint <key> --step ID --result TEXT --evidence PATH [--remote-effect RECEIPT]...
                                        record a completed step once; a conflicting rewrite is refused
   checkpoints <key>                    read completed steps before resuming remote work
   verify-pr <owner/repo> <num> [--loop N] [--cwd DIR]
                                        check every commit's author/committer email and PR-level tests; print the UI test loop (not run)
-  claim-done [<key>] --evidence TEXT  key defaults to the lane registered for $HERDR_PANE_ID
+  claim-done [<key>] --evidence TEXT  both commands default to $HC_TERMINAL_ID ($HERDR_PANE_ID with DORI_TERM_BACKEND=herdr)
   object-done <key> --reason TEXT [--reason TEXT ...]
   lesson add <key> --rule TEXT --evidence PATH [--cwd DIR]
   lesson list [--cwd DIR]             show current lessons, newest first
@@ -109,7 +110,7 @@ const ceiling = (name: string): number | null | undefined => {
 };
 
 const lane = async (k: string | undefined) => {
-  const found = k ? await deps.registry.read(k) : await deps.registry.byPane(process.env.HERDR_PANE_ID ?? "");
+  const found = k ? await deps.registry.read(k) : await deps.registry.byPane(currentPane());
   if (!found) return die(k ? `no registered lane "${k}"` : "no open lane is registered for this pane");
   if (statusOf(found) === "closed") return die(`lane ${found.key} is already closed`);
   return found;
@@ -126,7 +127,7 @@ const every = async (minutes: number, tick: () => Promise<void>): Promise<void> 
 try {
   switch (command) {
     case "report": {
-      const target = await lane(key ?? die("report needs a lane key"));
+      const target = await lane(key);
       const kind = need("kind");
       if (isReportKind(kind)) {
         console.log(reportLine(new Reports(config.stateDir).report(target.key, kind, need("text"), realClock.now())));

@@ -11,7 +11,9 @@ import { adoptLane, cliCommand, footer, launchLane, LaunchError, shellQuote } fr
 import type { Lane } from "../src/registry.ts";
 import type { Runner } from "../src/run.ts";
 import { resolveSession } from "../src/session-id.ts";
-import { depsFor, fakeClock, newWorld, sent, withState, type World } from "./fakes.ts";
+import { depsFor, fakeClock, newWorld, sent, useHerdr, withState, type World } from "./fakes.ts";
+
+useHerdr();
 
 const T0 = Date.parse("2026-01-01T12:00:00.000Z");
 const MIN = 60_000;

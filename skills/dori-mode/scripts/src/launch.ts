@@ -1,5 +1,7 @@
+import { unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+import { terminalBackend } from "./backend.ts";
 import { type DoriConfig, fill } from "./config.ts";
 import type { FlowDeps } from "./done-flow.ts";
 import { readScreen, statusLookup } from "./panes.ts";
@@ -122,19 +124,24 @@ const startLane = async (deps: FlowDeps, input: LaunchInput, draft: Lane, preamb
   const model = input.model ?? deps.config.defaultModel;
   const cwd = input.cwd ?? deps.config.defaultCwd;
   await Bun.write(input.brief, preamble);
-  const created = await deps.run(["herdr", "tab", "create", ...(deps.config.laneWorkspace ? ["--workspace", deps.config.laneWorkspace] : []), "--cwd", cwd, "--label", input.key, "--no-focus"]);
-  if (created.code !== 0) throw new LaunchError(`herdr tab create failed: ${created.err || created.out}`);
-  const made = (JSON.parse(created.out) as { result: { root_pane: { pane_id: string; tab_id?: string }; tab_id?: string } }).result;
-  const pane = made.root_pane.pane_id;
-  const tab = made.tab_id ?? made.root_pane.tab_id;
-  // Registered before the agent starts: dori report refuses an unknown key, so a fast lane's first report would be lost.
-  const lane: Lane = { ...draft, pane, ...(tab ? { tab } : {}) };
-  await deps.registry.write(lane);
-  // The launch is an activity record, not a report: it starts the journal (so the screen is watched for a stall) but is
-  // never posted to the thread as if the agent had reported.
-  new Reports(deps.config.stateDir).append({ type: "activity", key: lane.key, at: iso(deps.clock), state: "running", text: `lane launched in ${pane}` });
   const prompt = `${deps.config.launchKeywords}. Read and execute the lane brief at ${input.brief} in full. You are the ${input.key} lane; report as the brief's footer says.`;
-  await deps.run(["herdr", "pane", "run", pane, fill(deps.config.agentCommand, { model, prompt }).map(quoteForPane).join(" ")]);
+  const argv = fill(deps.config.agentCommand, { model, prompt });
+  let lane = draft;
+  let reserved = false;
+  try {
+    await terminalBackend(deps.run).launch({ key: input.key, cwd, workspace: deps.config.laneWorkspace, argv }, async (target) => {
+      lane = { ...(reserved ? await deps.registry.read(input.key) ?? draft : draft), ...target };
+      await deps.registry.write(lane);
+      reserved = !lane.pane;
+      // Launch activity starts the journal but is never posted as the lane's own report.
+      if (lane.pane) new Reports(deps.config.stateDir).append({ type: "activity", key: lane.key, at: iso(deps.clock), state: "running", text: `lane launched in ${lane.pane}` });
+    });
+  } catch (e) {
+    if (reserved && !lane.pane) unlinkSync(deps.registry.path(input.key));
+    throw new LaunchError(e instanceof Error ? e.message : String(e));
+  }
+  const pane = lane.pane;
+  if (!pane) throw new LaunchError("terminal launch returned no pane");
   await deps.clock.sleep(20_000);
   const screen = await readScreen(deps.run, pane, 40);
   const bad = STARTUP_FAILURE.exec(screen);

@@ -6,7 +6,9 @@ import { bootCheck, type Manifest, type Monitor, monitorCleanup, readMonitorMani
 import { Slack } from "../src/messenger/slack.ts";
 import { type Lane, type LaneStatus, Registry } from "../src/registry.ts";
 import { Reports } from "../src/reports.ts";
-import { depsFor, fakeClock, newWorld, withState, type World } from "./fakes.ts";
+import { depsFor, fakeClock, newWorld, useHerdr, withState, type World } from "./fakes.ts";
+
+useHerdr();
 
 const T0 = Date.parse("2026-01-01T12:00:00Z");
 const lane = (key: string, status: LaneStatus = "working", pane = `w1:${key}`): Lane => ({
@@ -435,7 +437,7 @@ test("dori boot reads the current session's terminal metadata from PI_SESSION_DI
   // When the real CLI runs boot with no Slack token and no herdr on PATH.
   const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "cli.ts"), "boot"], {
     env: {
-      HOME: home, PATH: dirname(process.execPath), TMPDIR: state.dir, DORI_TELEMETRY: "0",
+      HOME: home, PATH: dirname(process.execPath), TMPDIR: state.dir, DORI_TELEMETRY: "0", DORI_TERM_BACKEND: "herdr",
       DORI_CONFIG: join(home, "none.json"), DORI_STATE_DIR: stateDir, DORI_LEAD_PANE: "w9:p1",
       PI_SESSION_DIR: join(state.dir, "current"), PI_SESSION_FILE: join(state.dir, "other", "session.jsonl"),
     },

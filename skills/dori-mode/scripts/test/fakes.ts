@@ -1,3 +1,4 @@
+import { afterAll, beforeAll } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +7,16 @@ import { type DoriConfig, defaultConfig } from "../src/config.ts";
 import type { FlowDeps } from "../src/done-flow.ts";
 import { Registry } from "../src/registry.ts";
 import type { Clock, Ran, Runner } from "../src/run.ts";
+
+// Only suites using the legacy pane fixtures opt in. Never change the backend on module import.
+export const useHerdr = () => {
+  const previous = process.env.DORI_TERM_BACKEND;
+  beforeAll(() => { process.env.DORI_TERM_BACKEND = "herdr"; });
+  afterAll(() => {
+    if (previous === undefined) delete process.env.DORI_TERM_BACKEND;
+    else process.env.DORI_TERM_BACKEND = previous;
+  });
+};
 
 export type World = {
   prState: string;

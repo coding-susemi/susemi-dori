@@ -6,7 +6,9 @@ import { closeLane } from "../src/done-flow.ts";
 import { launchLane, prepareLaunch } from "../src/launch.ts";
 import { Lessons } from "../src/lessons.ts";
 import type { Lane } from "../src/registry.ts";
-import { depsFor, fakeClock, newWorld, withState } from "./fakes.ts";
+import { depsFor, fakeClock, newWorld, useHerdr, withState } from "./fakes.ts";
+
+useHerdr();
 
 const T0 = Date.parse("2026-10-29T00:00:00Z");
 const lane: Lane = { key: "lesson-flow", title: "QA", thread: "none", brief: "/b.md", done: "merged acme/app#1", cwd: "/repo", openedAt: new Date(T0).toISOString() };

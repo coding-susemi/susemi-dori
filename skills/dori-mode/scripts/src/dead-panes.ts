@@ -17,7 +17,7 @@ export type DeadPaneState = { readonly unknown: Map<string, number>; readonly la
 export const newDeadPaneState = (): DeadPaneState => ({ unknown: new Map(), lastTail: new Map() });
 
 /**
- * A pane is alive when herdr reports a running agent status for it; that wins over any screen text. Otherwise it is
+ * A pane is alive when the backend reports a running agent status; that wins over any screen text. Otherwise it is
  * dead only when this tick's tail carries a configured dead marker AND equals the previous tick's tail, so the two
  * reads are a full loop interval apart and a screen mid-redraw never counts. A marker seen once is pending. Anything
  * else is unrecognised, counted per pane, with one alert after UNRECOGNISED_ALERT_AFTER ticks in a row.
