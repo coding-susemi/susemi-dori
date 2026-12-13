@@ -11,6 +11,43 @@ const encode = frame => JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n';
 const toolResult = (text, isError = false) => ({ content: [{ type: 'text', text }], isError });
 const agent = 'dori-host';
 
+// Never add a host capability from a model-supplied name. The two discovery
+// calls are local metadata only; glob is translated only when Senpi advertises
+// it in the active eval tool. Actual execution still goes through Senpi.
+export function catalog(tools) {
+  const names = new Set(tools.map(t => t.name));
+  const bridge = new Map();
+  const add = (name,description,properties) => {
+    if (!names.has(name)) bridge.set(name,{name,description,inputSchema:{type:'object',properties,additionalProperties:false}});
+  };
+  for (const name of ['__list_tools','list_tools']) add(name,'List current Dori MCP tool names and required arguments.',{});
+  const evaluation = tools.find(t=>t.name==='eval');
+  if (evaluation?.description?.match(/Eval-only tools[^\n]*\bglob\b/i) &&
+      evaluation.inputSchema?.properties?.code && evaluation.inputSchema.properties.language) {
+    add('glob','Find files via PiOMO eval tool.glob. Use a directory path, a glob pattern and an optional result limit.',
+      {path:{type:'string'},pattern:{type:'string'},limit:{type:'integer',minimum:1,maximum:1000}});
+  }
+  const exposed = [...tools,...bridge.values()];
+  const help = exposed.map(t=>`${t.name}(${(t.inputSchema?.required || []).join(',')})`).join(', ');
+  return {
+    exposed, help,
+    resolve(name,args) {
+      if (names.has(name)) return {name,arguments:args};
+      if (!bridge.has(name)) return {error:`Unavailable tool. Available: ${help}`};
+      if (name!=='glob') return {listing:help};
+      if (!args || typeof args!=='object' || Array.isArray(args) ||
+          Object.keys(args).some(k=>!['pattern','path','limit'].includes(k)) ||
+          (args.path!==undefined && typeof args.path!=='string') ||
+          (args.pattern!==undefined && (typeof args.pattern!=='string' || !args.pattern.trim())) ||
+          (args.limit!==undefined && (!Number.isInteger(args.limit)||args.limit<1||args.limit>1000)))
+        return {error:'glob requires string path/pattern and integer limit 1..1000'};
+      const query = {pattern:args.pattern ?? '*',path:args.path,limit:args.limit ?? 100};
+      return {name:'eval',arguments:{action:'run',language:'js',summary:'요청한 경로의 파일 목록을 확인합니다.',
+        code:`print((await tool.glob(${JSON.stringify(query)})).text)`}};
+    }
+  };
+}
+
 // agy silently uses its native tools if the requested agent is missing.
 // The same installation root must select both the profile and --gemini-dir.
 export function agentHome(home) {
@@ -29,6 +66,7 @@ export class Conversation {
   #events = [];
   #calls = new Map();
   #sockets = new Set();
+  #listed = new Set();
   #nonce = randomUUID();
   #pipe = `\\\\.\\pipe\\dori-${randomUUID()}`;
   #server = createServer(socket => this.#mcp(socket));
@@ -43,8 +81,14 @@ export class Conversation {
   constructor(tools, trace, {profile, agyBin}) {
     this.#profile = profile;
     this.#agyBin = agyBin;
-    this.tools = tools;
+    this.updateTools(tools);
     this.trace = trace;
+  }
+  updateTools(tools) {
+    this.catalog = catalog(tools);
+  }
+  get toolsReady() {
+    return !this.#closed && [...this.#listed].some(socket=>socket.writable && !socket.destroyed);
   }
   async open(system, model = 'gemini-4-hydrogen', effort = 'high') {
     const profile = this.#profile;
@@ -74,6 +118,14 @@ export class Conversation {
     });
     this.id = session.sessionId;
     this.trace('agent', { agent, session:this.id });
+    // agy can return a valid session even after its MCP preload timed out.
+    // Do not submit any owner input until the authenticated tools/list exchange.
+    if (!this.toolsReady) {
+      const error = new Error('Dori MCP: tool catalog not loaded before session start');
+      error.code = 'DORI_MCP_NOT_READY';
+      this.close(error);
+      throw error;
+    }
     this.#config = session.configOptions;
     await this.select(model, effort);
   }
@@ -125,9 +177,12 @@ export class Conversation {
       const input = call?.rawInput ?? call?.args;
       const tool = name === 'call_mcp_tool' && input?.ServerName === 'dori'
         ? input.ToolName : name?.match(/^mcp_dori_(.+)$/)?.[1];
-      const option = params.sessionId === this.id && this.#active && this.tools.some(t => t.name === tool)
-        && params.options.find(o => o.kind === 'allow_once');
-      this.trace('permission', { name, tool, allowed: !!option });
+      const known = this.catalog.exposed.some(t => t.name === tool);
+      const same = params.sessionId === this.id && this.#active;
+      const option = same && known && params.options.find(o => o.kind === 'allow_once');
+      const reason = !same ? 'inactive' : !known ? 'unavailable' : !option ? 'no-allow-once' : undefined;
+      if (same && tool && !known) this.#unavailable = true;
+      this.trace('permission', { name, tool, allowed: !!option, reason });
       this.#child.stdin.write(encode({ id, result: { outcome: option
         ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } } }));
       return;
@@ -143,6 +198,7 @@ export class Conversation {
     socket.on('error', () => socket.destroy());
     socket.on('close', () => {
       this.#sockets.delete(socket);
+      this.#listed.delete(socket);
       if ([...this.#calls.values()].some(c => c.socket === socket)) this.close(Error('MCP disconnected during tool execution'));
     });
     createInterface({ input: socket }).on('line', line => {
@@ -158,10 +214,22 @@ export class Conversation {
         if (method === 'initialize') return reply({ protocolVersion: params.protocolVersion,
           capabilities: { tools: {} }, serverInfo: { name: 'dori', version: '1.0.0' } });
         if (method === 'ping') return reply({});
-        if (method === 'tools/list') return reply({ tools: this.tools });
+        if (method === 'tools/list') {
+          reply({ tools: this.catalog.exposed });
+          this.#listed.add(socket);
+          this.trace('tools_ready', {count:this.catalog.exposed.length});
+          return;
+        }
         if (method !== 'tools/call') return socket.write(encode({ id, error: { code: -32601, message: 'Unknown method' } }));
-        if (!this.#active || !this.tools.some(t => t.name === params.name)) return reply(toolResult('Unavailable', true));
-        const call = { type: 'toolCall', id: `dori_${randomUUID()}`, name: params.name, arguments: params.arguments ?? {} };
+        if (!this.#active) return reply(toolResult('Unavailable', true));
+        const resolved = this.catalog.resolve(params.name, params.arguments ?? {});
+        if (resolved.error) return reply(toolResult(resolved.error,true));
+        if (resolved.listing) {
+          this.trace('discovery',{name:params.name});
+          return reply(toolResult(resolved.listing));
+        }
+        if (params.name!==resolved.name) this.trace('routed',{from:params.name,to:resolved.name});
+        const call = { type: 'toolCall', id: `dori_${randomUUID()}`, ...resolved };
         this.#calls.set(call.id, { reply, socket });
         this.trace('tool', { name: call.name, id: call.id });
         this.#emit(call);
@@ -174,15 +242,20 @@ export class Conversation {
       this.#waiting = undefined;
     } else this.#events.push(event);
   }
+  #unavailable = false;
   prompt(prompt) {
     if (this.#active || this.#closed) throw this.#closed || Error('ACP request still active');
+    if (!this.toolsReady) throw Error('Dori MCP: tool connection lost before prompt');
     this.#active = true;
-    this.trace('prompt', { session: this.id });
+    this.#unavailable = false;
+    this.trace('prompt', { session: this.id, tools:this.catalog.exposed.map(t=>t.name) });
+    const guide = {type:'text',text:`<system-reminder>PiOMO tools on MCP server dori (required arguments): ${this.catalog.help}. Use only these exact names via call_mcp_tool. Do not guess tool names. For an unavailable operation, report the blocker using existing evidence.</system-reminder>`};
+    prompt = [...prompt,guide];
     this.#rpc('session/prompt', { sessionId: this.id, prompt }).then(result => {
       this.#active = false;
       if (this.#calls.size || result.stopReason !== 'end_turn') return this.close(Error(`ACP terminated: ${result.stopReason}`));
       this.trace('end', { session: this.id });
-      this.#emit({ type: 'done' });
+      this.#emit({ type: 'done', unavailable:this.#unavailable });
     }, err => this.close(err));
   }
   respond(id, content, isError) {

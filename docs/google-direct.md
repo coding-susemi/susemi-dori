@@ -42,12 +42,20 @@ For a current owner request, Dori asks Senpi to run `dori_reply`. It reserves th
 
 Keep the boot brief, local config, credentials and `.dori/state/` out of Git. The local `direct-request-*.jsonl` receipts contain message content and routing metadata. The event trace `direct-events.jsonl` contains runtime metadata. Keep receipts across restarts to preserve deduplication.
 
+## Tool discovery and recovery
+
+The bridge refreshes its tool list from Senpi. `__list_tools` and `list_tools` return the current names and required arguments locally unless Senpi already supplies those tools. When Senpi exposes `glob` only through `eval`, the bridge sends one `tool.glob` request through that same host path. It does not grant shell access.
+
+If an unavailable tool ends a turn without text, the provider can ask once for an answer or blocker in the same conversation. It does not repeat the original request. During recovery, only an authorized reply to a still-open request is available. Save the one Discord reply for the result, not a progress notice.
+
+For a live check, correlate `discord_received` with `discord_receipt` (`verified: true`) in the running Dori host, then check that the matching request reached `replied`. A reaction or terminal response alone does not establish delivery. Keep simulated receipts separate and confirm arrival with the recipient.
+
 ## Offline checks
 
 From the repository root, run:
 
 ```sh
-node --test integrations/google-direct/test/google-direct.test.mjs
+node --test integrations/google-direct/test/google-direct.test.mjs integrations/google-direct/test/catalog.test.mjs
 ```
 
-The tests use synthetic data, temporary state and a fake local CLI. They do not start agy or contact Discord or Google. They cover the Dori-only launch gate, config and argument wiring, bare-agent validation, converted-event provenance, thread routing, concurrent sends, replay, and unverified or superseded replies.
+The tests use synthetic data, temporary state and a fake local CLI. They do not start agy or contact Discord or Google. They cover the Dori-only launch gate, config and argument wiring, bare-agent validation, converted-event provenance, thread routing, concurrent sends, replay, unverified or superseded replies, tool discovery and file-search routing.

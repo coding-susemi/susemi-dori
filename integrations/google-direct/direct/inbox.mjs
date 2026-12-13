@@ -10,8 +10,10 @@ export class Inbox {
   #botName;
   #active = [];
   #seen = new Map();
+  #lastKey;
+  #streak = 0;
   #steps = 0;
-  #warnings = 0;
+  #limit;
   constructor(dir, {monitorDescription, botName}) {
     this.#dir = dir;
     this.#monitorDescription = monitorDescription;
@@ -20,9 +22,20 @@ export class Inbox {
   get active() { return this.#active.length > 0; }
   get delivered() { return this.active && this.#active.every(r=>r.state === 'replied'); }
   get open() { return this.#active.filter(r=>r.state === 'received').map(r=>r.id); }
+  get limit() { return this.#limit; }
+  get groups() {
+    const groups = new Map();
+    for (const request of this.#active) {
+      if (request.state !== 'received') continue;
+      const key = `${request.channel}/${request.thread}`;
+      if (!groups.has(key)) groups.set(key,[]);
+      groups.get(key).push(request.id);
+    }
+    return [...groups.values()].map(ids=>ids.sort((a,b)=>BigInt(a)<BigInt(b)?-1:1));
+  }
   #record(request, state, extra = {}) {
     appendFileSync(request.file, JSON.stringify({ time:Date.now(), state, ...extra }) + '\n',
-      { flag:state === 'received' ? 'wx' : 'a', mode:0o600, flush:true });
+      { flag:request.state === undefined ? 'wx' : 'a', mode:0o600, flush:true });
     request.state = state;
   }
   *#parse(content) {
@@ -59,63 +72,99 @@ export class Inbox {
   async receiveConverted(content, owner, transport, signal) {
     // Senpi's provider can see a plain user block before the custom entry
     // is journaled. Text alone never authorizes a reply.
-    for (const data of this.#parse(content)) {
-      if (readFileSync(join(this.#dir,'inbound-lastid.txt'),'utf8').trim() !== data.id) continue;
+    const records = [...this.#parse(content)];
+    if (!records.length) return [];
+    const cursor = readFileSync(join(this.#dir,'inbound-lastid.txt'),'utf8').trim();
+    if (!records.some(data=>data.id===cursor)) return [];
+    const checked = new Map();
+    for (const data of records) {
       const target = data.thread === 'none' ? data.channel : data.thread;
-      const {messages} = await transport(['message','list',target,'--limit','20'],signal);
+      if (!checked.has(target)) checked.set(target,await transport(['message','list',target,'--limit','20'],signal));
+      const {messages} = checked.get(target);
       if (!owner || !messages.some(m=>m.id===data.id && m.channel_id===target &&
           m.author===owner && m.content===data.text)) throw Error('Discord source mismatch');
-      return this.#accept([data]);
     }
-    return [];
+    return this.#accept(records);
   }
-  async reply(id, text, transport, signal) {
+  async markRead(ids, transport, signal) {
+    for (const id of ids) {
+      const request=this.#active.find(r=>r.id===id);
+      if (!request || request.reacted) continue;
+      const target=request.thread==='none'?request.channel:request.thread;
+      signal?.throwIfAborted();
+      const result=await transport(['reaction','add',target,id,'👀'],signal);
+      if (!result.success || result.messageId!==id) throw Error('Discord reaction unconfirmed');
+      request.reacted=true;
+    }
+  }
+  async reply(id, text, transport, signal, {also=[], phase='final'}={}) {
     const request = this.#active.find(r=>r.id === id);
     if (!request || request.state !== 'received') throw Error('No open Discord request for this id; do not resend.');
+    const group=this.groups.find(ids=>ids.includes(id));
+    if (id!==group.at(-1)) throw Error('Use the newest message ID for this conversation.');
+    const batch=[...new Set([id,...also])].map(key=>{
+      if (!group.includes(key)) throw Error('Cannot combine unrelated or closed requests.');
+      return this.#active.find(r=>r.id===key);
+    });
+    if (phase!=='final' && phase!=='ack') throw Error('Invalid reply phase');
+    if (phase==='ack' && (this.limit || batch.some(r=>r.ack))) throw Error('Acknowledgment not available');
     if (typeof text !== 'string' || !text.trim() || text.length > 2000 ||
         /@(?:everyone|here)|<@|^\s*-/i.test(text)) throw Error('Invalid Discord reply');
     signal?.throwIfAborted();
     const target = request.thread === 'none' ? request.channel : request.thread;
     // Reserve synchronously before any IO, including the latest-message check.
-    this.#record(request,'checking');
+    for (const item of batch) this.#record(item,'checking',{phase});
     try {
-      const reaction = await transport(['reaction','add',target,id,'👀'],signal);
-      if (!reaction.success || reaction.messageId !== id) throw Error('Discord reaction unconfirmed');
+      await this.markRead(batch.map(item=>item.id),transport,signal);
       const {messages} = await transport(['message','list',target,'--limit','20'],signal);
       const source = messages.find(m=>m.id === id && m.channel_id === target && m.content === request.text);
       if (!source) throw Error('Original message unavailable; check current conversation');
+      if (!batch.every(item=>messages.some(m=>m.id===item.id && m.channel_id===target &&
+          m.author===source.author && m.content===item.text))) throw Error('Combined message mismatch');
       if (messages.some(m=>BigInt(m.id)>BigInt(id) && m.author === source.author))
         throw Error('A newer owner message is present; check that message first');
-      if (messages.some(m=>BigInt(m.id)>BigInt(id) && m.author === this.#botName))
+      if (messages.some(m=>BigInt(m.id)>BigInt(id) && m.author === this.#botName &&
+          !batch.some(item=>item.ack===m.id)))
         throw Error('Bot already responded; do not resend');
       signal?.throwIfAborted();
-      this.#record(request,'sending');
+      for (const item of batch) this.#record(item,'sending',{phase});
       const reply = await transport(['message','send',request.channel,text,
         ...(request.thread === 'none' ? [] : ['--thread',request.thread])],signal);
       if (!/^\d{17,20}$/.test(reply.id) || BigInt(reply.id)<=BigInt(id) ||
           reply.channel_id!==target || reply.author!==this.#botName || reply.content!==text)
         throw Error('Discord receipt mismatch');
-      this.#record(request,'replied',{reply:reply.id});
+      for (const item of batch) {
+        if (phase==='ack') item.ack=reply.id;
+        this.#record(item,phase==='ack'?'received':'replied',{phase,reply:reply.id});
+      }
       return reply.id;
     } catch (error) {
-      this.#record(request,request.state === 'sending' ? 'unconfirmed' : 'blocked');
+      for (const item of batch) {
+        if (item.state==='sending'||item.state==='checking')
+          this.#record(item,item.state === 'sending' ? 'unconfirmed' : 'blocked',{phase});
+      }
       throw error;
     }
   }
   before(call) {
-    if (!this.active) return;
+    if (!this.active || call.name==='dori_reply') return;
     const args = {...call.arguments};
     delete args.summary;
     const key = JSON.stringify([call.name,Object.entries(args).sort(([a],[b])=>a.localeCompare(b))]);
-    const count = (this.#seen.get(key) || 0) + 1;
-    this.#seen.set(key,count);
-    const lookup = call.name === 'read' || /message list|pane (list|read)|--help|readdir|readFile/.test(args.code || '');
-    if (lookup) this.#steps++;
-    if (/agent-discordbot[\s\S]*\bsend\b/.test(args.code || args.command || ''))
+    this.#seen.set(key,(this.#seen.get(key) || 0) + 1);
+    this.#streak = key === this.#lastKey ? this.#streak + 1 : 1;
+    this.#lastKey = key;
+    const code = args.code || '';
+    if (/agent-discordbot[\s\S]*\bsend\b/.test(code || args.command || ''))
       return 'Use dori_reply only for an open owner request. Do not send through the shell.';
-    if (count < 3 && (!lookup || this.#steps <= 24)) return;
-    if (++this.#warnings > 2) throw Error('Dori 반복 조회 중지: 수신 요청을 미처리 상태로 저장했습니다.');
-    return 'Repeated lookup stopped. Use existing results. Give the owner the verified blocker in Discord if authorized, or stop. Never repeat a previous send or launch.';
+    if (this.#streak>=4)
+      return 'Repeated identical tool call detected; vary arguments, inspect a different state, or proceed to the next action.';
+  }
+  finalInstruction() {
+    return `Stop investigating. Do not repeat an action or claim work was launched without proof. ` +
+      `Report verified results and remaining blockers in Korean using only dori_reply (phase final). ` +
+      `Same-channel open groups, oldest to newest: ${JSON.stringify(this.groups)}. ` +
+      `Use the last ID for id and put earlier IDs explicitly addressed by the answer in also. Never mix groups.`;
   }
   observe(call, result) {
     if (!this.active || !result) return;
@@ -146,7 +195,10 @@ export class Inbox {
     const unresolved = this.#active.filter(r=>r.state !== 'replied');
     for (const request of unresolved) this.#record(request,'pending',{reason, delivery:request.state});
     this.#active = [];
-    this.#steps = this.#warnings = 0;
+    this.#steps = 0;
+    this.#lastKey = undefined;
+    this.#streak = 0;
+    this.#limit = undefined;
     this.#seen.clear();
     return unresolved.length;
   }
