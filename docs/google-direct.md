@@ -36,6 +36,12 @@ The writing role can retain `claude-opus-5-5` through the same CLI at `low`, `me
 
 한국어: 구글 직결 모델은 일반 세션에서도 선택할 수 있습니다. 디스코드 전송과 시작 지시문은 도리 본체에만 연결됩니다. 설정 파일과 수신 기록은 공개 저장소에 올리지 마세요.
 
+## Automatic Google prompts
+
+With `promptPreset: "auto"`, the extension uses Senpi's `@code-yeongyu/senpi/prompt-presets` API for Gemini workstation guidance. Hydrogen moves from reasoning to action once the key questions are settled. Neon reads the targets first and verifies the result. Both use the active tool catalog and check time-sensitive claims. Custom system prompts, explicit presets and models with native presets keep Senpi's instructions.
+
+ACP sets system instructions when a conversation opens. Switching models starts a new ACP conversation on the next request; earlier ACP history does not carry over. Changing only the reasoning level keeps the conversation.
+
 ## Discord reply and replay protection
 
 For a current owner request, Dori asks Senpi to run `dori_reply`. It reserves the request locally, reacts to the original message, checks the current channel or thread, and confirms the returned receipt. It will not send if it sees a newer owner message or a prior reply from the bot. A send without a verified receipt is not retried; inspect the channel manually. Reconnect/status notices are not owner requests. Continue to let the existing Dori receiver manage inbound monitoring.
@@ -55,7 +61,7 @@ For a live check, correlate `discord_received` with `discord_receipt` (`verified
 From the repository root, run:
 
 ```sh
-node --test integrations/google-direct/test/google-direct.test.mjs integrations/google-direct/test/catalog.test.mjs
+node --test integrations/google-direct/test/*.test.mjs
 ```
 
 The tests use synthetic data, temporary state and a fake local CLI. They do not start agy or contact Discord or Google. They cover the Dori-only launch gate, config and argument wiring, bare-agent validation, converted-event provenance, thread routing, concurrent sends, replay, unverified or superseded replies, tool discovery and file-search routing.

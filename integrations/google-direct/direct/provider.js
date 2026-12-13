@@ -1,10 +1,31 @@
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai';
+import { SettingsManager } from '@code-yeongyu/senpi';
+import { buildDynamicSystemPrompt, resolvePresetName } from '@code-yeongyu/senpi/prompt-presets';
 import { readFileSync } from 'node:fs';
 import { noticePrefix, createDiscordTransport, createTrace } from './config.mjs';
 import { Type } from 'typebox';
-import { loadRuntime } from './runtime.mjs';
+import { geminiPreset, loadRuntime } from './runtime.mjs';
 
 const provider = 'dori-google';
+
+function googlePrompt(event, ctx) {
+  const {systemPrompt, systemPromptOptions:options} = event;
+  const model = ctx.model;
+  const preset = geminiPreset(model, options);
+  if (!preset || resolvePresetName({providerID:provider, modelID:model.id, name:model.name})) return;
+  const settings = SettingsManager.create(ctx.cwd, ctx.agentDir, {projectTrusted:ctx.isProjectTrusted()});
+  const choice = settings.getProjectSettings().promptPreset ?? settings.getGlobalSettings().promptPreset;
+  if (choice && choice !== 'auto') return;
+
+  // Render just Senpi's workstation block. Keep prior hooks, project context and user appends intact.
+  const workstation = workstationDialect => buildDynamicSystemPrompt({
+    selectedTools:options.selectedTools, toolSnippets:{}, promptGuidelines:[], contextFiles:[], skills:[],
+    corePrompt:() => '', workstationDialect
+  });
+  const grounded = systemPrompt.replace(workstation('default'), () => workstation(preset.workstationDialect));
+  return {systemPrompt:`${grounded}\n\n${preset.core}\n${preset.tuning}`};
+}
+
 function parts(message) {
   const blocks = typeof message.content === 'string' ? [{type:'text', text:message.content}] : message.content;
   return blocks.flatMap(b => b.type === 'image'
@@ -25,7 +46,8 @@ export default async function register(pi, config, {transport=createDiscordTrans
   const trace = createTrace(stateDir);
   const prefix = bootBrief && noticePrefix(monitorDescription);
   const { Conversation, revision, Inbox, inboxRevision } = await loadRuntime();
-  let session, awaiting, idle, recovering = false;
+  let session, sessionModel, awaiting, idle, recovering = false;
+  pi.on('before_agent_start', googlePrompt, {previewSafe:true});
   const inbox = new Inbox(stateDir, {monitorDescription, botName});
   const arrivals = [];
   if (bootBrief) pi.registerTool({
@@ -49,7 +71,7 @@ export default async function register(pi, config, {transport=createDiscordTrans
   const dispose = () => {
     clearTimeout(idle);
     session?.close();
-    session = awaiting = undefined;
+    session = sessionModel = awaiting = undefined;
     recovering = false;
   };
   pi.on('session_shutdown', () => { dispose(); inbox.finish('shutdown'); });
@@ -114,7 +136,8 @@ export default async function register(pi, config, {transport=createDiscordTrans
         if (notices.length && !owner.length) throw Error('No fresh verified Discord message; not replaying.');
         fresh.push(...owner);
         if (!fresh.length) throw Error('Missing current user input; refusing to replay older messages.');
-        if (session && !session.toolsReady) dispose();
+        // ACP accepts the system prompt only at session/new, not when selecting a model.
+        if (session && (!session.toolsReady || sessionModel !== id)) dispose();
         if (!session) {
           const boot = bootBrief ? readFileSync(bootBrief, 'utf8') : '';
           const system = getCurrentSystemPrompt(messages);
@@ -129,6 +152,7 @@ export default async function register(pi, config, {transport=createDiscordTrans
             session = new Conversation(tools, trace, {profile, agyBin});
             try {
               await session.open(instructions,id,effort);
+              sessionModel = id;
               break;
             } catch (error) {
               if (attempt || error.code!=='DORI_MCP_NOT_READY') throw error;
