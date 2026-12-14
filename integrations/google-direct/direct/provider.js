@@ -43,11 +43,11 @@ function schema(value) {
 
 export function mapAcpUsage(raw, used) {
   const num = v => (typeof v === 'number' && Number.isFinite(v) && v >= 0) ? v : 0;
+  const usedNum = num(used);
   if (!raw || typeof raw !== 'object') {
-    const u = num(used);
-    if (!u) return null;
+    if (!usedNum) return null;
     return {
-      input: u, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: u,
+      input: usedNum, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: usedNum,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     };
   }
@@ -69,6 +69,9 @@ export function mapAcpUsage(raw, used) {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   };
   if (hasReasoning) mapped.reasoning = reasoning;
+  if (usedNum > 0 && totalTokens !== usedNum) {
+    mapped.contextUsage = { input: usedNum, output: 0 };
+  }
   return mapped;
 }
 

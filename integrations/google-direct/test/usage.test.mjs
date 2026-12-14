@@ -499,3 +499,15 @@ test('concurrent side-call while main awaits toolResult leaves main session, awa
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('mapAcpUsage sets contextUsage from used when ACP cumulative turnUsage exceeds context occupancy', () => {
+  const mapped = mapAcpUsage({
+    inputTokens: 267067,
+    outputTokens: 28738,
+    cachedReadTokens: 1900976,
+    cachedWriteTokens: 0,
+    totalTokens: 2196781,
+  }, 162865);
+  assert.deepEqual(mapped.contextUsage, { input: 162865, output: 0 });
+  assert.equal(mapped.totalTokens, 2196781);
+});
