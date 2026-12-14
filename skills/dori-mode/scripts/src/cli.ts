@@ -6,14 +6,14 @@ import { currentPane } from "./backend.ts";
 import { bootCheck, slackAuthCheck } from "./boot.ts";
 import { ConfigError, loadConfig } from "./config.ts";
 import { deadPaneTick, newDeadPaneState } from "./dead-panes.ts";
-import { claimDone, closeLane, type FlowDeps, objectDone, watchTick } from "./done-flow.ts";
+import { claimDone, closeLane, type FlowDeps, objectDone, retireLane, watchTick } from "./done-flow.ts";
 import { freshnessTick } from "./freshness.ts";
 import { acquireSlot, pidAlive, releaseSlot } from "./heavy-slot.ts";
 import { guardTick, sampleHost } from "./host-guard.ts";
 import { adoptLane, launchLane, LaunchError, type LaunchInput, prepareLaunch } from "./launch.ts";
 import { isLessonOutcome, LessonError, Lessons } from "./lessons.ts";
 import { pauseLane, resumeLane } from "./pause.ts";
-import { Registry, statusOf } from "./registry.ts";
+import { LANE_KEY, Registry, statusOf } from "./registry.ts";
 import { isReportKind, reportLine, ReportError, Reports } from "./reports.ts";
 import { realClock, run } from "./run.ts";
 import { syncRegistry } from "./sync.ts";
@@ -51,6 +51,7 @@ const USAGE = `dori <command> [options]
   lesson mark <id> --outcome pending|helped|no-effect|harmful|encoded
   close  <key> [--note TEXT] [--lesson TEXT] [--evidence PATH]
                                        close now (Done signals must read back live); an optional lesson never blocks it
+  retire <key> [--note TEXT]           archive an aborted lane after its terminal disappears; no Done signal or cleanup
   pause  <key> [--note TEXT]           the owner said wait: goal paused (read back), running turn stopped, no nudges; exit 3 if unconfirmed
   resume <key> [--note TEXT]           undo pause: goal resumed (read back), lane back to its earlier status
   watch                                long-running: emits LANE_* lines every 30 s
@@ -243,6 +244,14 @@ try {
       if (!reasons.length) die("--reason is required");
       console.log(await objectDone(deps, await lane(key ?? die("object-done needs a lane key")), reasons));
       break;
+    }
+    case "retire": {
+      if (!key || !LANE_KEY.test(key) || flags.positionals.length !== 1) die("retire needs one valid lane key");
+      const target = await lane(key);
+      if (target.key !== key) die("retire: registry key mismatch");
+      const r = await retireLane(deps, target, opt("note") || "aborted by the lead");
+      console.log(r.line);
+      process.exit(r.closed ? 0 : 2);
     }
     case "close": {
       const target = await lane(key ?? die("close needs a lane key"));

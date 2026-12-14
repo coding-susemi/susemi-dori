@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 
-import { claimDone, closeLane, objectDone, watchTick } from "../src/done-flow.ts";
+import { claimDone, closeLane, objectDone, retireLane, watchTick } from "../src/done-flow.ts";
 import { sendVerified, UnsafeTextError } from "../src/panes.ts";
 import { type Lane, statusOf } from "../src/registry.ts";
 import { depsFor, fakeClock, newWorld, sent, useHerdr, withState, type World, WT } from "./fakes.ts";
@@ -22,6 +22,24 @@ beforeEach(async () => {
   await at(T0).registry.write(lane);
 });
 afterEach(() => state.done());
+
+test("retiring a vanished lane records an abort, never signals success or removes work", async () => {
+  world.issueState = "OPEN";
+  const deps = at(T0);
+  expect((await retireLane(deps, lane, "pivot")).closed).toBe(true);
+  expect(await deps.registry.open()).toEqual([]);
+  expect((await deps.registry.read(lane.key))?.receipt).toEqual({ retired: true, note: "pivot" });
+  expect(world.calls).toEqual([["herdr", "pane", "list"]]);
+});
+
+test("retirement refuses live or unobservable panes", async () => {
+  const deps = at(T0);
+  world.panes = [{ pane_id: "w:p1", workspace_id: "w", agent_status: "idle" }];
+  expect((await retireLane(deps, lane, "pivot")).closed).toBe(false);
+  const offline = { ...deps, run: async () => ({ code: 1, out: "", err: "offline" }) };
+  expect((await retireLane(offline, lane, "pivot")).closed).toBe(false);
+  expect(await deps.registry.open()).toEqual([lane]);
+});
 
 test("an objection inside the window keeps the lane open and the lane hears why", async () => {
   await claimDone(at(T0), lane, "merged acme/app#1 abc123");

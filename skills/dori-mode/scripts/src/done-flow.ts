@@ -80,6 +80,26 @@ export const unpushedWork = async (deps: FlowDeps, lane: Lane): Promise<string[]
   return reasons;
 };
 
+// Registry only. Never signal success, kill a terminal, or remove a worktree.
+export const retireLane = async (deps: FlowDeps, lane: Lane, note: string) => {
+  const refuse = (reason: string) => ({ closed: false, line: `REFUSED ${lane.key}: ${reason}` });
+  if (!["working", "paused", "not-done"].includes(statusOf(lane))) return refuse(`lane is ${statusOf(lane)}`);
+  if (lane.pane || lane.tab) {
+    const backend = terminalBackend(deps.run);
+    try {
+      const panes = await backend.list();
+      if (panes.some(p => p.pane_id === lane.pane || (lane.tab && p.tab_id === lane.tab))) {
+        return refuse("lane is still live");
+      }
+    } catch (error) {
+      return refuse(`cannot verify terminal absence: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const at = iso(deps.clock);
+  await deps.registry.write(withStatus(lane, "closed", `Retired: ${note}`, at, { closedAt: at, receipt: { retired: true, note } }));
+  return { closed: true, line: `RETIRED ${lane.key}: ${note}` };
+};
+
 export const closeLane = async (deps: FlowDeps, lane: Lane, note: string, lesson?: Pick<LessonInput, "rule" | "evidence">): Promise<{ readonly closed: boolean; readonly lines: string[] }> => {
   const exists = deps.exists ?? existsSync;
   const checks = await checkDone(lane.done, deps.run, signalIo(deps, lane));
