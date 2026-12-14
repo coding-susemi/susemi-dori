@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { terminalBackend } from "./backend.ts";
 import { type DoriConfig, fill } from "./config.ts";
 import type { FlowDeps } from "./done-flow.ts";
-import { readScreen, statusLookup } from "./panes.ts";
+import { readScreen, sendVerified, statusLookup } from "./panes.ts";
 import { LANE_KEY, type Lane } from "./registry.ts";
 import { iso } from "./run.ts";
 import { Reports } from "./reports.ts";
@@ -19,6 +19,7 @@ export type LaunchInput = {
   readonly done: string;
   readonly thread?: string;
   readonly model?: string;
+  readonly agent?: string;
   readonly cwd?: string;
   readonly budget?: BudgetLimits;
   readonly activityPaths?: readonly string[];
@@ -27,6 +28,20 @@ export type LaunchInput = {
 export class LaunchError extends Error {}
 
 const STARTUP_FAILURE = /Cannot find module|All fallback models failed|No API key|model_not_available|usage limit|rate limit|quota|Session crashed|unknown provider/i;
+
+const isUlwPlanTask = (input: LaunchInput, briefText: string): boolean => {
+  if (/\/skill:ulw-execute\b|\bulw-execute\b/i.test(input.title) || /^#\s*Task:.*\bulw-execute\b/im.test(briefText)) {
+    return false;
+  }
+  if (input.agent?.trim().toLowerCase() === "prometheus") return true;
+  if (/\bulw-plan\b/i.test(input.title)) return true;
+  const heading = briefText.split(/\r?\n/, 6).join("\n");
+  return /^#.*(?:\/skill:ulw-plan\b|\(ulw-plan\)|\bPlanning Only\b)/im.test(heading)
+    || /^\s*\/skill:ulw-plan\b/im.test(briefText);
+};
+
+const agentFooterShown = (screen: string, agent: string): boolean =>
+  new RegExp(`▌\\s*${agent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(screen);
 // `goalMarker` is the agent's status text while a goal is active (omo: `Pursuing goal`). A lane that starts but never
 // sets its goal stops after its first turn, so a ready status alone is not a good start. The status line shares its row
 // with other extensions' status text, so the marker is matched in the footer (the last lines), never in agent output
@@ -94,7 +109,7 @@ export const adoptLane = async (deps: FlowDeps, input: LaunchInput & { readonly 
   return lane;
 };
 
-export const prepareLaunch = async (deps: FlowDeps, input: LaunchInput): Promise<{ readonly lane: Lane; readonly preamble: string; readonly warnings: string[] }> => {
+export const prepareLaunch = async (deps: FlowDeps, input: LaunchInput): Promise<{ readonly lane: Lane; readonly preamble: string; readonly rawBrief: string; readonly warnings: string[] }> => {
   await validateLaunch(deps, input);
   const model = input.model ?? deps.config.defaultModel;
   const cwd = input.cwd ?? deps.config.defaultCwd;
@@ -112,20 +127,30 @@ export const prepareLaunch = async (deps: FlowDeps, input: LaunchInput): Promise
   };
   // A damaged journal line is a warning: it must not keep a lane from starting or hide the lessons around it.
   const { lessons, problems } = new Lessons(deps.config.stateDir).forRepo(cwd);
-  return { lane: draft, warnings: problems.map((problem) => `LESSON_WARNING ${problem}`), preamble: `${renderLessons(lessons)}${BRIEF_START}\n${originalBrief(await briefFile.text())}\n${footer(draft, deps.config.leadPane, deps.config.repoIdentities)}` };
+  const rawBrief = originalBrief(await briefFile.text());
+  return { lane: draft, rawBrief, warnings: problems.map((problem) => `LESSON_WARNING ${problem}`), preamble: `${renderLessons(lessons)}${BRIEF_START}\n${rawBrief}\n${footer(draft, deps.config.leadPane, deps.config.repoIdentities)}` };
 };
 
 export const launchLane = async (deps: FlowDeps, input: LaunchInput): Promise<{ readonly lane: Lane; readonly startup: string; readonly warnings: string[] }> => {
   const prepared = await prepareLaunch(deps, input);
-  return { ...(await startLane(deps, input, prepared.lane, prepared.preamble)), warnings: prepared.warnings };
+  return { ...(await startLane(deps, input, prepared.lane, prepared.preamble, prepared.rawBrief)), warnings: prepared.warnings };
 };
 
-const startLane = async (deps: FlowDeps, input: LaunchInput, draft: Lane, preamble: string): Promise<{ readonly lane: Lane; readonly startup: string }> => {
+const startLane = async (deps: FlowDeps, input: LaunchInput, draft: Lane, preamble: string, rawBrief: string): Promise<{ readonly lane: Lane; readonly startup: string }> => {
   const model = input.model ?? deps.config.defaultModel;
   const cwd = input.cwd ?? deps.config.defaultCwd;
   await Bun.write(input.brief, preamble);
-  const prompt = `${deps.config.launchKeywords}. Read and execute the lane brief at ${input.brief} in full. You are the ${input.key} lane; report as the brief's footer says.`;
-  const argv = fill(deps.config.agentCommand, { model, prompt });
+  const isPlanTask = isUlwPlanTask(input, rawBrief);
+  const basePrompt = `${deps.config.launchKeywords}. Read and execute the lane brief at ${input.brief} in full. You are the ${input.key} lane; report as the brief's footer says.`;
+  const explicitAgent = input.agent?.trim();
+  const targetAgent = explicitAgent || (isPlanTask ? "prometheus" : undefined);
+  const switchAgent = Boolean(targetAgent && targetAgent.toLowerCase() !== "sisyphus");
+  const isPlanTarget = targetAgent?.toLowerCase() === "prometheus" || isPlanTask;
+  const prompt = isPlanTarget ? `/skill:ulw-plan ${basePrompt}` : basePrompt;
+  const startTemplate = switchAgent
+    ? deps.config.agentCommand.filter((part) => !part.includes("{prompt}"))
+    : deps.config.agentCommand;
+  const argv = fill(startTemplate, { model, prompt });
   let lane = draft;
   let reserved = false;
   try {
@@ -142,7 +167,55 @@ const startLane = async (deps: FlowDeps, input: LaunchInput, draft: Lane, preamb
   }
   const pane = lane.pane;
   if (!pane) throw new LaunchError("terminal launch returned no pane");
-  await deps.clock.sleep(20_000);
+  if (switchAgent && targetAgent) {
+    let screen = "";
+    let ready = false;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      await deps.clock.sleep(1500);
+      screen = await readScreen(deps.run, pane, 40);
+      const bad = STARTUP_FAILURE.exec(screen);
+      if (bad) return { lane, startup: `STARTUP_ERROR ${input.key} ${pane}: ${bad[0]}` };
+      const { status } = await statusLookup(deps.run, pane);
+      const readyUi = screen.includes("Sisyphus") || screen.includes("Hephaestus") || screen.includes("Prometheus");
+      if (readyUi && (status === "idle" || /\b(?:Sisyphus|Hephaestus|Prometheus)\s+done\b/.test(screen))) {
+        ready = true;
+        break;
+      }
+    }
+    if (!ready) {
+      const { status, error } = await statusLookup(deps.run, pane);
+      const why = error ? `status lookup failed: ${error}` : `pane did not reach idle before switch (${status ?? "none"})`;
+      return { lane, startup: `STARTUP_UNCONFIRMED ${input.key} ${pane}: ${why}; last lines: ${lastLines(screen)}` };
+    }
+    if (isPlanTarget) {
+      const delivery = await sendVerified(deps.run, deps.clock, pane, prompt);
+      if (delivery === "failed") return { lane, startup: `STARTUP_UNCONFIRMED ${input.key} ${pane}: prompt delivery failed` };
+      let afterPlan = await readScreen(deps.run, pane, 40);
+      for (let poll = 0; poll < 10 && !agentFooterShown(afterPlan, "prometheus"); poll++) {
+        await deps.clock.sleep(1500);
+        afterPlan = await readScreen(deps.run, pane, 40);
+        const bad = STARTUP_FAILURE.exec(afterPlan);
+        if (bad) return { lane, startup: `STARTUP_ERROR ${input.key} ${pane}: ${bad[0]}` };
+      }
+      if (!agentFooterShown(afterPlan, "prometheus")) {
+        return { lane, startup: `STARTUP_UNCONFIRMED ${input.key} ${pane}: footer did not switch to prometheus after /skill:ulw-plan; last lines: ${lastLines(afterPlan)}` };
+      }
+    } else {
+      if (!(await terminalBackend(deps.run).submit(pane, `/agent ${targetAgent}`))) {
+        return { lane, startup: `STARTUP_UNCONFIRMED ${input.key} ${pane}: /agent ${targetAgent} delivery failed` };
+      }
+      await deps.clock.sleep(1500);
+      const afterAgent = await readScreen(deps.run, pane, 15);
+      if (!agentFooterShown(afterAgent, targetAgent)) {
+        return { lane, startup: `STARTUP_UNCONFIRMED ${input.key} ${pane}: footer did not switch to ${targetAgent}; last lines: ${lastLines(afterAgent)}` };
+      }
+      const delivery = await sendVerified(deps.run, deps.clock, pane, prompt);
+      if (delivery === "failed") return { lane, startup: `STARTUP_UNCONFIRMED ${input.key} ${pane}: prompt delivery failed` };
+      await deps.clock.sleep(1500);
+    }
+  } else {
+    await deps.clock.sleep(20_000);
+  }
   const screen = await readScreen(deps.run, pane, 40);
   const bad = STARTUP_FAILURE.exec(screen);
   if (bad) return { lane, startup: `STARTUP_ERROR ${input.key} ${pane}: ${bad[0]}` };
