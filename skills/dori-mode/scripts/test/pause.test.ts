@@ -31,6 +31,24 @@ const paneStatus = (status: string) => {
 };
 const escapes = () => world.calls.filter((c) => c[2] === "send-keys" && c[4] === "escape");
 
+test("a new inline paused footer confirms pause even with a busy pane", async () => {
+  paneStatus("working");
+  paneSays("Pursuing goal", "❯\n(OmO Native by Q Kim) EC 대기 Goal paused (/goal resume) mem:repo");
+  expect((await pauseLane(deps(T0), working, "wait")).code).toBe(0);
+  expect(escapes()).toHaveLength(1);
+});
+
+test("echoes, old output and unchanged paused footers are not confirmations", async () => {
+  paneStatus("working");
+  const footer = "EC 대기 Goal paused (/goal resume)";
+  for (const [before, after] of [["❯", `❯ ${footer}`], ["❯", `${footer}\n1\n2\n3`], [footer, footer]] as const) {
+    world.screen = after;
+    paneSays(before, after);
+    expect((await pauseLane(deps(T0), working, "wait")).code).toBe(3);
+  }
+  expect(escapes()).toHaveLength(0);
+});
+
 test("a paused lane silent past the nudge and post times is neither nudged nor posted", async () => {
   await deps(T0).registry.write({ ...working, status: "paused" });
   world.screen = "[REPORT] waiting-lane | milestone | halfway\n❯ ";

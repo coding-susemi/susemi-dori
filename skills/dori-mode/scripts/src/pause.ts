@@ -18,14 +18,19 @@ const PAUSED_SHOWN = /^\s*(?:Goal paused|cannot update goal: no goal exists)\s*$
 const RESUMED_SHOWN = /^\s*(?:Goal active|cannot update goal: no goal exists)\s*$/gm;
 const READ_BACK_TRIES = 8;
 
-const count = (screen: string, shown: RegExp): number => screen.match(shown)?.length ?? 0;
+const pausedFooter = (screen: string): boolean =>
+  screen.split(/\r?\n/).filter(line => line.trim()).slice(-3).some(line =>
+    !/^\s*(?:❯|>|›|<hc\b)/.test(line) && /(?:^|\s)Goal paused \(\/goal resume\)(?:\s|$)/.test(line));
 
 /** Sends a goal command and confirms it from the screen: one more matching line than before it was sent. */
 const goalCommand = async (deps: FlowDeps, pane: string, text: string, shown: RegExp): Promise<"confirmed" | "unconfirmed" | "failed"> => {
-  const before = count(await readScreen(deps.run, pane, 200), shown);
+  const before = await readScreen(deps.run, pane, 200);
+  const count = before.match(shown)?.length ?? 0;
+  const watchFooter = shown === PAUSED_SHOWN && !pausedFooter(before);
   if ((await sendVerified(deps.run, deps.clock, pane, text)) === "failed") return "failed";
   for (let attempt = 0; attempt < READ_BACK_TRIES; attempt++) {
-    if (count(await readScreen(deps.run, pane, 200), shown) > before) return "confirmed";
+    const screen = await readScreen(deps.run, pane, 200);
+    if ((screen.match(shown)?.length ?? 0) > count || (watchFooter && pausedFooter(screen))) return "confirmed";
     await deps.clock.sleep(700);
   }
   return "unconfirmed";
