@@ -191,6 +191,12 @@ export class Conversation {
     const u = params.update;
     if (u.sessionUpdate === 'agent_message_chunk' && u.content.type === 'text')
       this.#emit({ type: 'text', text: u.content.text });
+    else if (u.sessionUpdate === 'usage_update') {
+      const usage = u._meta?.antigravity?.turnUsage ?? u.turnUsage ?? u.usage ?? null;
+      this.#lastUsage = { usage, used: u.used, size: u.size };
+      this.trace('usage', { session: this.id, used: u.used, size: u.size, ...(usage || {}) });
+      this.#emit({ type: 'usage', usage, used: u.used, size: u.size });
+    }
   }
   #mcp(socket) {
     let authenticated = false;
@@ -243,19 +249,23 @@ export class Conversation {
     } else this.#events.push(event);
   }
   #unavailable = false;
+  #lastUsage = null;
   prompt(prompt) {
     if (this.#active || this.#closed) throw this.#closed || Error('ACP request still active');
     if (!this.toolsReady) throw Error('Dori MCP: tool connection lost before prompt');
     this.#active = true;
     this.#unavailable = false;
+    this.#lastUsage = null;
     this.trace('prompt', { session: this.id, tools:this.catalog.exposed.map(t=>t.name) });
     const guide = {type:'text',text:`<system-reminder>PiOMO tools on MCP server dori (required arguments): ${this.catalog.help}. Use only these exact names via call_mcp_tool. Do not guess tool names. For an unavailable operation, report the blocker using existing evidence.</system-reminder>`};
     prompt = [...prompt,guide];
     this.#rpc('session/prompt', { sessionId: this.id, prompt }).then(result => {
       this.#active = false;
       if (this.#calls.size || result.stopReason !== 'end_turn') return this.close(Error(`ACP terminated: ${result.stopReason}`));
-      this.trace('end', { session: this.id });
-      this.#emit({ type: 'done', unavailable:this.#unavailable });
+      const usage = result.usage ?? this.#lastUsage?.usage ?? null;
+      const used = this.#lastUsage?.used;
+      this.trace('end', { session: this.id, ...(usage ? { usage } : {}) });
+      this.#emit({ type: 'done', unavailable:this.#unavailable, usage, used });
     }, err => this.close(err));
   }
   respond(id, content, isError) {

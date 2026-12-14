@@ -41,11 +41,42 @@ function schema(value) {
   return copy;
 }
 
-export default async function register(pi, config, {transport=createDiscordTransport(config)} = {}) {
+export function mapAcpUsage(raw, used) {
+  const num = v => (typeof v === 'number' && Number.isFinite(v) && v >= 0) ? v : 0;
+  if (!raw || typeof raw !== 'object') {
+    const u = num(used);
+    if (!u) return null;
+    return {
+      input: u, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: u,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+  }
+  const rawInput = num(raw.inputTokens ?? raw.input);
+  const output = num(raw.outputTokens ?? raw.output);
+  const cacheRead = num(raw.cachedReadTokens ?? raw.cacheReadTokens ?? raw.cacheRead);
+  const cacheWrite = num(raw.cachedWriteTokens ?? raw.cacheWriteTokens ?? raw.cacheWrite);
+  const hasReasoning = raw.thoughtTokens !== undefined || raw.reasoning !== undefined;
+  const reasoning = num(raw.thoughtTokens ?? raw.reasoning);
+  const explicitTotal = num(raw.totalTokens ?? used);
+  const cached = cacheRead + cacheWrite;
+  let input = rawInput;
+  if (cached > 0 && rawInput >= cached && (!explicitTotal || rawInput + output + cached > explicitTotal)) {
+    input = Math.max(0, rawInput - cached);
+  }
+  const totalTokens = explicitTotal || (input + output + cacheRead + cacheWrite);
+  const mapped = {
+    input, output, cacheRead, cacheWrite, totalTokens,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  if (hasReasoning) mapped.reasoning = reasoning;
+  return mapped;
+}
+
+export default async function register(pi, config, {transport=createDiscordTransport(config), runtime} = {}) {
   const { profile, agyBin, bootBrief, stateDir, monitorDescription, ownerName, botName } = config;
   const trace = createTrace(stateDir);
   const prefix = bootBrief && noticePrefix(monitorDescription);
-  const { Conversation, revision, Inbox, inboxRevision } = await loadRuntime();
+  const { Conversation, revision, Inbox, inboxRevision } = runtime ?? await loadRuntime();
   let session, sessionModel, awaiting, idle, recovering = false;
   pi.on('before_agent_start', googlePrompt, {previewSafe:true});
   const inbox = new Inbox(stateDir, {monitorDescription, botName});
@@ -186,6 +217,11 @@ export default async function register(pi, config, {transport=createDiscordTrans
           append(ev.text);
           continue;
         }
+        if (ev.type === 'usage') {
+          const mapped = mapAcpUsage(ev.usage, ev.used);
+          if (mapped) output.usage = mapped;
+          continue;
+        }
         if (ev.type === 'toolCall') {
           if (!tools.some(t => t.name === ev.name)) throw Error('Tool no longer available');
           const previousLimit = inbox.limit;
@@ -208,6 +244,10 @@ export default async function register(pi, config, {transport=createDiscordTrans
           stream.push({type:'toolcall_end',contentIndex,toolCall:ev,partial:output});
           output.stopReason = 'toolUse';
         } else {
+          const mapped = ev.usage
+            ? mapAcpUsage(ev.usage, ev.used)
+            : (!output.usage.totalTokens ? mapAcpUsage(null, ev.used) : null);
+          if (mapped) output.usage = mapped;
           // end_turn after an unknown tool is not a broken connection. Ask
           // for the result once on that same conversation, with no execution
           // tools. Never resubmit a previous prompt or an uncertain send.

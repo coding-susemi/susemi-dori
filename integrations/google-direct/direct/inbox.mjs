@@ -140,8 +140,10 @@ export class Inbox {
       return reply.id;
     } catch (error) {
       for (const item of batch) {
-        if (item.state==='sending'||item.state==='checking')
-          this.#record(item,item.state === 'sending' ? 'unconfirmed' : 'blocked',{phase});
+        if (item.state==='sending')
+          this.#record(item,'unconfirmed',{phase});
+        else if (item.state==='checking')
+          this.#record(item,'received',{phase,aborted:error?.message || 'checking failed'});
       }
       throw error;
     }
