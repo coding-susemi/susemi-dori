@@ -64,6 +64,26 @@ export const parseEvent = (line: string, key: string): LaneEvent => {
   throw new ReportError(`invalid report kind or activity state for ${key}`);
 };
 
+const ACTIVE_SCREEN_PATTERNS: readonly RegExp[] = [
+  /^\s*[^\w\n]*(?:Working|Running)\b/gim,
+  /\bWorking\s*\(/gi,
+  /\bwaiting_(?:background|children)\b/gi,
+  /\bsenpi-task:/gi,
+  /\bchildren:\s*(?!0(?:\b|$))\S/gi,
+  /EC\s*(?:대기|준비중|재시도중)/g,
+  /(?:\bmem:[^\n]*\breflecting\b|^\s*[^\w\n]*reflecting\b|\breflecting(?:\.\.\.|…|\s*\())/gim,
+];
+
+export const activeScreenAt = (visible: string): number => {
+  let last = -1;
+  for (const pattern of ACTIVE_SCREEN_PATTERNS) {
+    for (const match of visible.matchAll(pattern)) {
+      if (match.index > last) last = match.index;
+    }
+  }
+  return last;
+};
+
 // One O_APPEND write per event: concurrent lane/lead writers cannot overwrite
 // each other's state. The last event is the persisted progress state; no
 // second mutable snapshot can race with this journal or registry done claims.
@@ -115,7 +135,7 @@ export class Reports {
     return report;
   }
 
-  observe(key: string, screen: string, now: number, staleAfterMs: number, resumeOnWorking = true): Progress | null {
+  observe(key: string, screen: string, now: number, staleAfterMs: number, resumeOnWorking = true, sessionActive = false): Progress | null {
     const progress = this.read(key);
     if (!progress || (progress.state !== "running" && progress.state !== "stalled")) return progress;
     const visible = Bun.stripANSI(screen);
@@ -124,8 +144,8 @@ export class Reports {
       for (const match of visible.matchAll(pattern)) at = match.index;
       return at;
     };
-    const workingAt = lastAt(/^\s*[^\w\n]*(?:Working|Running)\b/gim);
-    const working = workingAt >= 0;
+    const workingAt = activeScreenAt(visible);
+    const working = workingAt >= 0 || sessionActive;
     // A failure counts only when no Working line follows it: an old error left on screen above a recovered lane is history.
     const failed = lastAt(/compaction (?:failed|failure|error)|failed to compact|error (?:during|in) compaction|auto-?compaction failed/gi) > workingAt;
     const idle = /^\s*[❯>]\s*$/m.test(visible);

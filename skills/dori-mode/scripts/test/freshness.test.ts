@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { freshnessTick, anchoredReportLine } from "../src/freshness.ts";
+import { Reports } from "../src/reports.ts";
+import { sessionDirFor } from "../src/session-id.ts";
 import { depsFor, fakeClock, newWorld, useHerdr, withState } from "./fakes.ts";
 
 useHerdr();
@@ -135,4 +139,80 @@ test("a quoted placeholder is a template, but a placeholder after a later pipe i
   expect(anchoredReportLine('[REPORT] demo-lane | milestone | "$text"', "demo-lane")).toBeNull();
   expect(anchoredReportLine("[REPORT] demo-lane | milestone | `<what>`", "demo-lane")).toBeNull();
   expect(anchoredReportLine("[REPORT] demo-lane | milestone | deployed api | %s", "demo-lane")).toBe("[REPORT] demo-lane | milestone | deployed api | %s");
+});
+
+test.each([
+  "waiting_background\n❯ ",
+  "waiting_children\n❯ ",
+  "senpi-task: child running\n❯ ",
+  "children: 2 running\n❯ ",
+  "EC 대기\n❯ ",
+  "│ ⠋ Working (2m 10s)\n❯ ",
+  "mem:demo-lane ⠋ reflecting\n❯ ",
+])("does not falsely mark lane STALLED when screen shows active background or transition marker %j", async (screen) => {
+  const state = withState();
+  try {
+    const t0 = Date.parse("2026-01-01T12:00:00Z");
+    const world = newWorld();
+    world.screen = screen;
+    const deps = depsFor(world, fakeClock(t0 + 30 * 60_000), state.dir);
+    await deps.registry.write({
+      key: "bg-lane", title: "bg", thread: "none", pane: "w:p7",
+      brief: "/b.md", done: "file /done.md", openedAt: new Date(t0).toISOString(),
+      reportProtocol: "jsonl-v1", lastNudgeAt: t0 + 30 * 60_000,
+    });
+    const reports = new Reports(state.dir);
+    reports.report("bg-lane", "milestone", "started", t0);
+    const acts = await freshnessTick(deps, "/home/test");
+    expect(acts.filter((a) => a.kind === "stalled")).toEqual([]);
+    expect(reports.read("bg-lane")?.state).toBe("running");
+  } finally {
+    state.done();
+  }
+});
+
+test("children: 0 or prose 'not reflecting' at idle prompt still stalls, while active pane status or session lifecycle prevents false STALLED", async () => {
+  const state = withState();
+  try {
+    const t0 = Date.parse("2026-01-01T12:00:00Z");
+    const sessionsDir = join(state.dir, "sessions");
+    const laneCwd = "C:\\repo\\demo";
+    const sDir = sessionDirFor(sessionsDir, laneCwd);
+    mkdirSync(sDir, { recursive: true });
+    const sessionId = "01a27488-0000-7000-8000-000000000001";
+    const sessionFile = join(sDir, `2026-12-14T12-00-00-000Z_${sessionId}.jsonl`);
+    writeFileSync(sessionFile, `${JSON.stringify({ type: "custom", customType: "session-lifecycle", data: { state: "waiting_background" } })}\n`);
+
+    const world = newWorld();
+    world.screen = "children: 0\nnot reflecting\n❯ ";
+    const deps = depsFor(world, fakeClock(t0 + 30 * 60_000), state.dir, { sessionsDir });
+    await deps.registry.write({
+      key: "session-lane", title: "bg", thread: "none", pane: "w:p7", cwd: laneCwd, session: sessionId,
+      brief: "/b.md", done: "file /done.md", openedAt: new Date(t0).toISOString(),
+      reportProtocol: "jsonl-v1", lastNudgeAt: t0 + 30 * 60_000,
+    });
+    const reports = new Reports(state.dir);
+    reports.report("session-lane", "milestone", "started", t0);
+
+    // Session lifecycle waiting_background prevents STALLED
+    expect((await freshnessTick(deps, "/home/test")).filter((a) => a.kind === "stalled")).toEqual([]);
+
+    // Mid-turn transition (toolResult) after lifecycle done prevents STALLED
+    writeFileSync(sessionFile, [
+      JSON.stringify({ type: "custom", customType: "session-lifecycle", data: { state: "done" } }),
+      JSON.stringify({ type: "message", timestamp: new Date(t0 + 29 * 60_000).toISOString(), message: { role: "toolResult" } }),
+    ].join("\n") + "\n");
+    expect((await freshnessTick(deps, "/home/test")).filter((a) => a.kind === "stalled")).toEqual([]);
+
+    // Active pane agent_status prevents STALLED even when session is done
+    writeFileSync(sessionFile, `${JSON.stringify({ type: "custom", customType: "session-lifecycle", data: { state: "done" } })}\n`);
+    world.panes = [{ pane_id: "w:p7", workspace_id: "w", agent_status: "working" }];
+    expect((await freshnessTick(deps, "/home/test")).filter((a) => a.kind === "stalled")).toEqual([]);
+
+    // When both pane and session are idle/done, children: 0 + prose does stall
+    world.panes = [{ pane_id: "w:p7", workspace_id: "w", agent_status: "idle" }];
+    expect((await freshnessTick(deps, "/home/test")).map((a) => a.kind)).toEqual(["stalled"]);
+  } finally {
+    state.done();
+  }
 });

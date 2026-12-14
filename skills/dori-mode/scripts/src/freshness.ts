@@ -1,12 +1,71 @@
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { join } from "node:path";
 
 import { fill } from "./config.ts";
 import type { FlowDeps } from "./done-flow.ts";
 import { checkPausedLane } from "./pause.ts";
-import { readScreen, sendVerified } from "./panes.ts";
+import { readScreen, sendVerified, statusLookup } from "./panes.ts";
 import { type Lane, statusOf } from "./registry.ts";
-import { type Progress, ReportError, reportLine, Reports } from "./reports.ts";
+import { activeScreenAt, type Progress, ReportError, reportLine, Reports } from "./reports.ts";
+import { sessionDirFor } from "./session-id.ts";
 import { Supervision, type SupervisionResult } from "./supervision.ts";
+
+const ACTIVE_PANE_STATUSES = new Set(["working", "running", "waiting_background", "waiting_children", "reflecting"]);
+const ACTIVE_LIFECYCLE_STATES = new Set(["running", "waiting_background", "waiting_children"]);
+const SESSION_TAIL_BYTES = 65_536;
+
+const sessionTailActive = (
+  sessionsDir: string,
+  cwd: string | undefined,
+  sessionId: string | undefined,
+  now: number,
+  staleAfterMs: number,
+): boolean => {
+  if (!sessionsDir || !cwd || !sessionId) return false;
+  const dir = sessionDirFor(sessionsDir, cwd);
+  if (!existsSync(dir)) return false;
+  const fileName = readdirSync(dir).find((name) => name.endsWith(`_${sessionId}.jsonl`));
+  if (!fileName) return false;
+  const filePath = join(dir, fileName);
+  const size = statSync(filePath).size;
+  if (size === 0) return false;
+  const offset = Math.max(0, size - SESSION_TAIL_BYTES);
+  const len = size - offset;
+  const buf = Buffer.alloc(len);
+  const fd = openSync(filePath, "r");
+  try {
+    readSync(fd, buf, 0, len, offset);
+  } finally {
+    closeSync(fd);
+  }
+  const rawLines = buf.toString("utf8").split("\n");
+  if (offset > 0) rawLines.shift();
+  let seenLastMessage = false;
+  for (let i = rawLines.length - 1; i >= 0; i--) {
+    const line = rawLines[i]?.trim();
+    if (!line) continue;
+    let entry: Record<string, unknown>;
+    try {
+      entry = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (!seenLastMessage && entry.type === "message") {
+      seenLastMessage = true;
+      const msg = entry.message as Record<string, unknown> | undefined;
+      const ts = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
+      const recent = Number.isFinite(ts) && now - ts < staleAfterMs;
+      if (recent && (msg?.role === "toolResult" || (msg?.role === "assistant" && msg?.stopReason === "toolUse"))) {
+        return true;
+      }
+    }
+    if (entry.type === "custom" && entry.customType === "session-lifecycle") {
+      const data = entry.data as Record<string, unknown> | undefined;
+      return typeof data?.state === "string" && ACTIVE_LIFECYCLE_STATES.has(data.state);
+    }
+  }
+  return false;
+};
 
 export const lastReportLine = (screen: string, key: string): string | null => {
   const grammar = new RegExp(`\\[REPORT\\] ${key.replace(/[.]/g, "\\.")} \\| (milestone|blocker|question|halted|done) \\| (?!<what)\\S`);
@@ -124,7 +183,18 @@ export const freshnessTick = async (deps: FlowDeps, home: string): Promise<Sweep
         }
         // Only supervision's own hung result replaces the stall line below; a usage warning is not a stall.
         supervisedHung = supervised?.hung ?? false;
-        progress = reports.observe(lane.key, screen, now, deps.config.nudgeAfterMin * 60_000, !supervised?.hung);
+        const staleAfterMs = deps.config.nudgeAfterMin * 60_000;
+        const visible = Bun.stripANSI(screen);
+        const candidateStall = previous !== null && (previous.state === "stalled" ||
+          (previous.state === "running" && /^\s*[❯>]\s*$/m.test(visible) && activeScreenAt(visible) < 0 &&
+            now - Date.parse(previous.lastReport?.at ?? previous.lastEvent.at) >= staleAfterMs));
+        let sessionActive = false;
+        if (candidateStall) {
+          const lookup = await statusLookup(deps.run, lane.pane);
+          sessionActive = (lookup.status !== undefined && ACTIVE_PANE_STATUSES.has(lookup.status)) ||
+            sessionTailActive(deps.config.sessionsDir, lane.cwd, lane.session, now, staleAfterMs);
+        }
+        progress = reports.observe(lane.key, screen, now, staleAfterMs, !supervised?.hung, sessionActive);
       } catch (error) {
         // One corrupt journal skips its own lane, printed once per error, and never ends the sweep for the others.
         if (!(error instanceof ReportError)) throw error;

@@ -42,7 +42,8 @@ const toPane = (t: Terminal): Pane => {
   const title = t.title || t.status?.title || labels.title || t.name;
   return {
     pane_id: id, workspace_id: labels.workspace ?? labels.workspace_id ?? "",
-    tab_id: labels.tab ?? labels.tab_id, agent: t.status?.app, agent_status: t.status?.state,
+    tab_id: labels.tab ?? labels.tab_id, agent: typeof t.status === "string" ? undefined : t.status?.app,
+    agent_status: typeof t.status === "string" ? t.status : t.status?.state,
     title, terminal_title_stripped: title, cwd: t.foreground?.cwd || t.cwd,
     labels,
   };
