@@ -71,7 +71,13 @@ const doriterm = (run: Runner): TerminalBackend => {
       return text;
     },
     // hc send already presses Enter. Never follow it with hc keys enter, even on failure.
-    submit: async (id, text) => (await run(["hc", "send", id, ...(text.startsWith("-") ? ["--"] : []), text])).code === 0,
+    async submit(id, text) {
+      const argv = ["hc", "send", id, ...(text.startsWith("-") ? ["--"] : []), text];
+      // hc's sender tag would move a slash command away from column zero.
+      const env = { ...process.env };
+      if (text.startsWith("/")) delete env.HC_TERMINAL_ID;
+      return (await run(argv, { env })).code === 0;
+    },
     escape: (id) => run(["hc", "keys", id, "esc"]),
     async launch({ key, cwd, workspace, argv }, register) {
       // A single string with shell syntax is interpreted as a shell line by hc.

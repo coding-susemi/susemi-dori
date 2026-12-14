@@ -12,7 +12,7 @@ import { launchLane } from "../src/launch.ts";
 import { listPanes, sendVerified, UnsafeTextError } from "../src/panes.ts";
 import { pauseLane, resumeLane } from "../src/pause.ts";
 import { Reports } from "../src/reports.ts";
-import type { Runner } from "../src/run.ts";
+import { run, type Runner } from "../src/run.ts";
 import { syncRegistry } from "../src/sync.ts";
 import { depsFor, fakeClock, newWorld, withState } from "./fakes.ts";
 
@@ -128,6 +128,20 @@ test("happy: sendVerified idle to working uses hc send's one built-in Enter and 
   expect(await sendVerified(deps.run, deps.clock, id, text)).toBe("delivered");
   expect(calls).toEqual([["hc", "get", id, "--json"], ["hc", "send", id, text], ["hc", "get", id, "--json"]]);
   expect(sleeps).toEqual([700]);
+});
+
+test("only slash submissions omit sender identity in the child process", async () => {
+  const seen: string[] = [];
+  const backend = terminalBackend(async (argv, options) => {
+    const child = await run([process.execPath, "-e", 'console.log(process.env.HC_TERMINAL_ID ?? "absent")'], options);
+    seen.push(`${argv.at(-1)}:${child.out}`);
+    return child;
+  });
+  for (const text of ["/agent prometheus", "/skill:ulw-plan task", "/goal pause", "hello"]) {
+    expect(await backend.submit("t2", text)).toBe(true);
+  }
+  expect(seen).toEqual(["/agent prometheus:absent", "/skill:ulw-plan task:absent", "/goal pause:absent", `hello:${id}`]);
+  expect(currentPane()).toBe(id);
 });
 
 test("happy: freshness nudges once, pause reads back before Escape, resume, claim-done and close target the terminal", async () => {
