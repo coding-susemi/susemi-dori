@@ -2,7 +2,7 @@ import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTo
 import { SettingsManager } from '@code-yeongyu/senpi';
 import { buildDynamicSystemPrompt, resolvePresetName } from '@code-yeongyu/senpi/prompt-presets';
 import { readFileSync } from 'node:fs';
-import { noticePrefix, createDiscordTransport, createTrace } from './config.mjs';
+import { createDiscordTransport, createTrace } from './config.mjs';
 import { Type } from 'typebox';
 import { geminiPreset, loadRuntime } from './runtime.mjs';
 
@@ -75,7 +75,7 @@ export function mapAcpUsage(raw, used) {
 export default async function register(pi, config, {transport=createDiscordTransport(config), runtime} = {}) {
   const { profile, agyBin, bootBrief, stateDir, monitorDescription, ownerName, botName } = config;
   const trace = createTrace(stateDir);
-  const prefix = bootBrief && noticePrefix(monitorDescription);
+  const monitorHeader = bootBrief && `<system-reminder>Monitor event(${monitorDescription}): `;
   const { Conversation, revision, Inbox, inboxRevision } = runtime ?? await loadRuntime();
   const createSlot = (isMain = false) => ({
     isMain,
@@ -173,7 +173,7 @@ export default async function register(pi, config, {transport=createDiscordTrans
       const replies = () => tools.filter(t=>t.name==='dori_reply' && inbox.open.length);
       const current = messages.slice(messages.findLastIndex(m=>m.role==='assistant') + 1);
       const inputs = current.filter(m=>m.role==='user').flatMap(parts);
-      const notices = isMain && prefix ? inputs.filter(b=>b.text?.startsWith(prefix)) : [];
+      const notices = isMain && monitorHeader ? inputs.filter(b=>b.text?.startsWith('<system-reminder>') && b.text?.includes(monitorHeader) && b.text?.includes('INBOUND_MSG m=')) : [];
       if (isMain && !arrivals.length && notices.length)
         arrivals.push(...await inbox.receiveConverted(notices.map(n=>n.text).join('\n'),ownerName,transport,options.signal));
       const received = isMain ? arrivals.splice(0) : [];
@@ -292,7 +292,7 @@ export default async function register(pi, config, {transport=createDiscordTrans
           // end_turn after an unknown tool is not a broken connection. Ask
           // for the result once on that same conversation, with no execution
           // tools. Never resubmit a previous prompt or an uncertain send.
-          const needsReply = isMain && inbox.open.length && replies().length;
+          const needsReply = isMain && inbox.open.length && replies().length && !inbox.awaitingNewer;
           if (!slot.recovering && (needsReply || (!text.trim() && ev.unavailable && (!isMain || !inbox.active)))) {
             options.signal?.throwIfAborted();
             slot.recovering = true;

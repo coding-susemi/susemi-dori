@@ -1,6 +1,5 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { noticePrefix } from './config.mjs';
 
 // Persist only receiver-originated messages. A reconnect, model summary or
 // quoted transcript must never re-open a past owner's request.
@@ -9,6 +8,8 @@ export class Inbox {
   #monitorDescription;
   #botName;
   #active = [];
+  #deferred = [];
+  #partial = '';
   #seen = new Map();
   #lastKey;
   #streak = 0;
@@ -23,6 +24,13 @@ export class Inbox {
   get delivered() { return this.active && this.#active.every(r=>r.state === 'replied'); }
   get open() { return this.#active.filter(r=>r.state === 'received').map(r=>r.id); }
   get limit() { return this.#limit; }
+  get awaitingNewer() {
+    const groups = this.groups;
+    return groups.length > 0 && groups.every(ids => {
+      const newest = this.#active.find(r => r.id === ids.at(-1));
+      return newest?.newerAborted === true;
+    });
+  }
   get groups() {
     const groups = new Map();
     for (const request of this.#active) {
@@ -38,19 +46,51 @@ export class Inbox {
       { flag:request.state === undefined ? 'wx' : 'a', mode:0o600, flush:true });
     request.state = state;
   }
-  *#parse(content) {
-    if (typeof content !== 'string' ||
-        !content.startsWith(noticePrefix(this.#monitorDescription))) return;
-    for (const match of content.matchAll(/(?:^|\n|: )INBOUND_MSG m=(\d{17,20}) ch=(\d+) th=(none|\d+) [^\n]*\bn=(\d+)\r?\n([\s\S]*?)INBOUND_MSG_END \1\b/g)) {
-      const [,id,channel,thread,total,body] = match;
-      const lines = body.trimEnd().split(/\r?\n/);
-      if (lines.length !== Number(total)) continue;
-      const chunks = lines.map((line,i) => {
-        const prefix = `INBOUND_MSG_TEXT ${id} ${i+1}/${total} `;
-        if (!line.startsWith(prefix)) throw Error('Incomplete Discord record');
-        return JSON.parse(line.slice(prefix.length));
-      });
-      yield {id,channel,thread,text:chunks.join('')};
+  #sections(content) {
+    if (typeof content !== 'string' || !content.startsWith('<system-reminder>')) return [];
+    const marker = `Monitor event(${this.#monitorDescription}): `;
+    if (!content.includes(marker)) return [];
+    const out = [];
+    const nextMonitor = /\nMonitor event\([^)]+\): /g;
+    let idx = content.indexOf(marker);
+    while (idx >= 0) {
+      const bodyStart = idx + marker.length;
+      nextMonitor.lastIndex = bodyStart;
+      const nextHeader = nextMonitor.exec(content);
+      const endTag = content.indexOf('</system-reminder>', bodyStart);
+      let bodyEnd = content.length;
+      if (nextHeader && nextHeader.index < bodyEnd) bodyEnd = nextHeader.index;
+      if (endTag >= 0 && endTag < bodyEnd) bodyEnd = endTag;
+      out.push(content.slice(bodyStart, bodyEnd));
+      idx = content.indexOf(marker, bodyEnd);
+    }
+    return out;
+  }
+  *#parse(content, bufferPartial = false) {
+    const sections = this.#sections(content);
+    if (!sections.length) return;
+    const recordPattern = /(?:^|\n)INBOUND_MSG m=(\d{17,20}) ch=(\d+) th=(none|\d+) [^\n]*\bn=(\d+)\r?\n([\s\S]*?)INBOUND_MSG_END \1\b/g;
+    for (const rawSection of sections) {
+      const section = bufferPartial && this.#partial ? `${this.#partial}\n${rawSection}` : rawSection;
+      if (bufferPartial) this.#partial = '';
+      let consumed = 0;
+      for (const match of section.matchAll(recordPattern)) {
+        const [,id,channel,thread,total,body] = match;
+        const lines = body.trimEnd().split(/\r?\n/);
+        if (lines.length !== Number(total)) continue;
+        const chunks = lines.map((line,i) => {
+          const prefix = `INBOUND_MSG_TEXT ${id} ${i+1}/${total} `;
+          if (!line.startsWith(prefix)) throw Error('Incomplete Discord record');
+          return JSON.parse(line.slice(prefix.length));
+        });
+        consumed = match.index + match[0].length;
+        yield {id,channel,thread,text:chunks.join('')};
+      }
+      if (bufferPartial) {
+        const tail = section.slice(consumed);
+        const partialMatch = /(?:^|\n)(INBOUND_MSG m=\d{17,20}[\s\S]*)$/.exec(tail);
+        if (partialMatch && partialMatch[1].length <= 65536) this.#partial = partialMatch[1];
+      }
     }
   }
   #accept(records) {
@@ -59,6 +99,15 @@ export class Inbox {
       const request = {...data,file:join(this.#dir,`direct-request-${data.id}.jsonl`)};
       try { this.#record(request,'received',data); }
       catch (err) { if (err.code === 'EEXIST') continue; throw err; }
+      for (let i = this.#deferred.length - 1; i >= 0; i--) {
+        const prev = this.#deferred[i];
+        if (prev.channel === data.channel && prev.thread === data.thread && BigInt(prev.id) < BigInt(data.id)) {
+          this.#deferred.splice(i, 1);
+          prev.newerAborted = false;
+          this.#record(prev, 'received', { resumedBy: data.id });
+          this.#active.push(prev);
+        }
+      }
       this.#active.push(request);
       fresh.push(data);
     }
@@ -67,7 +116,12 @@ export class Inbox {
   receive(message) {
     if (message.role !== 'custom' || message.customType !== 'senpi-monitor:notification' ||
         !message.details?.monitors?.some(m=>m.description === this.#monitorDescription)) return [];
-    return this.#accept(this.#parse(message.content));
+    const content = typeof message.details?.fullWakeText === 'string' &&
+      typeof message.content === 'string' &&
+      message.content.includes('[Shortened; full text in session message details.fullWakeText.]')
+      ? `<system-reminder>${message.details.fullWakeText}</system-reminder>`
+      : message.content;
+    return this.#accept(this.#parse(content, true));
   }
   async receiveConverted(content, owner, transport, signal) {
     // Senpi's provider can see a plain user block before the custom entry
@@ -135,15 +189,19 @@ export class Inbox {
         throw Error('Discord receipt mismatch');
       for (const item of batch) {
         if (phase==='ack') item.ack=reply.id;
+        item.newerAborted = false;
         this.#record(item,phase==='ack'?'received':'replied',{phase,reply:reply.id});
       }
       return reply.id;
     } catch (error) {
+      const newer = typeof error?.message === 'string' && error.message.includes('A newer owner message is present');
       for (const item of batch) {
         if (item.state==='sending')
           this.#record(item,'unconfirmed',{phase});
-        else if (item.state==='checking')
+        else if (item.state==='checking') {
+          if (newer) item.newerAborted = true;
           this.#record(item,'received',{phase,aborted:error?.message || 'checking failed'});
+        }
       }
       throw error;
     }
@@ -195,7 +253,12 @@ export class Inbox {
   }
   finish(reason) {
     const unresolved = this.#active.filter(r=>r.state !== 'replied');
-    for (const request of unresolved) this.#record(request,'pending',{reason, delivery:request.state});
+    for (const request of unresolved) {
+      const defer = request.state === 'received' && request.newerAborted &&
+        !this.#deferred.some(d => d.id === request.id);
+      this.#record(request,'pending',{reason, delivery:request.state});
+      if (defer) this.#deferred.push(request);
+    }
     this.#active = [];
     this.#steps = 0;
     this.#lastKey = undefined;
