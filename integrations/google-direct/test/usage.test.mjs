@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -228,6 +228,273 @@ test('provider streamSimple populates output.usage from usage_update and prompt 
     assert.equal(msg2.usage.cacheRead, 1000);
     assert.equal(msg2.usage.output, 50);
     assert.equal(msg2.usage.totalTokens, 1500);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('concurrent streamSimple calls isolate per-call Conversation state without colliding', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dori-concurrency-test-'));
+  const stateDir = join(root, 'state');
+  mkdirSync(stateDir, { recursive: true });
+  try {
+    let streamSimpleFn;
+    const fakePi = {
+      on() {},
+      registerTool() {},
+      registerProvider(_name, spec) {
+        streamSimpleFn = spec.streamSimple;
+      },
+    };
+
+    const instances = [];
+    class IsolatedFakeConversation {
+      toolsReady = true;
+      #active = false;
+      #closed = false;
+      #queue = [];
+      #promptText = '';
+      constructor() {
+        this.index = instances.length + 1;
+        this.id = `fake-acp-${this.index}`;
+        instances.push(this);
+      }
+      updateTools() {}
+      async open() {
+        await new Promise(r => setTimeout(r, 15));
+      }
+      async select() {
+        if (this.#active || this.#closed) throw Error('Cannot change model during an ACP prompt');
+      }
+      prompt(fresh) {
+        if (this.#active || this.#closed) throw Error('ACP request still active');
+        this.#active = true;
+        this.#promptText = fresh.map(p => p.text).join('|');
+        const used = 100 * this.index;
+        this.#queue = [
+          { type: 'text', text: `reply:${this.#promptText}@${this.id}` },
+          { type: 'usage', used, size: 1048576, usage: { inputTokens: used - 10, outputTokens: 10, totalTokens: used } },
+          { type: 'done', unavailable: false, used, usage: { inputTokens: used - 10, outputTokens: 10, totalTokens: used } },
+        ];
+      }
+      async next() {
+        if (this.#closed) throw Error('closed');
+        await new Promise(r => setTimeout(r, 10));
+        const ev = this.#queue.shift();
+        if (ev?.type === 'done') this.#active = false;
+        return ev;
+      }
+      close() {
+        this.#closed = true;
+      }
+      get closed() {
+        return this.#closed;
+      }
+    }
+
+    await register(fakePi, {
+      profile: root,
+      agyBin: 'agy',
+      bootBrief: '',
+      stateDir,
+      monitorDescription: 'test',
+      ownerName: 'owner',
+      botName: 'bot',
+    }, {
+      transport: async () => ({}),
+      runtime: {
+        Conversation: IsolatedFakeConversation,
+        Inbox,
+        revision: 'test-rev',
+        inboxRevision: 'test-inbox',
+      },
+    });
+
+    const model = { id: 'gemini-4-hydrogen', api: 'dori-agy', defaultThinkingLevel: 'high' };
+    const runTurn = async (promptText) => {
+      const stream = streamSimpleFn(model, {
+        messages: [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: promptText },
+        ],
+      });
+      let doneMsg;
+      for await (const ev of stream) {
+        if (ev.type === 'done') doneMsg = ev.message;
+        if (ev.type === 'error') throw Error(ev.error?.errorMessage || 'stream error');
+      }
+      return doneMsg;
+    };
+
+    const [m1, m2] = await Promise.all([runTurn('alpha'), runTurn('beta')]);
+    assert.equal(instances.length, 2);
+    assert.equal(m1.content[0].text, 'reply:alpha@fake-acp-1');
+    assert.equal(m2.content[0].text, 'reply:beta@fake-acp-2');
+    assert.equal(m1.usage.totalTokens, 100);
+    assert.equal(m2.usage.totalTokens, 200);
+    assert.equal(instances[0].closed, false);
+    assert.equal(instances[1].closed, true);
+
+    const m3 = await runTurn('gamma');
+    assert.equal(instances.length, 2);
+    assert.equal(m3.content[0].text, 'reply:gamma@fake-acp-1');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('concurrent side-call while main awaits toolResult leaves main session, awaiting, and dori_reply recovery intact', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dori-awaiting-isolation-'));
+  const stateDir = join(root, 'state');
+  const bootBrief = join(root, 'boot-brief.md');
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(bootBrief, 'boot');
+  try {
+    let streamSimpleFn;
+    let contextHook;
+    const fakePi = {
+      on(ev, fn) {
+        if (ev === 'context') contextHook = fn;
+      },
+      registerTool() {},
+      registerProvider(_name, spec) {
+        streamSimpleFn = spec.streamSimple;
+      },
+    };
+
+    const instances = [];
+    class ToolAwareConversation {
+      toolsReady = true;
+      #active = false;
+      #closed = false;
+      #queue = [];
+      #shouldFail = false;
+      constructor() {
+        this.index = instances.length + 1;
+        this.id = `fake-acp-${this.index}`;
+        instances.push(this);
+      }
+      updateTools() {}
+      async open() {}
+      async select() {
+        if (this.#active || this.#closed) throw Error('Cannot change model during an ACP prompt');
+      }
+      prompt(fresh) {
+        this.#active = true;
+        const body = fresh.map(p => p.text).join('\n');
+        if (this.index === 1) {
+          this.#queue = [{ type: 'toolCall', id: 'tc_main_1', name: 'read', arguments: { path: 'a.txt' } }];
+        } else if (body.includes('side-fail')) {
+          this.#shouldFail = true;
+          this.#queue = [];
+        } else {
+          this.#queue = [
+            { type: 'text', text: 'side-ok' },
+            { type: 'done', unavailable: false, used: 50, usage: { inputTokens: 40, outputTokens: 10, totalTokens: 50 } },
+          ];
+        }
+      }
+      respond(id) {
+        assert.equal(id, 'tc_main_1');
+        if (this.#queue.length === 0) {
+          this.#queue = [
+            { type: 'done', unavailable: false, used: 80, usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80 } },
+          ];
+          this.prompt = (fresh) => {
+            assert.match(fresh[0].text, /using only dori_reply/);
+            this.#active = false;
+            this.#queue = [
+              { type: 'text', text: 'main-recovered' },
+              { type: 'done', unavailable: false, used: 90, usage: { inputTokens: 70, outputTokens: 20, totalTokens: 90 } },
+            ];
+          };
+        }
+      }
+      async next() {
+        if (this.#closed) throw Error('closed');
+        if (this.#shouldFail) throw Error('side failure');
+        const ev = this.#queue.shift();
+        if (ev?.type === 'done') this.#active = false;
+        return ev;
+      }
+      close() {
+        this.#closed = true;
+      }
+      get closed() {
+        return this.#closed;
+      }
+    }
+
+    const discordId = '1582005393054502900';
+    await register(fakePi, {
+      profile: root,
+      agyBin: 'agy',
+      bootBrief,
+      stateDir,
+      monitorDescription: 'Discord watch',
+      ownerName: 'owner',
+      botName: 'bot',
+    }, {
+      transport: async (args) => args[0] === 'reaction' ? { success: true, messageId: args[3] } : {},
+      runtime: {
+        Conversation: ToolAwareConversation,
+        Inbox,
+        revision: 'test-rev',
+        inboxRevision: 'test-inbox',
+      },
+    });
+
+    const model = { id: 'gemini-4-hydrogen', api: 'dori-agy', defaultThinkingLevel: 'high' };
+    const tools = [
+      { name: 'read', description: 'read', parameters: { type: 'object', properties: {} } },
+      { name: 'dori_reply', description: 'reply', parameters: { type: 'object', properties: {} } },
+    ];
+    const msgInbound = {
+      role: 'custom',
+      customType: 'senpi-monitor:notification',
+      details: { monitors: [{ description: 'Discord watch' }] },
+      content: `<system-reminder>Monitor event(Discord watch): INBOUND_MSG m=${discordId} ch=111 th=none n=1\nINBOUND_MSG_TEXT ${discordId} 1/1 "hello"\nINBOUND_MSG_END ${discordId}</system-reminder>`,
+    };
+    contextHook({ source: 'run', messages: [msgInbound] }, { model: { provider: 'dori-google' } });
+
+    const consume = async (stream) => {
+      for await (const ev of stream) {
+        if (ev.type === 'done') return ev.message;
+        if (ev.type === 'error') throw Error(ev.error?.errorMessage || 'stream error');
+      }
+    };
+
+    const mainStep1 = await consume(streamSimpleFn(model, {
+      messages: [
+        { role: 'system', content: 'sys', toolsAdded: tools },
+        msgInbound,
+        { role: 'user', content: 'start' },
+      ],
+    }));
+    assert.equal(mainStep1.stopReason, 'toolUse');
+    assert.equal(instances[0].closed, false);
+
+    const sideOk = await consume(streamSimpleFn(model, {
+      messages: [{ role: 'system', content: 'compact' }, { role: 'user', content: 'summarize' }],
+    }));
+    assert.equal(sideOk.content[0].text, 'side-ok');
+    assert.equal(instances[1].closed, true);
+
+    await assert.rejects(() => consume(streamSimpleFn(model, {
+      messages: [{ role: 'system', content: 'compact' }, { role: 'user', content: 'side-fail' }],
+    })), /side failure/);
+    assert.equal(instances[0].closed, false);
+
+    const mainStep2 = await consume(streamSimpleFn(model, {
+      messages: [
+        { role: 'system', content: 'sys', toolsAdded: tools },
+        msgInbound,
+        mainStep1,
+        { role: 'toolResult', toolCallId: 'tc_main_1', content: [{ type: 'text', text: 'file body' }], isError: false },
+      ],
+    }));
+    assert.equal(mainStep2.stopReason, 'stop');
+    assert.match(mainStep2.content[0].text, /main-recovered/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -77,7 +77,19 @@ export default async function register(pi, config, {transport=createDiscordTrans
   const trace = createTrace(stateDir);
   const prefix = bootBrief && noticePrefix(monitorDescription);
   const { Conversation, revision, Inbox, inboxRevision } = runtime ?? await loadRuntime();
-  let session, sessionModel, awaiting, idle, recovering = false;
+  const createSlot = (isMain = false) => ({
+    isMain,
+    session: undefined,
+    sessionModel: undefined,
+    awaiting: undefined,
+    idle: undefined,
+    recovering: false,
+    busy: false,
+    queue: Promise.resolve(),
+  });
+  const main = createSlot(true);
+  const slots = new Set([main]);
+  const pendingToolCalls = new Map();
   pi.on('before_agent_start', googlePrompt, {previewSafe:true});
   const inbox = new Inbox(stateDir, {monitorDescription, botName});
   const arrivals = [];
@@ -99,15 +111,25 @@ export default async function register(pi, config, {transport=createDiscordTrans
     const current = event.messages.slice(event.messages.findLastIndex(m=>m.role==='assistant')+1);
     for (const message of current) arrivals.push(...inbox.receive(message));
   });
-  const dispose = () => {
-    clearTimeout(idle);
-    session?.close();
-    session = sessionModel = awaiting = undefined;
-    recovering = false;
+  const disposeSlot = (slot) => {
+    clearTimeout(slot.idle);
+    slot.idle = undefined;
+    if (slot.awaiting) {
+      pendingToolCalls.delete(slot.awaiting.id);
+      slot.awaiting = undefined;
+    }
+    slot.session?.close();
+    slot.session = slot.sessionModel = undefined;
+    slot.recovering = false;
+    if (!slot.isMain) slots.delete(slot);
   };
-  pi.on('session_shutdown', () => { dispose(); inbox.finish('shutdown'); });
+  pi.on('session_shutdown', () => {
+    for (const slot of [...slots]) disposeSlot(slot);
+    pendingToolCalls.clear();
+    inbox.finish('shutdown');
+  });
   pi.on('agent_settled', (_,ctx) => {
-    if (awaiting) dispose();
+    if (main.awaiting) disposeSlot(main);
     arrivals.length = 0;
     const count = inbox.finish(inbox.limit || 'settled without verified reply');
     if (count) ctx.ui.notify(`도리 답장 미확인 ${count}건: 요청을 보존했습니다.`, 'error');
@@ -122,23 +144,39 @@ export default async function register(pi, config, {transport=createDiscordTrans
       usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,
         cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}
     };
-    const abort = () => session?.close(Error('Dori ACP cancelled'));
+    const messages = context.messages;
+    const resumedCall = messages.findLast(m => m.role === 'toolResult' && pendingToolCalls.has(m.toolCallId));
+    let slot;
+    if (resumedCall) {
+      slot = pendingToolCalls.get(resumedCall.toolCallId);
+      pendingToolCalls.delete(resumedCall.toolCallId);
+    } else if (!main.busy && !main.awaiting) {
+      slot = main;
+    } else {
+      slot = createSlot(false);
+      slots.add(slot);
+    }
+    const prevTurn = slot.queue;
+    slot.busy = true;
+    clearTimeout(slot.idle);
+    slot.idle = undefined;
+    const abort = () => slot.session?.close(Error('Dori ACP cancelled'));
     async function run() {
+      await prevTurn;
+      const isMain = slot.isMain;
       stream.push({type:'start', partial:output});
-      clearTimeout(idle);
       options.signal?.throwIfAborted();
       options.signal?.addEventListener('abort', abort, {once:true});
-      const messages = context.messages;
       const tools = getCurrentTools(messages).map(t => ({
         name:t.name, description:t.description, inputSchema:schema(t.parameters)
       }));
       const replies = () => tools.filter(t=>t.name==='dori_reply' && inbox.open.length);
       const current = messages.slice(messages.findLastIndex(m=>m.role==='assistant') + 1);
       const inputs = current.filter(m=>m.role==='user').flatMap(parts);
-      const notices = prefix ? inputs.filter(b=>b.text?.startsWith(prefix)) : [];
-      if (!arrivals.length && notices.length)
+      const notices = isMain && prefix ? inputs.filter(b=>b.text?.startsWith(prefix)) : [];
+      if (isMain && !arrivals.length && notices.length)
         arrivals.push(...await inbox.receiveConverted(notices.map(n=>n.text).join('\n'),ownerName,transport,options.signal));
-      const received = arrivals.splice(0);
+      const received = isMain ? arrivals.splice(0) : [];
       if (received.length) {
         trace('discord_received',{count:received.length,replyTool:tools.some(t=>t.name==='dori_reply')});
         await inbox.markRead(received.map(r=>r.id),transport,options.signal);
@@ -152,24 +190,24 @@ export default async function register(pi, config, {transport=createDiscordTrans
         'Use phase final for the result or precise blocker; a simple ping needs only final. ' +
         'Do not use bash or agent-discordbot, query the CLI, or search for setup instructions. ' +
         'If delegation was requested, verify actual launch and goal, not help output.' }] : [];
-      if (awaiting) {
-        const result = messages.findLast(m => m.role === 'toolResult' && m.toolCallId === awaiting.id);
+      if (slot.awaiting) {
+        const result = messages.findLast(m => m.role === 'toolResult' && m.toolCallId === slot.awaiting.id);
         if (!result) throw Error('Missing Senpi result; ACP cancelled without replay.');
-        inbox.observe(awaiting,result);
-        session.updateTools(recovering || inbox.limit ? replies() : tools);
+        if (isMain) inbox.observe(slot.awaiting,result);
+        slot.session.updateTools(isMain && (slot.recovering || inbox.limit) ? replies() : tools);
         const returned = parts(result);
         returned.push(...owner);
-        session.respond(awaiting.id, returned, result.isError === true);
-        awaiting = undefined;
+        slot.session.respond(slot.awaiting.id, returned, result.isError === true);
+        slot.awaiting = undefined;
       } else {
-        recovering = false;
-        const fresh = inputs.filter(b=> !notices.includes(b));
-        if (notices.length && !owner.length) throw Error('No fresh verified Discord message; not replaying.');
+        slot.recovering = false;
+        const fresh = isMain ? inputs.filter(b=> !notices.includes(b)) : inputs;
+        if (isMain && notices.length && !owner.length) throw Error('No fresh verified Discord message; not replaying.');
         fresh.push(...owner);
         if (!fresh.length) throw Error('Missing current user input; refusing to replay older messages.');
         // ACP accepts the system prompt only at session/new, not when selecting a model.
-        if (session && (!session.toolsReady || sessionModel !== id)) dispose();
-        if (!session) {
+        if (slot.session && (!slot.session.toolsReady || slot.sessionModel !== id)) disposeSlot(slot);
+        if (!slot.session) {
           const boot = bootBrief ? readFileSync(bootBrief, 'utf8') : '';
           const system = getCurrentSystemPrompt(messages);
           const instructions = bootBrief ? `${system}\n${boot}\n` +
@@ -180,26 +218,26 @@ export default async function register(pi, config, {transport=createDiscordTrans
             : `${system}\nUse only the host tools provided by the dori MCP server.`;
           for (let attempt=0; ; attempt++) {
             options.signal?.throwIfAborted();
-            session = new Conversation(tools, trace, {profile, agyBin});
+            slot.session = new Conversation(tools, trace, {profile, agyBin});
             try {
-              await session.open(instructions,id,effort);
-              sessionModel = id;
+              await slot.session.open(instructions,id,effort);
+              slot.sessionModel = id;
               break;
             } catch (error) {
               if (attempt || error.code!=='DORI_MCP_NOT_READY') throw error;
               trace('preload_failed',{promptSent:false});
-              dispose();
+              disposeSlot(slot);
             }
           }
         } else {
-          session.updateTools(tools);
-          await session.select(id, effort);
+          slot.session.updateTools(tools);
+          await slot.session.select(id, effort);
         }
-        if (bootBrief && !owner.length && fresh.some(b=>b.text?.includes('INBOUND_RECONNECTING') || b.text?.includes('INBOUND_READY')) &&
+        if (isMain && bootBrief && !owner.length && fresh.some(b=>b.text?.includes('INBOUND_RECONNECTING') || b.text?.includes('INBOUND_READY')) &&
             !fresh.some(b=>b.text?.includes('INBOUND_MSG m='))) {
           fresh.push({type:'text',text:'Discord connection status only. No owner task. Do not call tools or restart anything.'});
         }
-        session.prompt(fresh);
+        slot.session.prompt(fresh);
       }
       let text = '';
       function append(delta) {
@@ -212,7 +250,7 @@ export default async function register(pi, config, {transport=createDiscordTrans
           stream.push({type:'text_delta',contentIndex:0,delta,partial:output});
       }
       for (;;) {
-        const ev = await session.next();
+        const ev = await slot.session.next();
         if (ev.type === 'text') {
           append(ev.text);
           continue;
@@ -224,19 +262,22 @@ export default async function register(pi, config, {transport=createDiscordTrans
         }
         if (ev.type === 'toolCall') {
           if (!tools.some(t => t.name === ev.name)) throw Error('Tool no longer available');
-          const previousLimit = inbox.limit;
-          const warning = inbox.before(ev);
-          if (warning) {
-            if (inbox.limit && !previousLimit) {
-              trace('reply_only',{reason:inbox.limit,count:inbox.open.length});
-              session.updateTools(replies());
+          if (isMain) {
+            const previousLimit = inbox.limit;
+            const warning = inbox.before(ev);
+            if (warning) {
+              if (inbox.limit && !previousLimit) {
+                trace('reply_only',{reason:inbox.limit,count:inbox.open.length});
+                slot.session.updateTools(replies());
+              }
+              slot.session.respond(ev.id,[{type:'text',text:warning}],true);
+              continue;
             }
-            session.respond(ev.id,[{type:'text',text:warning}],true);
-            continue;
           }
           if (text) stream.push({type:'text_end',contentIndex:0,content:text,partial:output});
           const contentIndex = output.content.length;
-          awaiting = ev;
+          slot.awaiting = ev;
+          pendingToolCalls.set(ev.id, slot);
           output.content.push({...ev,arguments:{}});
           stream.push({type:'toolcall_start',contentIndex,partial:output});
           output.content[contentIndex] = ev;
@@ -251,46 +292,53 @@ export default async function register(pi, config, {transport=createDiscordTrans
           // end_turn after an unknown tool is not a broken connection. Ask
           // for the result once on that same conversation, with no execution
           // tools. Never resubmit a previous prompt or an uncertain send.
-          const needsReply = inbox.open.length && replies().length;
-          if (!recovering && (needsReply || (!text.trim() && ev.unavailable && !inbox.active))) {
+          const needsReply = isMain && inbox.open.length && replies().length;
+          if (!slot.recovering && (needsReply || (!text.trim() && ev.unavailable && (!isMain || !inbox.active)))) {
             options.signal?.throwIfAborted();
-            recovering = true;
-            session.updateTools(replies());
-            trace('finish_request',{session:session.id,replyOnly:!!needsReply,reason:inbox.limit});
-            session.prompt([{type:'text',text:
+            slot.recovering = true;
+            slot.session.updateTools(isMain ? replies() : []);
+            trace('finish_request',{session:slot.session.id,replyOnly:!!needsReply,reason:isMain ? inbox.limit : undefined});
+            slot.session.prompt([{type:'text',text:
               needsReply ? inbox.finalInstruction() :
               'An unavailable tool was not executed. Do not repeat actions. Give the result or blocker in plain text. No tools.'}]);
             continue;
           }
-          if (inbox.limit && inbox.open.length)
+          if (isMain && inbox.limit && inbox.open.length)
             append('\n조회는 종료했습니다. 디스코드 답장 미확인 요청은 미처리로 보존합니다.');
           if (!text.trim()) {
-            trace('no_answer',{session:session.id,unavailable:ev.unavailable,recovering,delivered:inbox.delivered});
-            if (inbox.delivered) append('디스코드 답장 발송을 확인했습니다.');
+            trace('no_answer',{session:slot.session?.id,unavailable:ev.unavailable,recovering:slot.recovering,delivered:isMain && inbox.delivered});
+            if (isMain && inbox.delivered) append('디스코드 답장 발송을 확인했습니다.');
             else {
-              append(recovering || ev.unavailable ? '요청한 도구를 사용할 수 없어 작업을 마치지 못했습니다.' :
+              append(slot.recovering || ev.unavailable ? '요청한 도구를 사용할 수 없어 작업을 마치지 못했습니다.' :
                 '모델이 답변을 반환하지 않아 작업을 마치지 못했습니다.');
-              if (inbox.active) append(' 디스코드 발송은 확인되지 않았습니다.');
+              if (isMain && inbox.active) append(' 디스코드 발송은 확인되지 않았습니다.');
             }
           }
           stream.push({type:'text_end',contentIndex:0,content:text,partial:output});
           output.stopReason = 'stop';
-          idle = setTimeout(dispose, 30 * 60 * 1000);
-          idle.unref();
+          if (isMain) {
+            slot.idle = setTimeout(() => disposeSlot(slot), 30 * 60 * 1000);
+            slot.idle.unref();
+          } else {
+            disposeSlot(slot);
+          }
         }
+        slot.busy = false;
         stream.push({type:'done',reason:output.stopReason,message:output});
         break;
       }
     }
-    run().catch(err => {
-      dispose();
+    const turn = run().catch(err => {
+      disposeSlot(slot);
       output.stopReason = options.signal?.aborted ? 'aborted' : 'error';
       output.errorMessage = err.message;
       stream.push({type:'error',reason:output.stopReason,error:output});
     }).finally(() => {
+      slot.busy = false;
       options.signal?.removeEventListener('abort',abort);
       stream.end();
     });
+    slot.queue = turn.catch(() => {});
     return stream;
   }
   pi.registerProvider(provider, {

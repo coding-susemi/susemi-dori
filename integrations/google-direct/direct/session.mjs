@@ -278,6 +278,7 @@ export class Conversation {
   async next() {
     if (this.#closed) throw this.#closed;
     if (this.#events.length) return this.#events.shift();
+    if (this.#waiting) throw Error('ACP next() already awaiting');
     this.#waiting = Promise.withResolvers();
     return this.#waiting.promise;
   }
