@@ -7,6 +7,15 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+export function sessionUpdateToEvent(u) {
+  if (!u || typeof u !== 'object') return null;
+  if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text')
+    return { type: 'text', text: u.content.text };
+  if (u.sessionUpdate === 'agent_thought_chunk' && u.content?.type === 'text')
+    return { type: 'thought', text: u.content.text };
+  return null;
+}
+
 const encode = frame => JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n';
 const toolResult = (text, isError = false) => ({ content: [{ type: 'text', text }], isError });
 const agent = 'dori-host';
@@ -189,8 +198,9 @@ export class Conversation {
     }
     if (method !== 'session/update' || params.sessionId !== this.id) return;
     const u = params.update;
-    if (u.sessionUpdate === 'agent_message_chunk' && u.content.type === 'text')
-      this.#emit({ type: 'text', text: u.content.text });
+    const chunk = sessionUpdateToEvent(u);
+    if (chunk)
+      this.#emit(chunk);
     else if (u.sessionUpdate === 'usage_update') {
       const usage = u._meta?.antigravity?.turnUsage ?? u.turnUsage ?? u.usage ?? null;
       this.#lastUsage = { usage, used: u.used, size: u.size };

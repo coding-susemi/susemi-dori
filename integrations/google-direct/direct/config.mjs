@@ -31,10 +31,13 @@ export function loadConfig(profile, dori = true) {
   if (!dori) return base;
   const server = required('server');
   if (!/^\d{17,20}$/.test(server)) throw Error('Invalid Dori Google direct server ID');
+  const homeChannel = input?.homeChannel;
+  if (homeChannel !== undefined && (typeof homeChannel !== 'string' || !/^\d{17,20}$/.test(homeChannel)))
+    throw Error('Invalid Dori Google direct homeChannel ID');
   return {
     ...base, bootBrief:briefPath(profile), discordCli:resolve(profile, required('discordCli')),
-    server, bot:required('bot'), botName:required('botName'), ownerName:required('ownerName'),
-    monitorDescription:required('monitorDescription')
+    server, ...(homeChannel ? {homeChannel} : {}), bot:required('bot'), botName:required('botName'),
+    ownerName:required('ownerName'), monitorDescription:required('monitorDescription')
   };
 }
 

@@ -1,4 +1,4 @@
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Persist only receiver-originated messages. A reconnect, model summary or
@@ -15,15 +15,27 @@ export class Inbox {
   #streak = 0;
   #steps = 0;
   #limit;
-  constructor(dir, {monitorDescription, botName}) {
+  #sentReplyIds = new Set();
+  #homeChannel;
+  constructor(dir, {monitorDescription, botName, homeChannel} = {}) {
     this.#dir = dir;
     this.#monitorDescription = monitorDescription;
     this.#botName = botName;
+    this.#homeChannel = homeChannel;
   }
   get active() { return this.#active.length > 0; }
   get delivered() { return this.active && this.#active.every(r=>r.state === 'replied'); }
   get open() { return this.#active.filter(r=>r.state === 'received').map(r=>r.id); }
+  get allAcknowledged() {
+    const open = this.#active.filter(r=>r.state === 'received');
+    return open.length > 0 && open.every(r=>Boolean(r.ack));
+  }
   get limit() { return this.#limit; }
+  clearLimit() {
+    this.#limit = undefined;
+    this.#lastKey = undefined;
+    this.#streak = 0;
+  }
   get awaitingNewer() {
     const groups = this.groups;
     return groups.length > 0 && groups.every(ids => {
@@ -151,9 +163,36 @@ export class Inbox {
       request.reacted=true;
     }
   }
-  async reply(id, text, transport, signal, {also=[], phase='final'}={}) {
-    const request = this.#active.find(r=>r.id === id);
+  #recoverPending(id) {
+    if (typeof id !== 'string' || !/^\d{17,20}$/.test(id)) return undefined;
+    const existing = this.#active.find(r => r.id === id);
+    if (existing) return existing;
+    const file = join(this.#dir, `direct-request-${id}.jsonl`);
+    if (!existsSync(file)) return undefined;
+    let lines;
+    try {
+      lines = readFileSync(file, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(l => JSON.parse(l));
+    } catch {
+      return undefined;
+    }
+    if (!lines.length) return undefined;
+    const first = lines[0];
+    const last = lines[lines.length - 1];
+    if (first?.state !== 'received' || first?.id !== id || typeof first?.channel !== 'string' ||
+        typeof first?.thread !== 'string' || typeof first?.text !== 'string') return undefined;
+    if (lines.some(l => l.state === 'replied' || l.state === 'sending' || l.state === 'unconfirmed')) return undefined;
+    if (last?.state !== 'pending' || last?.delivery !== 'received') return undefined;
+    const recovered = { ...first, file, state: 'pending' };
+    this.#record(recovered, 'received', { recoveredFrom: 'pending' });
+    this.#active.push(recovered);
+    return recovered;
+  }
+  async reply(id, text, transport, signal, {also=[], phase='final', files=[]}={}) {
+    const request = this.#active.find(r=>r.id === id) ?? this.#recoverPending(id);
     if (!request || request.state !== 'received') throw Error('No open Discord request for this id; do not resend.');
+    for (const extraId of also) {
+      if (!this.#active.some(r => r.id === extraId)) this.#recoverPending(extraId);
+    }
     const group=this.groups.find(ids=>ids.includes(id));
     if (id!==group.at(-1)) throw Error('Use the newest message ID for this conversation.');
     const batch=[...new Set([id,...also])].map(key=>{
@@ -162,6 +201,16 @@ export class Inbox {
     });
     if (phase!=='final' && phase!=='ack') throw Error('Invalid reply phase');
     if (phase==='ack' && (this.limit || batch.some(r=>r.ack))) throw Error('Acknowledgment not available');
+    const cleanFiles = files === undefined ? [] : files;
+    if (!Array.isArray(cleanFiles)) throw Error('Invalid reply files');
+    if (cleanFiles.length > 0) {
+      if (phase !== 'final') throw Error('Files are only allowed on final reply');
+      if (cleanFiles.length > 10) throw Error('Too many reply files');
+      for (const filePath of cleanFiles) {
+        if (typeof filePath !== 'string' || !filePath.trim() || /[\r\n\0]/.test(filePath) || !existsSync(filePath))
+          throw Error(`Invalid or missing reply file: ${filePath}`);
+      }
+    }
     if (typeof text !== 'string' || !text.trim() || text.length > 2000 ||
         /@(?:everyone|here)|<@|^\s*-/i.test(text)) throw Error('Invalid Discord reply');
     signal?.throwIfAborted();
@@ -178,21 +227,34 @@ export class Inbox {
       if (messages.some(m=>BigInt(m.id)>BigInt(id) && m.author === source.author))
         throw Error('A newer owner message is present; check that message first');
       if (messages.some(m=>BigInt(m.id)>BigInt(id) && m.author === this.#botName &&
-          !batch.some(item=>item.ack===m.id)))
+          !batch.some(item=>item.ack===m.id) && !this.#sentReplyIds.has(m.id)))
         throw Error('Bot already responded; do not resend');
       signal?.throwIfAborted();
       for (const item of batch) this.#record(item,'sending',{phase});
-      const reply = await transport(['message','send',request.channel,text,
-        ...(request.thread === 'none' ? [] : ['--thread',request.thread])],signal);
-      if (!/^\d{17,20}$/.test(reply.id) || BigInt(reply.id)<=BigInt(id) ||
-          reply.channel_id!==target || reply.author!==this.#botName || reply.content!==text)
-        throw Error('Discord receipt mismatch');
-      for (const item of batch) {
-        if (phase==='ack') item.ack=reply.id;
-        item.newerAborted = false;
-        this.#record(item,phase==='ack'?'received':'replied',{phase,reply:reply.id});
+      let replyId;
+      if (cleanFiles.length > 0) {
+        const upload = await transport(['file','upload',request.channel,...cleanFiles,'--text',text,
+          ...(request.thread === 'none' ? [] : ['--thread',request.thread])],signal);
+        const msgId = upload?.message_id ?? upload?.id;
+        if (upload?.success !== true || !/^\d{17,20}$/.test(msgId) || BigInt(msgId)<=BigInt(id) ||
+            upload?.channel_id!==target)
+          throw Error('Discord upload receipt mismatch');
+        replyId = msgId;
+      } else {
+        const reply = await transport(['message','send',request.channel,text,
+          ...(request.thread === 'none' ? [] : ['--thread',request.thread])],signal);
+        if (!/^\d{17,20}$/.test(reply.id) || BigInt(reply.id)<=BigInt(id) ||
+            reply.channel_id!==target || reply.author!==this.#botName || reply.content!==text)
+          throw Error('Discord receipt mismatch');
+        replyId = reply.id;
       }
-      return reply.id;
+      this.#sentReplyIds.add(replyId);
+      for (const item of batch) {
+        if (phase==='ack') item.ack=replyId;
+        item.newerAborted = false;
+        this.#record(item,phase==='ack'?'received':'replied',{phase,reply:replyId});
+      }
+      return replyId;
     } catch (error) {
       const newer = typeof error?.message === 'string' && error.message.includes('A newer owner message is present');
       for (const item of batch) {
@@ -206,8 +268,39 @@ export class Inbox {
       throw error;
     }
   }
+  async report(text, transport, signal, {channel = this.#homeChannel, files = []} = {}) {
+    if (this.open.length > 0) throw Error('Open owner request exists; use dori_reply instead.');
+    if (typeof channel !== 'string' || !/^\d{17,20}$/.test(channel))
+      throw Error('Home Discord channel is not configured.');
+    const cleanFiles = files === undefined ? [] : files;
+    if (!Array.isArray(cleanFiles)) throw Error('Invalid report files');
+    if (cleanFiles.length > 10) throw Error('Too many report files');
+    for (const filePath of cleanFiles) {
+      if (typeof filePath !== 'string' || !filePath.trim() || /[\r\n\0]/.test(filePath) || !existsSync(filePath))
+        throw Error(`Invalid or missing report file: ${filePath}`);
+    }
+    if (typeof text !== 'string' || !text.trim() || text.length > 2000 ||
+        /@(?:everyone|here)|<@|^\s*-/i.test(text)) throw Error('Invalid Discord report');
+    signal?.throwIfAborted();
+    let msgId;
+    if (cleanFiles.length > 0) {
+      const upload = await transport(['file','upload',channel,...cleanFiles,'--text',text],signal);
+      const uploadedId = upload?.message_id ?? upload?.id;
+      if (upload?.success !== true || !/^\d{17,20}$/.test(uploadedId) || upload?.channel_id !== channel)
+        throw Error('Discord upload receipt mismatch');
+      msgId = uploadedId;
+    } else {
+      const sent = await transport(['message','send',channel,text],signal);
+      if (!/^\d{17,20}$/.test(sent?.id) || sent?.channel_id !== channel ||
+          sent?.author !== this.#botName || sent?.content !== text)
+        throw Error('Discord receipt mismatch');
+      msgId = sent.id;
+    }
+    this.#sentReplyIds.add(msgId);
+    return msgId;
+  }
   before(call) {
-    if (!this.active || call.name==='dori_reply') return;
+    if (!this.active || call.name==='dori_reply' || call.name==='dori_report') return;
     const args = {...call.arguments};
     delete args.summary;
     const key = JSON.stringify([call.name,Object.entries(args).sort(([a],[b])=>a.localeCompare(b))]);
@@ -250,6 +343,31 @@ export class Inbox {
       });
       if (!receipt) this.#record(request,'unconfirmed');
     }
+  }
+  settle(reason) {
+    const kept = [];
+    let failed = 0;
+    for (const request of this.#active) {
+      if (request.state === 'replied') continue;
+      if (request.state === 'received' && request.ack) {
+        kept.push(request);
+        continue;
+      }
+      if (request.state === 'received' && request.newerAborted) {
+        if (!this.#deferred.some(d => d.id === request.id)) this.#deferred.push(request);
+        this.#record(request, 'pending', { reason: 'deferred for newer owner message', delivery: request.state });
+        continue;
+      }
+      this.#record(request, 'pending', { reason, delivery: request.state });
+      failed += 1;
+    }
+    this.#active = kept;
+    this.#steps = 0;
+    this.#lastKey = undefined;
+    this.#streak = 0;
+    this.#limit = undefined;
+    this.#seen.clear();
+    return failed;
   }
   finish(reason) {
     const unresolved = this.#active.filter(r=>r.state !== 'replied');
