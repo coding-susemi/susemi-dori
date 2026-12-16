@@ -5,6 +5,7 @@ import { appendFileSync, copyFileSync, existsSync, linkSync, readFileSync, renam
 import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { KEY_RE, Refusal, startLane, tellLead, type Deps } from "./harness.ts";
+import { isReleaseCandidate } from "./rc-queue.ts";
 import type { Item, Lane, LoopRun } from "./store.ts";
 
 export const HOUR = 3_600_000;
@@ -35,7 +36,10 @@ export function backlogAdd(
   const priority = opts.priority ?? 5;
   if (!Number.isInteger(priority) || priority < 1 || priority > 9) throw new Refusal("--priority must be 1 (first) to 9 (last)");
   if (!existsSync(briefFile)) throw new Refusal(`no brief file ${briefFile}`);
+  if (isReleaseCandidate(id) || isReleaseCandidate(opts) || isReleaseCandidate(briefFile) ||
+      isReleaseCandidate(readFileSync(briefFile, "utf8"))) throw new Refusal("RC_NOT_RUNNABLE");
   const old = d.store.item(id);
+  if (isReleaseCandidate(old)) throw new Refusal("RC_NOT_RUNNABLE");
   if (old && (old.status === "open" || old.status === "running")) throw new Refusal(`item ${id} is already ${old.status}`);
   copyFileSync(briefFile, d.store.itemBrief(id));
   const now = d.now();
@@ -53,6 +57,7 @@ function knownItem(d: Deps, id: string): Item {
   if (!KEY_RE.test(id)) throw new Refusal(`item id must match ${KEY_RE}`);
   const item = d.store.item(id);
   if (!item) throw new Refusal(`no backlog item ${id}`);
+  if (isReleaseCandidate(item)) throw new Refusal("RC_NOT_RUNNABLE");
   return item;
 }
 
@@ -316,7 +321,7 @@ async function pull(d: Deps, run: LoopRun, maxLanes: number, maxStarts: number, 
   const open = d.store.lanes().filter((l) => isOpenLane(l.status)).length;
   let starts = Math.max(0, Math.min(maxLanes - open, maxStarts));
   const candidates = d.store.items()
-    .filter((i) => i.status === "open" && !i.decision && !isOpenLane(d.store.lane(i.id)?.status ?? "done"))
+    .filter((i) => !isReleaseCandidate(i) && i.status === "open" && !i.decision && !isOpenLane(d.store.lane(i.id)?.status ?? "done"))
     .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   if (candidates.length > 0 && (host.load1 > (maxLoad ?? host.cores) || host.memFreePct < MEM_FREE_MIN_PCT)) {
     run.held.push(`host busy: load ${host.load1.toFixed(1)} (limit ${maxLoad ?? host.cores}), mem free ${host.memFreePct}%`);

@@ -2,6 +2,7 @@
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { hasMsysCorruption } from "./msys-guard.ts";
+import { rcCommand, RC_USAGE } from "../../../../src/rc-queue.ts";
 
 import { currentPane } from "./backend.ts";
 import { bootCheck, slackAuthCheck } from "./boot.ts";
@@ -12,7 +13,7 @@ import { freshnessTick } from "./freshness.ts";
 import { acquireSlot, pidAlive, releaseSlot } from "./heavy-slot.ts";
 import { guardTick, sampleHost } from "./host-guard.ts";
 import { adoptLane, launchLane, LaunchError, type LaunchInput, prepareLaunch } from "./launch.ts";
-import { isLessonOutcome, LessonError, Lessons } from "./lessons.ts";
+import { isLessonOutcome, LessonError, Lessons, refuseCandidateLesson } from "./lessons.ts";
 import { pauseLane, resumeLane } from "./pause.ts";
 import { LANE_KEY, Registry, statusOf } from "./registry.ts";
 import { isReportKind, reportLine, ReportError, Reports } from "./reports.ts";
@@ -47,6 +48,7 @@ const USAGE = `dori <command> [options]
                                        check every commit's author/committer email and PR-level tests; print the UI test loop (not run)
   claim-done [<key>] --evidence TEXT  both commands default to $HC_TERMINAL_ID ($HERDR_PANE_ID with DORI_TERM_BACKEND=herdr)
   object-done <key> --reason TEXT [--reason TEXT ...]
+  ${RC_USAGE}
   lesson add <key> --rule TEXT --evidence PATH [--cwd DIR]
   lesson list [--cwd DIR]             show current lessons, newest first
   lesson mark <id> --outcome pending|helped|no-effect|harmful|encoded
@@ -75,6 +77,7 @@ const die = (message: string, code = 1): never => {
 
 const argv = process.argv.slice(2);
 if (hasMsysCorruption(argv)) die("MSYS_ARG_CORRUPTION: retry with MSYS_NO_PATHCONV=1", 2);
+if (argv[0] === "rc") process.exit(rcCommand(argv.slice(1)));
 const config = await loadConfig().catch((e: unknown) => (e instanceof ConfigError ? die(e.message) : Promise.reject(e)));
 const deps: FlowDeps = { run, clock: realClock, registry: new Registry(config.stateDir), config };
 const [command = "", ...rest] = argv;
@@ -188,6 +191,7 @@ try {
       switch (key) {
         case "add": {
           const laneKey = flags.positionals[1] ?? die("lesson add needs a lane key");
+          refuseCandidateLesson({ ...flags.values, lane: laneKey });
           const target = await deps.registry.read(laneKey) ?? die(`no registered lane "${laneKey}"`);
           console.log(JSON.stringify(lessons.add({
             lane: laneKey, cwd: opt("cwd") ?? target.cwd ?? config.defaultCwd,
@@ -257,6 +261,7 @@ try {
       process.exit(r.closed ? 0 : 2);
     }
     case "close": {
+      if (opt("lesson") !== undefined && opt("kind") === "release-candidate") throw new LessonError("RC_NOT_A_LESSON");
       const target = await lane(key ?? die("close needs a lane key"));
       const rule = opt("lesson");
       const r = await closeLane(deps, target, opt("note") ?? "closed by the lead",

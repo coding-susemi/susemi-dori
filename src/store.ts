@@ -1,6 +1,7 @@
 import { mkdirSync, readdirSync, existsSync, appendFileSync, readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { isReleaseCandidate } from "./rc-queue.ts";
 
 export type LaneStatus = "working" | "waiting" | "ready" | "done" | "lost";
 
@@ -181,7 +182,7 @@ export class Store {
     return readdirSync(join(this.root, "backlog"))
       .filter((f) => f.endsWith(".json"))
       .map((f) => this.readJson<Item>(join(this.root, "backlog", f)))
-      .filter((i): i is Item => i !== undefined)
+      .filter((i): i is Item => i !== undefined && !isReleaseCandidate(i))
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
 

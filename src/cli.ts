@@ -7,6 +7,7 @@ import {
 import { shq } from "./herdr.ts";
 import { backlogAdd, backlogDecide, backlogDrop, backlogImport, loopTick, msUntilNext, summary, HOUR, IMPORT_LIMIT } from "./loop.ts";
 import type { Role } from "./store.ts";
+import { rcCommand, RC_USAGE } from "./rc-queue.ts";
 
 const USAGE = `dori - a proactive multi-session harness on herdr + omo
 
@@ -24,6 +25,7 @@ const USAGE = `dori - a proactive multi-session harness on herdr + omo
   dori backlog add <id> --brief FILE [--title T] [--priority 1-9] [--cwd DIR] [--decision Q]
   dori backlog list | decide <id> --text ANSWER | drop <id> [--text WHY]
   dori backlog import <owner/repo> [--label dori] [--cwd DIR]   open labelled issues -> items
+  ${RC_USAGE}
   dori review <owner/repo#N> [--model M]      fresh omo reviewer at the exact head -> receipt
   dori merge <owner/repo#N> [--dry-run]       CLEAR receipt at head + green checks -> squash merge
   dori done <key>                             lead closes a READY lane
@@ -97,6 +99,7 @@ function status(d: Deps): void {
 }
 
 export async function main(argv: readonly string[], d: Deps = defaultDeps()): Promise<number> {
+  if (argv[0] === "rc") return rcCommand(argv.slice(1), d.store.root);
   const a = parse(argv);
   const [cmd, x] = a.pos;
   if (cmd !== undefined && COMMANDS.has(cmd)) d.usage.touch();
@@ -256,6 +259,9 @@ export async function main(argv: readonly string[], d: Deps = defaultDeps()): Pr
 }
 
 if (import.meta.main) {
+  // An RC inspection does not need a Store (which creates lane directories)
+  // or a telemetry flush, even when telemetry is enabled for normal commands.
+  if (process.argv[2] === "rc") process.exit(rcCommand(process.argv.slice(3)));
   const deps = defaultDeps();
   let code = 0;
   try {

@@ -9,6 +9,7 @@ import { sendVerified } from "./panes.ts";
 import { checkDone, type SignalIo } from "./signals.ts";
 import { Supervision } from "./supervision.ts";
 import { Lessons, type LessonInput } from "./lessons.ts";
+import { isReleaseCandidate } from "../../../../src/rc-queue.ts";
 
 export type FlowDeps = {
   readonly run: Runner;
@@ -105,10 +106,14 @@ const protectedLane = ({ config }: FlowDeps, lane: Lane) => !!lane.pane && (
   protectedPane(lane.pane) || lane.pane === config.leadPane || config.ignorePanes.includes(lane.pane) || /\bviewer\b/i.test(lane.title)
 );
 
-export const closeLane = async (deps: FlowDeps, lane: Lane, note: string, lesson?: Pick<LessonInput, "rule" | "evidence">): Promise<{ readonly closed: boolean; readonly lines: string[] }> => {
+export const closeLane = async (deps: FlowDeps, lane: Lane, note: string, requestedLesson?: Pick<LessonInput, "rule" | "evidence">): Promise<{ readonly closed: boolean; readonly lines: string[] }> => {
   const exists = deps.exists ?? existsSync;
   const checks = await checkDone(lane.done, deps.run, signalIo(deps, lane));
   const lines = checks.map((c) => `SIGNAL ${c.ok ? "OK " : "NOT"} ${c.signal} -> ${c.detail}`);
+  // A refused optional lesson must not be persisted in a pending close retry.
+  const lesson = requestedLesson && !isReleaseCandidate(requestedLesson) && !isReleaseCandidate(lane.key)
+    ? requestedLesson : undefined;
+  if (requestedLesson && !lesson) lines.push(`LESSON_WARNING ${lane.key}: RC_NOT_A_LESSON`);
   if (checks.some((c) => !c.ok)) return { closed: false, lines: [...lines, `REFUSED ${lane.key}: a Done signal is not live`] };
   const cleanup: string[] = [];
   if (lane.tab || lane.pane) {

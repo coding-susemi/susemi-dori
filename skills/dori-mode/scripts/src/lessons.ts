@@ -3,6 +3,7 @@ import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, re
 import { isAbsolute, join, resolve } from "node:path";
 
 import { LANE_KEY } from "./registry.ts";
+import { isReleaseCandidate } from "../../../../src/rc-queue.ts";
 
 export type LessonOutcome = "pending" | "helped" | "no-effect" | "harmful" | "encoded";
 export type Lesson = {
@@ -17,6 +18,10 @@ export type Lesson = {
 export type LessonInput = Pick<Lesson, "lane" | "cwd" | "rule" | "evidence">;
 export type LessonRead = { readonly lessons: Lesson[]; readonly problems: string[] };
 export class LessonError extends Error {}
+
+export const refuseCandidateLesson = (input: unknown): void => {
+  if (isReleaseCandidate(input)) throw new LessonError("RC_NOT_A_LESSON");
+};
 
 export const isLessonOutcome = (value: unknown): value is LessonOutcome =>
   value === "pending" || value === "helped" || value === "no-effect" || value === "harmful" || value === "encoded";
@@ -38,6 +43,7 @@ const fieldChecks: Record<(typeof FIELDS)[number], [(value: unknown) => boolean,
 };
 
 const parseLesson = (value: unknown): Lesson => {
+  refuseCandidateLesson(value);
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new LessonError("lesson record must be a JSON object");
   const record = value as Record<string, unknown>;
   const unknown = Object.keys(record).find((name) => !(FIELDS as readonly string[]).includes(name));
@@ -89,6 +95,8 @@ export class Lessons {
   }
 
   add(input: LessonInput, now: number): Lesson {
+    // Check the original ID before replacing it with the journal UUID.
+    refuseCandidateLesson(input);
     const lesson = parseLesson({ ...input, cwd: scope(input.cwd), id: randomUUID(), at: new Date(now).toISOString(), outcome: "pending" });
     this.append(lesson);
     return lesson;
