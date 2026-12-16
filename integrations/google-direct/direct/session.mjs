@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { encode } from './wire.mjs';
 
 export function sessionUpdateToEvent(u) {
   if (!u || typeof u !== 'object') return null;
@@ -16,7 +17,6 @@ export function sessionUpdateToEvent(u) {
   return null;
 }
 
-const encode = frame => JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n';
 const toolResult = (text, isError = false) => ({ content: [{ type: 'text', text }], isError });
 const agent = 'dori-host';
 

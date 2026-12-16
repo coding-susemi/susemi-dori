@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { createDiscordTransport, createTrace } from './config.mjs';
 import { Type } from 'typebox';
 import { geminiPreset, loadRuntime } from './runtime.mjs';
+import { parts } from './wire.mjs';
 
 const provider = 'dori-google';
 
@@ -24,13 +25,6 @@ function googlePrompt(event, ctx) {
   });
   const grounded = systemPrompt.replace(workstation('default'), () => workstation(preset.workstationDialect));
   return {systemPrompt:`${grounded}\n\n${preset.core}\n${preset.tuning}`};
-}
-
-function parts(message) {
-  const blocks = typeof message.content === 'string' ? [{type:'text', text:message.content}] : message.content;
-  return blocks.flatMap(b => b.type === 'image'
-    ? [{ type:'image', data:b.data, mimeType:b.mimeType }]
-    : b.type === 'text' ? [{type:'text', text:b.text}] : []);
 }
 
 function schema(value) {
