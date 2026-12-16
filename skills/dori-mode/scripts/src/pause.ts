@@ -1,3 +1,4 @@
+import { basename, join } from "node:path";
 import { terminalBackend } from "./backend.ts";
 import type { FlowDeps } from "./done-flow.ts";
 import { readScreen, sendVerified, statusLookup } from "./panes.ts";
@@ -16,24 +17,54 @@ const PAUSABLE: ReadonlySet<LaneStatus> = new Set(["working", "not-done"]);
 // Whole lines only, so a lane's own output that merely mentions them does not count.
 const PAUSED_SHOWN = /^\s*(?:Goal paused|cannot update goal: no goal exists)\s*$/gm;
 const RESUMED_SHOWN = /^\s*(?:Goal active|cannot update goal: no goal exists)\s*$/gm;
-const READ_BACK_TRIES = 8;
+const READ_BACK_MS = 15_000;
 
 const pausedFooter = (screen: string): boolean =>
   screen.split(/\r?\n/).filter(line => line.trim()).slice(-3).some(line =>
     !/^\s*(?:❯|>|›|<hc\b)/.test(line) && /(?:^|\s)Goal paused \(\/goal resume\)(?:\s|$)/.test(line));
 
-/** Sends a goal command and confirms it from the screen: one more matching line than before it was sent. */
-const goalCommand = async (deps: FlowDeps, pane: string, text: string, shown: RegExp): Promise<"confirmed" | "unconfirmed" | "failed"> => {
-  const before = await readScreen(deps.run, pane, 200);
-  const count = before.match(shown)?.length ?? 0;
-  const watchFooter = shown === PAUSED_SHOWN && !pausedFooter(before);
-  if ((await sendVerified(deps.run, deps.clock, pane, text)) === "failed") return "failed";
-  for (let attempt = 0; attempt < READ_BACK_TRIES; attempt++) {
-    const screen = await readScreen(deps.run, pane, 200);
-    if ((screen.match(shown)?.length ?? 0) > count || (watchFooter && pausedFooter(screen))) return "confirmed";
-    await deps.clock.sleep(700);
+const goalPaused = async ({ config }: FlowDeps, lane: Lane): Promise<boolean> => {
+  if (!lane.session || !/^[\w-]+$/.test(lane.session)) return false;
+  try {
+    const name = `${lane.session}.json`;
+    const paths = [...new Bun.Glob(`**/${name}`).scanSync({ cwd: config.goalStoreDir })];
+    const path = paths[0];
+    if (paths.length !== 1 || !path || basename(path) !== name) return false;
+    const data: unknown = await Bun.file(join(config.goalStoreDir, path)).json();
+    if (!data || typeof data !== "object") return false;
+    const goal = "goal" in data ? data.goal : data;
+    return !!goal && typeof goal === "object" && "status" in goal && goal.status === "paused";
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof Error && "code" in error) return false;
+    throw error;
   }
-  return "unconfirmed";
+};
+
+const confirmed = async (deps: FlowDeps, lane: Lane): Promise<boolean> => {
+  if (await goalPaused(deps, lane)) return true;
+  if (!lane.pendingPause || !lane.pane) return false;
+  const screen = await readScreen(deps.run, lane.pane, 200).catch((error: unknown) => {
+    if (!(error instanceof Error)) throw error;
+    // A failed screen read is not a confirmation. The independent goal store may still confirm.
+    return "";
+  });
+  return (screen.match(PAUSED_SHOWN)?.length ?? 0) > lane.pendingPause.count ||
+    (!lane.pendingPause.footer && pausedFooter(screen));
+};
+
+const waitForPause = async (deps: FlowDeps, lane: Lane): Promise<boolean> => {
+  const deadline = deps.clock.now() + READ_BACK_MS;
+  // Also cap attempts for clocks whose sleep is a no-op.
+  for (let remaining = READ_BACK_MS; remaining >= 0; remaining -= 200) {
+    const bounded: FlowDeps = { ...deps, run: (argv, options) => deps.run(argv, {
+      ...options, timeoutMs: Math.max(1, Math.min(1000, deadline - deps.clock.now())),
+    }) };
+    if (await confirmed(bounded, lane)) return deps.clock.now() <= deadline;
+    const left = Math.min(remaining, deadline - deps.clock.now());
+    if (left <= 0) break;
+    await deps.clock.sleep(Math.min(200, left));
+  }
+  return false;
 };
 
 /** The status a paused lane had before its pause. */
@@ -45,22 +76,53 @@ export const pauseLane = async (deps: FlowDeps, lane: Lane, note: string): Promi
   if (!PAUSABLE.has(status)) return { lane, lines: [`NOT_PAUSED ${lane.key} is ${status}, not working`], code: 2 };
   if (!lane.pane) return { lane, lines: [`PAUSE_UNVERIFIED ${lane.key} has no pane, so its goal cannot be paused`], code: 3 };
   // The goal first: stopping the running turn must not hand off to a goal continuation.
-  const goal = await goalCommand(deps, lane.pane, "/goal pause", PAUSED_SHOWN);
-  if (goal !== "confirmed") return { lane, lines: [`PAUSE_UNVERIFIED ${lane.key} /goal pause ${goal}; lane left ${status}`], code: 3 };
+  const late = await reconcilePause(deps, lane);
+  if (late) return late;
+  const backend = terminalBackend(deps.run);
+  const pane = await backend.get(lane.pane);
+  if (!pane || lane.paneCreatedMs !== undefined && pane.paneCreatedMs !== lane.paneCreatedMs)
+    return { lane, lines: [`PAUSE_UNVERIFIED ${lane.key} pane gone or reused`], code: 3 };
+  const before = await backend.read(lane.pane, 200);
+  const pending = { ...lane, pendingPause: { count: before.match(PAUSED_SHOWN)?.length ?? 0, footer: pausedFooter(before), note } };
+  if (!await backend.submit(lane.pane, "/goal pause"))
+    return { lane, lines: [`PAUSE_UNVERIFIED ${lane.key} /goal pause failed; lane left ${status}`], code: 3 };
+  if (await waitForPause(deps, pending)) return finishPause(deps, pending, note);
+  await deps.registry.write(pending);
+  return { lane: pending, lines: [`PAUSE_UNVERIFIED ${lane.key} /goal pause unconfirmed; lane left ${status}`], code: 3 };
+};
+
+export const reconcilePause = async (deps: FlowDeps, lane: Lane): Promise<PauseResult | undefined> => {
+  if (!PAUSABLE.has(statusOf(lane)) || !lane.pane || !await confirmed(deps, lane)) return;
+  return finishPause(deps, lane, lane.pendingPause?.note ?? "goal store confirmed pause");
+};
+
+const finishPause = async (deps: FlowDeps, lane: Lane, note: string): Promise<PauseResult> => {
+  if (!lane.pane) return { lane, lines: [`PAUSE_UNVERIFIED ${lane.key} missing pane`], code: 3 };
+  const status = statusOf(lane);
   const at = new Date(deps.clock.now()).toISOString();
-  const paused = withStatus(lane, "paused", note, at, { pausedFrom: status, pausedSeenWorking: undefined, lastFreshnessNote: undefined });
-  await deps.registry.write(paused);
-  const running = (await statusLookup(deps.run, lane.pane)).status === "working";
-  if (running && (await terminalBackend(deps.run).escape(lane.pane)).code !== 0) {
-    return { lane: paused, lines: [`PAUSE_UNVERIFIED ${lane.key} goal paused, running turn interruption failed`], code: 3 };
+  const paused = withStatus(lane, "paused", note, at, { pausedFrom: status, pendingPause: undefined, pausedSeenWorking: undefined, lastFreshnessNote: undefined });
+  const backend = terminalBackend(deps.run);
+  const pane = await backend.get(lane.pane);
+  if (!pane || lane.paneCreatedMs !== undefined && pane.paneCreatedMs !== lane.paneCreatedMs)
+    return { lane, lines: [`PAUSE_UNVERIFIED ${lane.key} pane gone or reused`], code: 3 };
+  const running = pane.agent_status === "working";
+  if (running && (await backend.escape(lane.pane)).code !== 0) {
+    await deps.registry.write(lane);
+    return { lane, lines: [`PAUSE_UNVERIFIED ${lane.key} goal paused, running turn interruption failed`], code: 3 };
   }
+  await deps.registry.write(paused);
   return { lane: paused, lines: [`PAUSED ${lane.key} goal paused${running ? ", running turn interrupted" : ""}`], code: 0 };
 };
 
 export const resumeLane = async (deps: FlowDeps, lane: Lane, note: string): Promise<PauseResult> => {
   if (statusOf(lane) !== "paused") return { lane, lines: [`NOT_RESUMED ${lane.key} is ${statusOf(lane)}, not paused`], code: 2 };
   if (!lane.pane) return { lane, lines: [`RESUME_UNVERIFIED ${lane.key} has no pane, so its goal cannot be resumed`], code: 3 };
-  const goal = await goalCommand(deps, lane.pane, "/goal resume", RESUMED_SHOWN);
+  const count = (await readScreen(deps.run, lane.pane, 200)).match(RESUMED_SHOWN)?.length ?? 0;
+  let goal = (await sendVerified(deps.run, deps.clock, lane.pane, "/goal resume")) === "failed" ? "failed" : "unconfirmed";
+  for (let attempt = 0; goal === "unconfirmed" && attempt < 8; attempt++) {
+    if (((await readScreen(deps.run, lane.pane, 200)).match(RESUMED_SHOWN)?.length ?? 0) > count) goal = "confirmed";
+    else await deps.clock.sleep(700);
+  }
   if (goal !== "confirmed") return { lane, lines: [`RESUME_UNVERIFIED ${lane.key} /goal resume ${goal}; lane left paused`], code: 3 };
   const now = deps.clock.now();
   // Quiet time starts again at the resume: a long pause must not turn into an instant nudge.

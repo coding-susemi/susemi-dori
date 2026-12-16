@@ -2,8 +2,9 @@ import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from
 import { join } from "node:path";
 
 import { fill } from "./config.ts";
+import { collectTelemetry } from "./telemetry.ts";
 import type { FlowDeps } from "./done-flow.ts";
-import { checkPausedLane } from "./pause.ts";
+import { checkPausedLane, reconcilePause } from "./pause.ts";
 import { readScreen, sendVerified, statusLookup } from "./panes.ts";
 import { type Lane, statusOf } from "./registry.ts";
 import { activeScreenAt, type Progress, ReportError, reportLine, Reports } from "./reports.ts";
@@ -128,7 +129,7 @@ export const anchoredReportLine = (screen: string, key: string): string | null =
   );
 
 export type SweepAct = {
-  readonly kind: "nudged" | "posted" | "no-report" | "pending-report" | "stale-report" | "working-while-paused" | "stalled" | "journal-error" | "blocked" | "warning" | "supervision-error";
+  readonly kind: "crash-exit" | "session-pressure" | "nudged" | "posted" | "no-report" | "pending-report" | "stale-report" | "working-while-paused" | "stalled" | "journal-error" | "blocked" | "warning" | "supervision-error";
   readonly lane: string;
   readonly detail: string;
 };
@@ -136,11 +137,19 @@ export type SweepAct = {
 const lastHeard = (lane: Lane): number => lane.lastReplyAt ?? Date.parse(lane.openedAt);
 
 export const freshnessTick = async (deps: FlowDeps, home: string): Promise<SweepAct[]> => {
-  const acts: SweepAct[] = [];
+  const lanes = await deps.registry.open();
+  const { acts, finished } = await collectTelemetry(deps, lanes);
   const now = deps.clock.now();
   const reports = new Reports(deps.config.stateDir);
   const supervision = new Supervision({ ...deps, stateDir: deps.config.stateDir, reports }, deps.config.supervision);
-  for (const lane of await deps.registry.open()) {
+  for (const lane of lanes) {
+    if (lane.pane && finished.has(lane.pane)) continue;
+    const late = await reconcilePause(deps, lane);
+    if (late) {
+      acts.push({ kind: "warning", lane: lane.key, detail: late.lines.join("; ") });
+      continue;
+    }
+    if (lane.pendingPause) continue;
     if (statusOf(lane) === "paused") {
       const checked = await checkPausedLane(deps, lane);
       if (checked && checked.lane.lastFreshnessNote !== "working-while-paused") {

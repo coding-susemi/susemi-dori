@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { ok } from "node:assert/strict";
 import { join } from "node:path";
 
 import { currentPane, terminalBackend } from "../src/backend.ts";
@@ -47,7 +48,7 @@ const fixture = () => {
   });
   const calls: string[][] = [];
   const terminal = {
-    id, state: "live", labels: { workspace: "work", tab: key }, title: "Build", cwd: base.config.defaultCwd,
+    id, created_ms: clock.at, state: "live", labels: { workspace: "work", tab: key }, title: "Build", cwd: base.config.defaultCwd,
     status: { state: "idle", app: "omo" },
     foreground: { pid: 78, argv: ["omo", "--session", "session-9"], cwd: base.config.defaultCwd },
   };
@@ -62,7 +63,7 @@ const fixture = () => {
       case "run":
         mock.registered = !!await base.registry.read(key);
         return ok(terminal);
-      case "get": return ok(terminal);
+      case "get": return terminal.state === "removed" ? { code: 3, out: "", err: '{"error":{"kind":"not_found"}}' } : ok(terminal);
       case "read": return ok({ how: "screen", text: mock.screen, complete: true });
       case "send":
         if (mock.transition) terminal.status.state = "working";
@@ -72,7 +73,11 @@ const fixture = () => {
       case "keys":
         terminal.status.state = "idle";
         return ok();
-      case "kill": return ok();
+      case "kill": terminal.state = "finished"; return ok();
+      case "rm":
+        if (terminal.state !== "finished") throw new Error("still live");
+        terminal.state = "removed";
+        return ok();
       default: throw new Error(`unexpected terminal operation: ${argv[0]} ${argv[1]}`);
     }
   };
@@ -91,7 +96,7 @@ test("happy: default hc maps live metadata, filters finished terminals and resol
   expect((await loadConfig(join(state.dir, "absent.json"))).leadPane).toBe(id);
   expect(terminalBackend(deps.run).name).toBe("doriterm");
   expect(await listPanes(deps.run)).toEqual([{
-    pane_id: id, workspace_id: "work", tab_id: key, agent: "omo", agent_status: "idle",
+    pane_id: id, paneCreatedMs: terminal.created_ms, workspace_id: "work", tab_id: key, agent: "omo", agent_status: "idle",
     title: "Build", terminal_title_stripped: "Build", cwd: terminal.cwd, labels: terminal.labels,
   }]);
   expect(calls).toEqual([["hc", "ls", "--json"]]);
@@ -108,9 +113,10 @@ test("happy: launch reserves the key, preserves agent argv, then boot, sync, gua
   const { deps, calls, launch, mock } = fixture();
   const { lane, startup } = await launch();
   expect(mock.registered).toBe(true);
-  expect(lane).toMatchObject({ key, pane: id, tab: key });
+  expect(lane).toMatchObject({ key, pane: id, tab: key, paneCreatedMs: Date.parse("2026-01-01T00:00:00Z") });
   expect(startup).toBe(`STARTUP_OK ${key} ${id}`);
-  expect(calls[0]).toEqual(["hc", "run", "--bg", "--json", "--outlive-parent", "--no-notify", "--cwd", lane.cwd!,
+  ok(lane.cwd);
+  expect(calls[0]).toEqual(["hc", "run", "--bg", "--json", "--outlive-parent", "--no-notify", "--cwd", lane.cwd,
     "--label", `tab=${key}`, "--label", "workspace=work", "--", "omo", "--model", deps.config.defaultModel, expect.stringContaining(lane.brief)]);
   expect(calls[1]).toEqual(["hc", "read", id, "--json", "--lines", "40"]);
   const boot = await bootCheck({ ...deps, config: { ...deps.config, sessionsDir: state.dir }, reports: new Reports(state.dir), slack: async () => null });
@@ -137,10 +143,10 @@ test("only slash submissions omit sender identity in the child process", async (
     seen.push(`${argv.at(-1)}:${child.out}`);
     return child;
   });
-  for (const text of ["/agent prometheus", "/skill:ulw-plan task", "/goal pause", "hello"]) {
+  for (const text of ["/agent prometheus", "/skill:ulw-plan task", "/goal pause", "hello", "  /goal pause", "  hello"]) {
     expect(await backend.submit("t2", text)).toBe(true);
   }
-  expect(seen).toEqual(["/agent prometheus:absent", "/skill:ulw-plan task:absent", "/goal pause:absent", `hello:${id}`]);
+  expect(seen).toEqual(["/agent prometheus:absent", "/skill:ulw-plan task:absent", "/goal pause:absent", `hello:${id}`, "/goal pause:absent", `  hello:${id}`]);
   expect(currentPane()).toBe(id);
 });
 
@@ -150,15 +156,18 @@ test("happy: freshness nudges once, pause reads back before Escape, resume, clai
   clock.at += 16 * 60_000;
   expect(await freshnessTick(deps, "/home/test")).toContainEqual({ kind: "nudged", lane: key, detail: "16 min silent, delivery delivered" });
   expect(await freshnessTick(deps, "/home/test")).toEqual([]);
-  const lane = (await deps.registry.byPane(currentPane()))!;
+  const lane = await deps.registry.byPane(currentPane());
+  ok(lane);
   const paused = await pauseLane(deps, lane, "wait");
   expect(paused.code).toBe(0);
   expect(calls.filter((c) => c[1] === "keys")).toEqual([["hc", "keys", id, "esc"]]);
   expect(calls.slice(-3)).toEqual([["hc", "read", id, "--json", "--lines", "200"], ["hc", "get", id, "--json"], ["hc", "keys", id, "esc"]]);
   expect((await resumeLane(deps, paused.lane, "go")).code).toBe(0);
-  const resumed = (await deps.registry.byPane(currentPane()))!;
+  const resumed = await deps.registry.byPane(currentPane());
+  ok(resumed);
   expect(await claimDone(deps, resumed, "verified")).toBe(`LANE_DONE_CLAIMED ${key} ${id} verified`);
-  const claimed = (await deps.registry.read(key))!;
+  const claimed = await deps.registry.read(key);
+  ok(claimed);
   expect(claimed.status).toBe("done-claimed");
   expect((await closeLane(deps, claimed, "checked")).closed).toBe(true);
   expect(calls.filter((c) => c[1] === "kill")).toEqual([["hc", "kill", id]]);

@@ -14,6 +14,14 @@ export type Lane = {
   readonly title: string;
   readonly thread: string;
   readonly pane?: string;
+  readonly paneCreatedMs?: number;
+  readonly closeRetry?: {
+    readonly attempt: number;
+    readonly retryAt: number;
+    readonly removedMs?: number;
+    readonly note: string;
+    readonly lesson?: { readonly rule: string; readonly evidence: string };
+  };
   readonly tab?: string;
   readonly session?: string;
   readonly sessionVia?: string;
@@ -41,6 +49,7 @@ export type Lane = {
   readonly pausedSeenWorking?: boolean;
   /** The status a paused lane had before it was paused; `resume` restores it. */
   readonly pausedFrom?: LaneStatus;
+  readonly pendingPause?: { readonly count: number; readonly footer: boolean; readonly note: string };
   readonly reportProtocol?: "jsonl-v1";
   readonly budget?: BudgetLimits;
   readonly activityPaths?: readonly string[];

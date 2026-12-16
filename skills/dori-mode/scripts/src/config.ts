@@ -33,6 +33,9 @@ export type DoriConfig = {
   readonly launchKeywords: string;
   readonly goalMarker: string;
   readonly sessionsDir: string;
+  readonly goalStoreDir: string;
+  readonly t8sSessionFile?: string;
+  readonly rotationHandoffDir?: string;
   readonly nudgeAfterMin: number;
   readonly postAfterMin: number;
   readonly closeAfterMin: number;
@@ -58,6 +61,7 @@ export const defaultConfig = (home = homedir()): DoriConfig => ({
   launchKeywords: "ulw set goal and work",
   goalMarker: "Pursuing goal",
   sessionsDir: join(home, ".omo", "agent", "sessions"),
+  goalStoreDir: join(home, ".omo", "agent", "extensions", "goal"),
   nudgeAfterMin: 15,
   postAfterMin: 20,
   closeAfterMin: 5,
@@ -147,6 +151,9 @@ export const loadConfig = async (path = configPath(), home = homedir()): Promise
     stateDir: expandHome(process.env.DORI_STATE_DIR ?? merged.stateDir, home),
     defaultCwd: expandHome(merged.defaultCwd, home),
     sessionsDir: expandHome(merged.sessionsDir, home),
+    goalStoreDir: expandHome(raw.goalStoreDir ?? join(process.env.OMO_CODING_AGENT_DIR ?? join(home, ".omo", "agent"), "extensions", "goal"), home),
+    t8sSessionFile: merged.t8sSessionFile && expandHome(merged.t8sSessionFile, home),
+    rotationHandoffDir: merged.rotationHandoffDir && expandHome(merged.rotationHandoffDir, home),
     leadPane: process.env.DORI_LEAD_PANE ?? (merged.leadPane || currentPane()),
   };
 };

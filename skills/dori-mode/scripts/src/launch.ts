@@ -105,8 +105,12 @@ export const footer = (lane: Lane, leadPane: string, identities: DoriConfig["rep
 export const adoptLane = async (deps: FlowDeps, input: LaunchInput & { readonly pane: string }): Promise<Lane> => {
   await validateLaunch(deps, input);
   const lane: Lane = { key: input.key, title: input.title, thread: input.thread ?? "none", pane: input.pane, brief: input.brief, done: input.done, cwd: input.cwd ?? deps.config.defaultCwd, openedAt: iso(deps.clock) };
-  await deps.registry.write(lane);
-  return lane;
+  const backend = terminalBackend(deps.run);
+  const paneCreatedMs = backend.name === "doriterm" ? (await backend.get(input.pane))?.paneCreatedMs : undefined;
+  if (backend.name === "doriterm" && !paneCreatedMs) throw new LaunchError(`unknown live identity: ${input.pane}`);
+  const adopted = { ...lane, paneCreatedMs };
+  await deps.registry.write(adopted);
+  return adopted;
 };
 
 export const prepareLaunch = async (deps: FlowDeps, input: LaunchInput): Promise<{ readonly lane: Lane; readonly preamble: string; readonly rawBrief: string; readonly warnings: string[] }> => {
@@ -155,11 +159,12 @@ const startLane = async (deps: FlowDeps, input: LaunchInput, draft: Lane, preamb
   let reserved = false;
   try {
     await terminalBackend(deps.run).launch({ key: input.key, cwd, workspace: deps.config.laneWorkspace, argv }, async (target) => {
-      lane = { ...(reserved ? await deps.registry.read(input.key) ?? draft : draft), ...target };
+      const firstPane = !lane.pane;
+      lane = { ...(reserved || lane.pane ? await deps.registry.read(input.key) ?? draft : draft), ...target };
       await deps.registry.write(lane);
       reserved = !lane.pane;
       // Launch activity starts the journal but is never posted as the lane's own report.
-      if (lane.pane) new Reports(deps.config.stateDir).append({ type: "activity", key: lane.key, at: iso(deps.clock), state: "running", text: `lane launched in ${lane.pane}` });
+      if (firstPane && lane.pane) new Reports(deps.config.stateDir).append({ type: "activity", key: lane.key, at: iso(deps.clock), state: "running", text: `lane launched in ${lane.pane}` });
     });
   } catch (e) {
     if (reserved && !lane.pane) unlinkSync(deps.registry.path(input.key));

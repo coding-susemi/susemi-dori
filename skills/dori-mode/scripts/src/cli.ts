@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
+import { hasMsysCorruption } from "./msys-guard.ts";
 
 import { currentPane } from "./backend.ts";
 import { bootCheck, slackAuthCheck } from "./boot.ts";
@@ -72,9 +73,11 @@ const die = (message: string, code = 1): never => {
   process.exit(code);
 };
 
+const argv = process.argv.slice(2);
+if (hasMsysCorruption(argv)) die("MSYS_ARG_CORRUPTION: retry with MSYS_NO_PATHCONV=1", 2);
 const config = await loadConfig().catch((e: unknown) => (e instanceof ConfigError ? die(e.message) : Promise.reject(e)));
 const deps: FlowDeps = { run, clock: realClock, registry: new Registry(config.stateDir), config };
-const [command = "", ...rest] = process.argv.slice(2);
+const [command = "", ...rest] = argv;
 
 const flags = parseArgs({
   args: rest,

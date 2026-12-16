@@ -1,5 +1,5 @@
 import type { FlowDeps } from "./done-flow.ts";
-import { listPanes } from "./panes.ts";
+import { terminalBackend } from "./backend.ts";
 import { statusOf } from "./registry.ts";
 import { procTable, resolveSession } from "./session-id.ts";
 
@@ -7,7 +7,8 @@ export type SyncRow = { readonly key: string; readonly thread: string; readonly 
 export type SyncResult = { readonly rows: SyncRow[]; readonly drift: string[]; readonly unregistered: SyncRow[] };
 
 export const syncRegistry = async (deps: FlowDeps, write: boolean): Promise<SyncResult> => {
-  const panes = await listPanes(deps.run);
+  const backend = terminalBackend(deps.run);
+  const panes = await backend.list();
   const live = new Map(panes.map((p) => [p.pane_id, p]));
   const table = await procTable(deps.run);
   const rows: SyncRow[] = [];
@@ -19,7 +20,16 @@ export const syncRegistry = async (deps: FlowDeps, write: boolean): Promise<Sync
     const hit = pane ? await resolveSession(pane.pane_id, pane.cwd ?? "", table, { run: deps.run, sessionsDir: deps.config.sessionsDir }) : { id: "", via: "none" };
     if (lane.session && hit.id && hit.id !== lane.session) drift.push(`${lane.key}: pane now runs session ${hit.id} (registry has ${lane.session})`);
     if (!lane.done) drift.push(`${lane.key}: empty Done line, so a done claim can never close it`);
-    if (write && hit.id && hit.id !== lane.session) await deps.registry.write({ ...lane, session: hit.id, sessionVia: hit.via });
+    const backfill = write && pane && lane.paneCreatedMs === undefined && backend.name === "doriterm"
+      ? await backend.get(pane.pane_id) : undefined;
+    const observed = backfill?.paneCreatedMs ?? pane?.paneCreatedMs;
+    const mismatch = observed !== undefined && [lane.paneCreatedMs, pane?.paneCreatedMs].some(ms => ms !== undefined && ms !== observed);
+    if (mismatch) drift.push(`${lane.key}: pane creation identity changed; registry unchanged`);
+    else if (backfill && lane.session && hit.id && hit.id !== lane.session) drift.push(`${lane.key}: refusing identity backfill for different session`);
+    else if (write && (backfill?.paneCreatedMs || hit.id && hit.id !== lane.session)) {
+      await deps.registry.write({ ...lane, paneCreatedMs: lane.paneCreatedMs ?? backfill?.paneCreatedMs,
+        ...(hit.id ? { session: hit.id, sessionVia: hit.via } : {}) });
+    }
     rows.push({ key: lane.key, thread: lane.thread, pane: lane.pane ?? "-", session: hit.id ? `${hit.id} (${hit.via})` : (lane.session ?? "-"), status: statusOf(lane) });
   }
   const owned = new Set(lanes.map((l) => l.pane));

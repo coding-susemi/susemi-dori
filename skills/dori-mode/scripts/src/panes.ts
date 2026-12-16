@@ -3,6 +3,9 @@ import type { Clock, Runner } from "./run.ts";
 
 export type Pane = {
   readonly pane_id: string;
+  readonly paneCreatedMs?: number;
+  readonly finished?: boolean;
+  readonly exitCode?: number;
   readonly workspace_id: string;
   readonly tab_id?: string;
   readonly agent?: string;

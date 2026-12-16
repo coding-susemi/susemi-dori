@@ -49,7 +49,7 @@ const hcFixture = (initialScreen: string, initialStatus = "idle") => {
         return ok(terminal);
       case "get":
         mock.getCount++;
-        return ok(terminal);
+        return ok({ ...terminal, created_ms: 1000 });
       case "read":
         return ok({ how: "screen", text: mock.screen, complete: true });
       case "send": {
@@ -83,6 +83,7 @@ describe("launchLane --agent and ulw-plan auto-switch (hc backend)", () => {
     });
 
     expect(res.startup).toBe("STARTUP_OK demo-lane t99");
+    expect((await deps.registry.read("demo-lane"))?.paneCreatedMs).toBe(1000);
     const runCall = calls.find((c) => c[0] === "hc" && c[1] === "run");
     expect(runCall?.at(-1)).toContain("Read and execute the lane brief");
     expect(sends).toEqual([]);
