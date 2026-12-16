@@ -19,6 +19,7 @@ export type Lane = {
     readonly attempt: number;
     readonly retryAt: number;
     readonly removedMs?: number;
+    readonly handedMs?: number;
     readonly note: string;
     readonly lesson?: { readonly rule: string; readonly evidence: string };
   };

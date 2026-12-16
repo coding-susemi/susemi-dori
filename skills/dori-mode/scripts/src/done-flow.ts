@@ -114,12 +114,12 @@ export const closeLane = async (deps: FlowDeps, lane: Lane, note: string, lesson
   if (lane.tab || lane.pane) {
     const result: Closure = protectedLane(deps, lane)
       ? { ok: false, stage: "identity", reason: "protected pane" }
-      : await terminalBackend(deps.run).close({ ...lane, removedMs: lane.closeRetry?.removedMs }, deps.clock);
+      : await terminalBackend(deps.run).close({ ...lane, removedMs: lane.closeRetry?.removedMs, handedMs: lane.closeRetry?.handedMs }, deps.clock);
     if (!result.ok) {
       const attempt = (lane.closeRetry?.attempt ?? 0) + 1;
       const retryAt = deps.clock.now() + Math.min(900_000, 30_000 * 2 ** (attempt - 1));
       const removedMs = result.stage === "verify" ? lane.paneCreatedMs : lane.closeRetry?.removedMs;
-      const closeRetry = { attempt, retryAt, note, lesson, removedMs };
+      const closeRetry = { attempt, retryAt, note, lesson, removedMs, handedMs: result.handedMs };
       const receipt = { ...result, attempt, retryAt };
       const refusal = `REFUSED ${lane.key}: ${JSON.stringify(receipt)}`;
       await deps.registry.write(withStatus(lane, "verified-done", refusal, iso(deps.clock), { receipt, closeRetry }));

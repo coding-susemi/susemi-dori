@@ -23,7 +23,7 @@ const replay = (initialFault: string) => {
   const clock = { now: () => now, sleep: async (ms: number) => { now += ms; } };
   const world = newWorld();
   const base = depsFor(world, clock, state.dir, { hooks: { threadDone: ["notify"] } });
-  const terminal = { address: "t99", created_ms: 42, state: "live", title: "demo" };
+  const terminal = { address: "t99", created_ms: 42, state: "live", title: "demo", exit_code: 0, finished_ms: 43 };
   const calls: string[] = [];
   const run: Runner = async (argv, opts) => {
     if (argv[0] !== "hc") return base.run(argv, opts);
@@ -45,10 +45,16 @@ const replay = (initialFault: string) => {
       return ok(terminal);
     }
     if (op === "kill") {
+      Object.assign(terminal, { reason: "killed", exit_code: 1 });
       if (fault !== "unclosed") terminal.state = "finished";
       if (fault === "id-swap") terminal.created_ms++;
       return ok({});
     }
+    if (op === "label" && fault === "handoff" && argv[3] === "dori.verified=42:43") {
+      terminal.state = "removed";
+      return ok({});
+    }
+    if (op === "rm" && fault === "handoff") return { code: 1, out: "", err: "busy" };
     if (op === "rm" && terminal.state === "finished" && fault !== "rm-fail") {
       terminal.state = "removed";
       return ok({});
@@ -57,6 +63,29 @@ const replay = (initialFault: string) => {
   };
   return { deps: { ...base, run }, calls, world, terminal, recover: () => { fault = ""; } };
 };
+
+test.each([{ exit_code: 1 }, { title: "OmO DAG" }, { title: "session viewer" }])(
+  "watch retains errors and viewers: %j", async patch => {
+    const { deps, terminal, calls } = replay("");
+    Object.assign(terminal, { state: "finished" }, patch);
+    await deps.registry.write(lane);
+    expect((await watchTick(deps))[0]).toStartWith("REFUSED ");
+    expect(calls).toEqual(["get"]);
+    expect(terminal.state).toBe("finished");
+  },
+);
+
+test.each(["", "handoff"])("watch removes a verified finished lane and receipts its absence: %s", async fault => {
+  const { deps, terminal, calls } = replay(fault);
+  terminal.state = "finished";
+  await deps.registry.write(lane);
+  expect((await watchTick(deps))[0]).toStartWith("LANE_CLOSED ");
+  expect(terminal.state).toBe("removed");
+  expect(calls).toEqual(fault ? ["get", "rm", "label", "get"] : ["get", "rm", "get"]);
+  expect((await deps.registry.read(lane.key))?.receipt).toMatchObject({
+    cleanup: ["pane t99 removed; not_found", "thread marked done", "worktree /repo/.wt/demo-lane removed"],
+  });
+});
 
 test.each([
   ["unclosed", "poll"], ["hung", "get"], ["rm-fail", "rm"], ["id-swap", "poll"],
