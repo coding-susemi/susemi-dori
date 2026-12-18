@@ -34,7 +34,7 @@ import { CheckpointError, Checkpoints } from "./checkpoints.ts";
 
 const USAGE = `dori <command> [options]
 
-  launch <key> --title T --brief FILE --done "merged o/r#N; closed o/r#M" [--thread REF] [--model M] [--agent A] [--cwd DIR]
+  launch <key> --title T --brief FILE --done "merged o/r#N; closed o/r#M" [--thread REF] [--model M] [--agent A] [--cwd DIR] [--plan SLUG-OR-PATH]
          [--wall-minutes N|none] [--token-limit N|none] [--cost-limit N|none] [--activity-path FILE ...] [--dry-run]
   adopt  <key> --pane ID --title T --brief FILE --done "..." [--thread REF]
   sync   [--write]                     registry vs live panes; read-only unless --write
@@ -88,6 +88,7 @@ const flags = parseArgs({
   strict: false,
   options: {
     title: { type: "string" }, brief: { type: "string" }, done: { type: "string" }, thread: { type: "string" },
+    plan: { type: "string" },
     model: { type: "string" }, agent: { type: "string" }, cwd: { type: "string" }, pane: { type: "string" }, evidence: { type: "string" },
     reason: { type: "string", multiple: true }, note: { type: "string" }, write: { type: "boolean" }, loop: { type: "string" },
     to: { type: "string" }, text: { type: "string" }, edit: { type: "string" }, kind: { type: "string" },
@@ -147,10 +148,15 @@ try {
         key: key ?? "", title: need("title"), brief: need("brief"), done: need("done"), thread: opt("thread"), model: opt("model"), agent: opt("agent"), cwd: opt("cwd"),
         budget: { ...(wallMinutes !== undefined ? { wallMinutes } : {}), ...(tokens !== undefined ? { tokens } : {}), ...(costUsd !== undefined ? { costUsd } : {}) },
         activityPaths: strings("activity-path"),
+        plan: flags.values.plan === undefined ? undefined : need("plan"),
       };
       if (flags.values["dry-run"]) {
         const prepared = await prepareLaunch(deps, input);
         for (const warning of prepared.warnings) console.error(warning);
+        const { kind, agent, source, relativePlan, bundleSha256, explicitModel, delivery } = prepared;
+        console.log("DRY_RUN " + JSON.stringify({ v: 1, key: input.key, kind, agent, source,
+          plan: relativePlan ?? null, sha256: bundleSha256 ?? null, explicitModel: explicitModel ?? null, delivery }));
+        if (kind === "plan") console.log(prepared.prompt);
         console.log(prepared.preamble);
         break;
       }
@@ -389,6 +395,7 @@ try {
       process.exit(command ? 1 : 0);
   }
 } catch (e) {
-  if (e instanceof LaunchError || e instanceof UnsafeMessageError || e instanceof MessengerError || e instanceof TranscriptionError || e instanceof ReportError || e instanceof CheckpointError || e instanceof LessonError) die(e.message);
+  if (e instanceof LaunchError) die(`LaunchError: ${e.message}`);
+  if (e instanceof UnsafeMessageError || e instanceof MessengerError || e instanceof TranscriptionError || e instanceof ReportError || e instanceof CheckpointError || e instanceof LessonError) die(e.message);
   throw e;
 }

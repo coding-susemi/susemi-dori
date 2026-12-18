@@ -32,6 +32,8 @@ export type Lane = {
   readonly model?: string;
   readonly worktrees?: readonly string[];
   readonly status?: LaneStatus;
+  /** Delivery may have succeeded. Keep paused until the lead inspects the pane. */
+  readonly quarantineReason?: string;
   readonly claim?: Claim;
   readonly objection?: Objection;
   readonly history?: readonly HistoryEntry[];

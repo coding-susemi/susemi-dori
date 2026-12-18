@@ -1,4 +1,5 @@
-import { unlinkSync } from "node:fs";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { terminalBackend } from "./backend.ts";
@@ -6,6 +7,9 @@ import { type DoriConfig, fill } from "./config.ts";
 import type { FlowDeps } from "./done-flow.ts";
 import { readScreen, sendVerified, statusLookup } from "./panes.ts";
 import { LANE_KEY, type Lane } from "./registry.ts";
+import { awaitIdle, confirmed, deliverExecution, STARTUP_FAILURE } from "./launch-confirm.ts";
+import { LaunchError, resolveRoute, type Route } from "./launch-route.ts";
+import { protectedPane } from "./pane-close.ts";
 import { iso } from "./run.ts";
 import { Reports } from "./reports.ts";
 import { doneSyntaxErrors } from "./signals.ts";
@@ -20,24 +24,19 @@ export type LaunchInput = {
   readonly thread?: string;
   readonly model?: string;
   readonly agent?: string;
+  readonly plan?: string;
   readonly cwd?: string;
   readonly budget?: BudgetLimits;
   readonly activityPaths?: readonly string[];
 };
 
-export class LaunchError extends Error {}
-
-const STARTUP_FAILURE = /Cannot find module|All fallback models failed|No API key|model_not_available|usage limit|rate limit|quota|Session crashed|unknown provider/i;
-
-const isUlwPlanTask = (input: LaunchInput, briefText: string): boolean => {
-  if (/\/skill:ulw-execute\b|\bulw-execute\b/i.test(input.title) || /^#\s*Task:.*\bulw-execute\b/im.test(briefText)) {
-    return false;
-  }
-  if (input.agent?.trim().toLowerCase() === "prometheus") return true;
-  if (/\bulw-plan\b/i.test(input.title)) return true;
-  const heading = briefText.split(/\r?\n/, 6).join("\n");
-  return /^#.*(?:\/skill:ulw-plan\b|\(ulw-plan\)|\bPlanning Only\b)/im.test(heading)
-    || /^\s*\/skill:ulw-plan\b/im.test(briefText);
+export { LaunchError };
+export type PreparedRoute = Route & {
+  readonly lane: Lane;
+  readonly preamble: string;
+  readonly rawBrief: string;
+  readonly warnings: string[];
+  readonly prompt: string;
 };
 
 const agentFooterShown = (screen: string, agent: string): boolean =>
@@ -71,9 +70,7 @@ const BRIEF_START = "<!-- dori launch: the brief starts below -->";
 const FOOTER_START = "<!-- dori launch: footer start -->";
 const FOOTER_END = "<!-- dori launch: footer end -->";
 
-// startLane writes the launch text over the brief before the tab exists, so a retry after a failed tab create reads a
-// brief that already has lessons and a footer. Rebuild from the text between the markers launch wrote, so a retry ships
-// what a first launch would. Only a file that ends with launch's footer is cut: the owner's text may quote the heading.
+// Older launches overwrote their input. Strip only a complete generated footer on a retry.
 const originalBrief = (text: string): string => {
   const brief = text.replace(/\s*$/, "");
   const foot = brief.endsWith(FOOTER_END) ? brief.lastIndexOf(`\n${FOOTER_START}\n`) : -1;
@@ -113,14 +110,24 @@ export const adoptLane = async (deps: FlowDeps, input: LaunchInput & { readonly 
   return adopted;
 };
 
-export const prepareLaunch = async (deps: FlowDeps, input: LaunchInput): Promise<{ readonly lane: Lane; readonly preamble: string; readonly rawBrief: string; readonly warnings: string[] }> => {
+export const prepareLaunch = async (deps: FlowDeps, input: LaunchInput): Promise<PreparedRoute> => {
   await validateLaunch(deps, input);
-  const model = input.model ?? deps.config.defaultModel;
   const cwd = input.cwd ?? deps.config.defaultCwd;
   const briefFile = Bun.file(input.brief);
   if (!(await briefFile.exists())) throw new LaunchError(`brief not found: ${input.brief}`);
+  const rawBrief = originalBrief(await briefFile.text());
+  let route: Route;
+  try {
+    route = resolveRoute(input, rawBrief, cwd);
+  } catch (error) {
+    if (error instanceof LaunchError) throw error;
+    throw new LaunchError(error instanceof Error ? error.message : String(error), { cause: error });
+  }
+  const model = route.explicitModel ?? (route.kind === "execute" ? undefined : deps.config.defaultModel);
+  const brief = resolve(deps.config.stateDir, "lanes", input.key, `brief-attempt-${deps.clock.now()}.md`);
+  if (/[`"\x00-\x1f\x7f-\x9f]|\$\(/.test(brief)) throw new LaunchError("unsafe attempt brief path");
   const draft: Lane = {
-    key: input.key, title: input.title, thread: input.thread ?? "none", brief: input.brief, done: input.done, cwd, model,
+    key: input.key, title: input.title, thread: input.thread ?? "none", brief, done: input.done, cwd, model,
     openedAt: iso(deps.clock), reportProtocol: "jsonl-v1",
     budget: {
       ...deps.config.supervision.defaults, ...deps.config.supervision.lanes?.[input.key],
@@ -131,68 +138,72 @@ export const prepareLaunch = async (deps: FlowDeps, input: LaunchInput): Promise
   };
   // A damaged journal line is a warning: it must not keep a lane from starting or hide the lessons around it.
   const { lessons, problems } = new Lessons(deps.config.stateDir).forRepo(cwd);
-  const rawBrief = originalBrief(await briefFile.text());
-  return { lane: draft, rawBrief, warnings: problems.map((problem) => `LESSON_WARNING ${problem}`), preamble: `${renderLessons(lessons)}${BRIEF_START}\n${rawBrief}\n${footer(draft, deps.config.leadPane, deps.config.repoIdentities)}` };
+  const base = `${deps.config.launchKeywords}. Read and execute the lane brief at "${brief}" in full. You are the ${input.key} lane; report as the brief's footer says.`;
+  const prompt = route.kind === "execute"
+    ? `/skill:ulw-execute ${route.slug}${route.source === "explicit" ? ` --agent ${route.agent}` : ""} --expected-plan-sha256 ${route.bundleSha256} --brief "${brief}"`
+    : route.kind === "plan" ? `/skill:ulw-plan ${route.relativePlan ? `${route.relativePlan} ` : ""}${base}` : base;
+  return { ...route, prompt, lane: draft, rawBrief, warnings: problems.map((problem) => `LESSON_WARNING ${problem}`),
+    preamble: `${renderLessons(lessons)}${BRIEF_START}\n${rawBrief}\n${footer(draft, deps.config.leadPane, deps.config.repoIdentities)}` };
 };
 
 export const launchLane = async (deps: FlowDeps, input: LaunchInput): Promise<{ readonly lane: Lane; readonly startup: string; readonly warnings: string[] }> => {
   const prepared = await prepareLaunch(deps, input);
-  return { ...(await startLane(deps, input, prepared.lane, prepared.preamble, prepared.rawBrief)), warnings: prepared.warnings };
+  return { ...(await startLane(deps, prepared)), warnings: prepared.warnings };
 };
 
-const startLane = async (deps: FlowDeps, input: LaunchInput, draft: Lane, preamble: string, rawBrief: string): Promise<{ readonly lane: Lane; readonly startup: string }> => {
-  const model = input.model ?? deps.config.defaultModel;
-  const cwd = input.cwd ?? deps.config.defaultCwd;
-  await Bun.write(input.brief, preamble);
-  const isPlanTask = isUlwPlanTask(input, rawBrief);
-  const basePrompt = `${deps.config.launchKeywords}. Read and execute the lane brief at ${input.brief} in full. You are the ${input.key} lane; report as the brief's footer says.`;
-  const explicitAgent = input.agent?.trim();
-  const targetAgent = explicitAgent || (isPlanTask ? "prometheus" : undefined);
-  const switchAgent = Boolean(targetAgent && targetAgent.toLowerCase() !== "sisyphus");
-  const isPlanTarget = targetAgent?.toLowerCase() === "prometheus" || isPlanTask;
-  const prompt = isPlanTarget ? `/skill:ulw-plan ${basePrompt}` : basePrompt;
-  const startTemplate = switchAgent
-    ? deps.config.agentCommand.filter((part) => !part.includes("{prompt}"))
-    : deps.config.agentCommand;
-  const argv = fill(startTemplate, { model, prompt });
+const startLane = async (deps: FlowDeps, route: PreparedRoute): Promise<{ readonly lane: Lane; readonly startup: string }> => {
+  const { lane: draft, prompt, agent: targetAgent } = route;
+  const { key, brief } = draft;
+  const cwd = draft.cwd ?? deps.config.defaultCwd;
+  const backend = terminalBackend(deps.run);
+  const template = deps.config.agentCommand;
+  const argv = fill(template.filter((part, i) => {
+    if (route.delivery !== "argv" && part.includes("{prompt}")) return false;
+    if (route.kind !== "execute") return true;
+    return !part.includes("{model}") && !part.startsWith("--model=") && part !== "--model" && template[i - 1] !== "--model";
+  }), { model: draft.model ?? "", prompt });
+  if (route.kind === "execute" && route.explicitModel) argv.push("--model", route.explicitModel);
   let lane = draft;
   let reserved = false;
+  let written = false;
   try {
-    await terminalBackend(deps.run).launch({ key: input.key, cwd, workspace: deps.config.laneWorkspace, argv }, async (target) => {
+    mkdirSync(dirname(brief), { recursive: true, mode: 0o700 });
+    writeFileSync(brief, route.preamble, { flag: "wx", mode: 0o600 });
+    written = true;
+    await backend.launch({ key, cwd, workspace: deps.config.laneWorkspace, argv }, async (target) => {
       const firstPane = !lane.pane;
-      lane = { ...(reserved || lane.pane ? await deps.registry.read(input.key) ?? draft : draft), ...target };
+      lane = { ...(reserved ? await deps.registry.read(key) ?? draft : draft), ...target };
       await deps.registry.write(lane);
-      reserved = !lane.pane;
+      reserved = true;
       // Launch activity starts the journal but is never posted as the lane's own report.
       if (firstPane && lane.pane) new Reports(deps.config.stateDir).append({ type: "activity", key: lane.key, at: iso(deps.clock), state: "running", text: `lane launched in ${lane.pane}` });
     });
-  } catch (e) {
-    if (reserved && !lane.pane) unlinkSync(deps.registry.path(input.key));
-    throw new LaunchError(e instanceof Error ? e.message : String(e));
-  }
-  const pane = lane.pane;
-  if (!pane) throw new LaunchError("terminal launch returned no pane");
-  if (switchAgent && targetAgent) {
-    let screen = "";
-    let ready = false;
-    for (let attempt = 0; attempt < 30; attempt++) {
-      await deps.clock.sleep(1500);
-      screen = await readScreen(deps.run, pane, 40);
-      const bad = STARTUP_FAILURE.exec(screen);
-      if (bad) return { lane, startup: `STARTUP_ERROR ${input.key} ${pane}: ${bad[0]}` };
-      const { status } = await statusLookup(deps.run, pane);
-      const readyUi = screen.includes("Sisyphus") || screen.includes("Hephaestus") || screen.includes("Prometheus");
-      if (readyUi && (status === "idle" || /\b(?:Sisyphus|Hephaestus|Prometheus)\s+done\b/.test(screen))) {
-        ready = true;
-        break;
+    if (!lane.pane) throw new LaunchError("terminal launch returned no pane");
+    if (route.delivery !== "argv") await awaitIdle(deps, lane.pane);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    if (lane.pane) {
+      const id = lane.pane;
+      const live = (await backend.list()).find(p => p.pane_id === id);
+      if (live && (live.agent_status !== "idle" || protectedPane(id) || id === deps.config.leadPane
+        || deps.config.ignorePanes.includes(id) || (live.tab_id && lane.tab && live.tab_id !== lane.tab)
+        || (lane.paneCreatedMs && live.paneCreatedMs !== lane.paneCreatedMs)))
+        throw new LaunchError(`${reason}; refusing to close unverified or busy pane ${id}`);
+      if (live) {
+        const closed = await backend.close(lane, deps.clock);
+        if (!closed.ok || (await backend.list()).some(p => p.pane_id === id))
+          throw new LaunchError(`${reason}; pane removal unconfirmed: ${id}`);
       }
     }
-    if (!ready) {
-      const { status, error } = await statusLookup(deps.run, pane);
-      const why = error ? `status lookup failed: ${error}` : `pane did not reach idle before switch (${status ?? "none"})`;
-      return { lane, startup: `STARTUP_UNCONFIRMED ${input.key} ${pane}: ${why}; last lines: ${lastLines(screen)}` };
-    }
-    if (isPlanTarget) {
+    if (reserved) unlinkSync(deps.registry.path(key));
+    if (written) unlinkSync(brief);
+    throw new LaunchError(reason, { cause: error });
+  }
+  const pane = lane.pane;
+  const input = draft;
+  if (route.kind === "execute") return deliverExecution(deps, route, { ...lane, pane });
+  if (route.delivery !== "argv") {
+    if (route.kind === "plan") {
       const delivery = await sendVerified(deps.run, deps.clock, pane, prompt);
       if (delivery === "failed") return { lane, startup: `STARTUP_UNCONFIRMED ${input.key} ${pane}: prompt delivery failed` };
       let afterPlan = await readScreen(deps.run, pane, 40);
@@ -209,10 +220,8 @@ const startLane = async (deps: FlowDeps, input: LaunchInput, draft: Lane, preamb
       if (!(await terminalBackend(deps.run).submit(pane, `/agent ${targetAgent}`))) {
         return { lane, startup: `STARTUP_UNCONFIRMED ${input.key} ${pane}: /agent ${targetAgent} delivery failed` };
       }
-      await deps.clock.sleep(1500);
-      const afterAgent = await readScreen(deps.run, pane, 15);
-      if (!agentFooterShown(afterAgent, targetAgent)) {
-        return { lane, startup: `STARTUP_UNCONFIRMED ${input.key} ${pane}: footer did not switch to ${targetAgent}; last lines: ${lastLines(afterAgent)}` };
+      if (!await confirmed(deps, pane, route)) {
+        return { lane, startup: `STARTUP_UNCONFIRMED ${key} ${pane}: footer did not switch to ${targetAgent}` };
       }
       const delivery = await sendVerified(deps.run, deps.clock, pane, prompt);
       if (delivery === "failed") return { lane, startup: `STARTUP_UNCONFIRMED ${input.key} ${pane}: prompt delivery failed` };

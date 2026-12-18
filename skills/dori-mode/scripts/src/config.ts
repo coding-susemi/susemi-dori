@@ -57,7 +57,7 @@ export const defaultConfig = (home = homedir()): DoriConfig => ({
   leadPane: "",
   defaultCwd: home,
   agentCommand: ["omo", "--model", "{model}", "{prompt}"],
-  defaultModel: "anthropic/claude-opus-5-5",
+  defaultModel: "dori-google/gemini-4-hydrogen",
   launchKeywords: "ulw set goal and work",
   goalMarker: "Pursuing goal",
   sessionsDir: join(home, ".omo", "agent", "sessions"),
