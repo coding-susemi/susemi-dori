@@ -31,6 +31,7 @@ import {
 } from "./reconnect-policy.mjs";
 import { createSpeechDrainQueue, normalizeSpeechDrainConfig } from "./speech-drain.mjs";
 import { createTypingAutoMute, normalizeTypingMuteConfig } from "./typing-mute.mjs";
+import { DEFAULT_ANNOUNCE_POLL_MS, createReportAnnounceWatcher } from "./report-watcher.mjs";
 import { classifyVoiceText, createLaneProgressCoalescer, normalizeVoiceFilterConfig } from "./voice-filter.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -70,6 +71,7 @@ const DEFAULT_CLOSE_TIMEOUT_MS = 8_000;
 export const DEFAULT_READY_TIMEOUT_MS = 45_000;
 const PAUSE_CONFIRM_TIMEOUT_MS = 400;
 const AGENT_INSTRUCTIONS_TIMEOUT_MS = 1_500;
+const DEFAULT_OWNER_SPEECH_QUIET_MS = 600;
 const LOCAL_USAGE_UNKNOWN = null;
 
 const ALLOWED_TRANSITIONS = Object.freeze({
@@ -286,12 +288,33 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   let voiceFilterConfig;
   let typingMuteConfig;
   let tailPaddingMs = 0;
+  let reportAnnounceFile = null;
+  let reportAnnouncePollMs = DEFAULT_ANNOUNCE_POLL_MS;
+  let ownerSpeechQuietMs = DEFAULT_OWNER_SPEECH_QUIET_MS;
   try {
     noiseGuardConfig = normalizeNoiseGuardConfig(call.noiseGuard);
     reconnectConfig = normalizeReconnectConfig(call.reconnect);
     neuralVadConfig = normalizeNeuralVadConfig(call.neuralVad);
     voiceFilterConfig = normalizeVoiceFilterConfig(call.voiceFilter);
     typingMuteConfig = normalizeTypingMuteConfig(call.typingMute);
+    if (call.reportAnnounceFile !== undefined && call.reportAnnounceFile !== null) {
+      if (typeof call.reportAnnounceFile !== "string" || call.reportAnnounceFile.trim() === "") {
+        throw new TypeError("call.reportAnnounceFile must be a non-empty string when provided");
+      }
+      reportAnnounceFile = call.reportAnnounceFile.trim();
+    }
+    if (call.reportAnnouncePollMs !== undefined) {
+      if (typeof call.reportAnnouncePollMs !== "number" || !Number.isFinite(call.reportAnnouncePollMs) || call.reportAnnouncePollMs <= 0) {
+        throw new TypeError("call.reportAnnouncePollMs must be a positive finite number");
+      }
+      reportAnnouncePollMs = call.reportAnnouncePollMs;
+    }
+    if (call.ownerSpeechQuietMs !== undefined) {
+      if (typeof call.ownerSpeechQuietMs !== "number" || !Number.isFinite(call.ownerSpeechQuietMs) || call.ownerSpeechQuietMs < 0) {
+        throw new TypeError("call.ownerSpeechQuietMs must be a non-negative finite number");
+      }
+      ownerSpeechQuietMs = call.ownerSpeechQuietMs;
+    }
     if (call.tailPaddingMs !== undefined) {
       if (typeof call.tailPaddingMs !== "number" || !Number.isFinite(call.tailPaddingMs) || call.tailPaddingMs < 0) {
         throw new TypeError("call.tailPaddingMs must be a non-negative finite number");
@@ -471,6 +494,8 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     testTones: 0,
     notices: 0,
     laneNotices: 0,
+    reportAnnounceDelivered: 0,
+    reportAnnounceSuppressed: 0,
     typingMuteDrops: 0,
     typingMuteHolds: 0,
     typingMuteFlushes: 0,
@@ -516,6 +541,9 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   let pauseActive = false;
   let pausedGen = null;
   let pauseConfirmTimer = null;
+  let ownerSpeechActiveUntil = 0;
+  let reportWatcher = null;
+  let reportAbort = new AbortController();
   let fallbackLatched = false;
   let fallbackPromise = null;
   let fallbackResult = null;
@@ -644,6 +672,12 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         ...laneProgressCoalescer.snapshot(),
       },
       typingMute: typingAutoMute.snapshot(),
+      reportAnnounce: {
+        enabled: reportAnnounceFile !== null,
+        filePath: reportAnnounceFile,
+        active: reportWatcher !== null && !reportWatcher.snapshot().stopped,
+        ...(reportWatcher !== null ? reportWatcher.snapshot() : { hasTimer: false, hasWatcher: false }),
+      },
       queueDepth: liveQueue.queueDepth,
       activeJob: liveQueue.activeJob,
       stats: {
@@ -817,9 +851,79 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     }
   }
 
+  function noteOwnerSpeechActivity(nowMs = clock.now()) {
+    ownerSpeechActiveUntil = Math.max(ownerSpeechActiveUntil, nowMs + ownerSpeechQuietMs);
+  }
+
+  function startReportWatcher() {
+    if (reportAnnounceFile === null || reportWatcher !== null || closing) return;
+    reportAbort = new AbortController();
+    reportWatcher = createReportAnnounceWatcher({
+      filePath: reportAnnounceFile,
+      pollIntervalMs: reportAnnouncePollMs,
+      onAnnouncement: (entry) => announceReport(entry),
+      onError: (error) => {
+        events.emit("report-watcher-error", { code: codeOf(error), message: messageOf(error) });
+      },
+    });
+  }
+
+  function stopReportWatcher() {
+    if (!reportAbort.signal.aborted) reportAbort.abort();
+    if (reportWatcher !== null) {
+      const handle = reportWatcher;
+      reportWatcher = null;
+      try {
+        handle.stop();
+      } catch (error) { // no-excuse-ok: catch - watcher stop must not block teardown.
+        events.emit("teardown-error", { target: "reportWatcher", code: codeOf(error), message: messageOf(error) });
+      }
+    }
+  }
+
+  async function waitForOwnerQuietAndDrain() {
+    const deadline = clock.now() + speechDrainConfig.drainTimeoutMs;
+    while (state === "LIVE" && !closing && !reportAbort.signal.aborted) {
+      if (playbackActive) {
+        await speechDrain.waitForDrain({ expectPlayback: true });
+        if (state !== "LIVE" || closing || reportAbort.signal.aborted) return false;
+      }
+      const now = clock.now();
+      const quietRemaining = ownerSpeechActiveUntil - now;
+      const ownerBusy = pauseActive || bargeInInFlight || quietRemaining > 0;
+      if (!ownerBusy) return true;
+      const budget = deadline - now;
+      if (budget <= 0) return true;
+      const stepMs = quietRemaining > 0 ? Math.min(quietRemaining, budget) : Math.min(50, budget);
+      const ok = await sleepWithClock(clock, stepMs, reportAbort.signal);
+      if (!ok) return false;
+    }
+    return false;
+  }
+
   async function deliverNoticeOut(notice) {
     if (state !== "LIVE" || closing) return false;
-    await speechDrain.waitForDrain({ expectPlayback: true });
+    if (notice.source === "report_announce") {
+      const ready = await waitForOwnerQuietAndDrain();
+      if (!ready) {
+        if (state === "RECONNECTING" && !closing) {
+          try {
+            await pendingSpeechBuffer.enqueue({
+              delegationItemId: notice.delegationItemId,
+              disposition: notice.kind,
+              text: notice.text,
+              frame: { type: "lane_progress", notice, _originEpoch: liveEpoch },
+            });
+            return true;
+          } catch (error) { // no-excuse-ok: catch - reconnect buffer overflow must not crash report delivery.
+            events.emit("notice-error", { code: codeOf(error), message: messageOf(error) });
+          }
+        }
+        return false;
+      }
+    } else {
+      await speechDrain.waitForDrain({ expectPlayback: true });
+    }
     if (state !== "LIVE" || closing) return false;
     emitReadOnlyNotice(notice);
     if (appendText !== undefined && typeof notice.text === "string" && notice.text !== "") {
@@ -951,6 +1055,54 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       }
     }
     return laneProgressCoalescer.enqueue(update);
+  }
+
+  async function announceReport(entry) {
+    if (closing || state === "CLOSED" || state === "SWITCHING" || state === "LOCAL" || state === "ADMIT" || state === "LIVE_STARTING") {
+      return { delivered: false, reason: "not_live" };
+    }
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      stats.reportAnnounceSuppressed += 1;
+      return { delivered: false, suppressed: true, reason: "invalid_entry" };
+    }
+    const rawText = typeof entry.text === "string" ? entry.text : "";
+    const kind = typeof entry.kind === "string" && entry.kind.trim() !== ""
+      ? entry.kind.trim().toLowerCase()
+      : "periodic_report";
+    const id = typeof entry.id === "string" && entry.id.trim() !== ""
+      ? entry.id.trim()
+      : `report-${clock.now()}`;
+    const classified = classifyVoiceText(rawText, { kind, source: "report_announce", screenAvailable: false });
+    if (!classified.speak) {
+      stats.reportAnnounceSuppressed += 1;
+      events.emit("report-announced", { id, kind, delivered: false, suppressed: true, reason: classified.reason });
+      return { delivered: false, suppressed: true, reason: classified.reason };
+    }
+    const spokenText = splitSpeakable(classified.text, SPEAKABLE_BYTES)[0] ?? "";
+    if (spokenText === "") {
+      stats.reportAnnounceSuppressed += 1;
+      events.emit("report-announced", { id, kind, delivered: false, suppressed: true, reason: "empty" });
+      return { delivered: false, suppressed: true, reason: "empty" };
+    }
+    const result = await deliverFilteredNotice({
+      delegationItemId: id,
+      kind,
+      text: spokenText,
+      priority: classified.priority,
+      bypassTypingMute: classified.bypassTypingMute === true,
+      source: "report_announce",
+    });
+    if (result.delivered === true) stats.reportAnnounceDelivered += 1;
+    events.emit("report-announced", {
+      id,
+      kind,
+      delivered: result.delivered === true,
+      buffered: result.buffered === true,
+      dropped: result.dropped === true,
+      held: result.held === true,
+      ...(result.reason ? { reason: result.reason } : {}),
+    });
+    return { ...result, id, kind, text: spokenText, secretRedacted: classified.secretRedacted };
   }
 
   function attachDuplex(instance) {
@@ -1234,7 +1386,10 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         continue;
       }
       if (idleSpeechOnset) {
+        noteOwnerSpeechActivity(nowMs);
         handleOwnerSpoke("idle_speech_onset");
+      } else if (shouldPause || shouldCut || neuralSpeaking === true || (!noiseGuardConfig.enabled && rms(frame) > BARGE_IN_RMS)) {
+        noteOwnerSpeechActivity(nowMs);
       }
       if (playing && shouldPause && !pauseActive) {
         startPauseFirst(activeGen);
@@ -1539,6 +1694,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       return { cut: false, reason: "stale_generation", expected: target, received: gen };
     }
     bargeInInFlight = true;
+    noteOwnerSpeechActivity(clock.now());
     clearPauseState();
     playbackActive = false;
     acceptOutbound = false;
@@ -2157,6 +2313,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       if (token !== liveToken || state !== "LIVE_STARTING") return snapshot();
       realtimeInfo = opened;
       transition("LIVE", { threadId: opened?.threadId ?? threadInfo?.threadId ?? null });
+      startReportWatcher();
     } catch (error) {
       // A fallback may already have invalidated this Live attempt; a late start rejection
       // must never close or reconfigure the local call that replaced it.
@@ -2201,6 +2358,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       }
     }
     playbackGen = Math.max(playbackGen + 1, responseGen + 1);
+    stopReportWatcher();
     laneProgressCoalescer.close();
     detachClientListeners();
     await closeNeuralVad();
@@ -2474,6 +2632,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     acceptOutbound = false;
     activeGen = null;
     speechDrain.close();
+    stopReportWatcher();
     if (closingGen !== null) {
       try {
         duplex?.stopPlayback?.(closingGen);
@@ -2543,6 +2702,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     start,
     bargeIn,
     reportLaneProgress,
+    announceReport,
     stop,
     waitForState,
     snapshot,

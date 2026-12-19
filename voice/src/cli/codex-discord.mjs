@@ -25,6 +25,7 @@ import {
 } from "../front/body-context-summary.mjs";
 import { createCodexDiscordCall } from "../front/codex-discord-call.mjs";
 import { RECONNECT_DEFAULTS } from "../front/reconnect-policy.mjs";
+import { defaultReportAnnouncePath } from "../front/report-watcher.mjs";
 import { SPEECH_DRAIN_DEFAULTS } from "../front/speech-drain.mjs";
 import { MAX_QUIET_WINDOW_MS, MIN_QUIET_WINDOW_MS, TYPING_MUTE_DEFAULTS } from "../front/typing-mute.mjs";
 
@@ -91,6 +92,8 @@ export const CLI_USAGE = `usage: node voice/src/cli/codex-discord.mjs [options]
   --typing-mute-window-ms <ms> Typing quiet window in [${MIN_QUIET_WINDOW_MS}, ${MAX_QUIET_WINDOW_MS}] ms (default: ${TYPING_MUTE_DEFAULTS.quietWindowMs})
   --typing-channel-id <id>     Channel id observed for owner typing auto-mute (default: confirm channel)
   --typing-guild-scope         Observe owner typing across the whole guild (default: off)
+  --report-announce-file <p>   NDJSON file watched for proactive body reports (default: SUSEMI_VOICE_ANNOUNCE_FILE or ~/.dori/state/voice-announcements.jsonl)
+  --no-report-announce         Disable proactive body report watcher
   --ops-log <path>             Append-only operational log (never contains auth material)
   --out <json>                 Evidence JSON summary, written without auth material
   --offline-check              Run the Codex/Realtime/aiortc preflight; never contacts Discord
@@ -120,6 +123,7 @@ const VALUE_FLAGS = Object.freeze({
   "--opus-tail-ms": "opusTailMs",
   "--typing-mute-window-ms": "typingMuteWindowMs",
   "--typing-channel-id": "typingChannelId",
+  "--report-announce-file": "reportAnnounceFile",
   "--ops-log": "opsLogPath",
   "--out": "outPath",
 });
@@ -195,6 +199,8 @@ function baseOptions() {
     typingMuteWindowMs: TYPING_MUTE_DEFAULTS.quietWindowMs,
     typingChannelId: null,
     typingGuildScope: false,
+    reportAnnounceFile: null,
+    noReportAnnounce: false,
     opsLogPath: null,
     outPath: null,
     offlineCheck: false,
@@ -250,6 +256,15 @@ export function parseCodexDiscordArgs(argv) {
     }
     if (flag === "--no-speech-drain") {
       options.speechDrain = false;
+      continue;
+    }
+    if (flag === "--report-announce") {
+      options.noReportAnnounce = false;
+      continue;
+    }
+    if (flag === "--no-report-announce") {
+      options.noReportAnnounce = true;
+      options.reportAnnounceFile = null;
       continue;
     }
     if (Object.hasOwn(V4_BOOL_FLAGS, flag)) {
@@ -334,6 +349,7 @@ export function parseCodexDiscordArgs(argv) {
       continue;
     }
     options[key] = value.trim();
+    if (flag === "--report-announce-file") options.noReportAnnounce = false;
   }
   if (options.fallbackTtsEngine !== null && !TTS_ENGINES.includes(options.fallbackTtsEngine)) {
     errors.push({
@@ -746,6 +762,7 @@ async function runCall(options, io) {
       opsLog,
     });
     const noiseOptions = resolveCallNoiseOptions(options);
+    const reportAnnounceFile = resolveReportAnnounceFile(options, io.env);
     const noiseGuard = noiseOptions.noiseGuard.enabled !== false && v4Options.noiseGuard.enabled !== false
       ? { ...noiseOptions.noiseGuard, ...v4Options.noiseGuard }
       : noiseOptions.noiseGuard;
@@ -769,6 +786,7 @@ async function runCall(options, io) {
         voiceFilter: v4Options.voiceFilter,
         typingMute: v4Options.typingMute,
         ...(v4Options.typingChannelId !== null ? { typingChannelId: v4Options.typingChannelId } : {}),
+        ...(reportAnnounceFile !== null ? { reportAnnounceFile } : {}),
       },
       adapters: wired.adapters,
       fallback: {
@@ -932,6 +950,14 @@ export function resolveCallV4Options(options) {
 /** Live typingStart needs GuildMessageTyping only when the CLI typing mute is enabled. */
 export function resolveDuplexTypingIntent(v4Options) {
   return v4Options?.typingMute?.enabled === true;
+}
+
+/** Resolve proactive report announcement file for CLI calls (null when opted out). */
+export function resolveReportAnnounceFile(options, env = process.env, { home = homedir() } = {}) {
+  if (options?.noReportAnnounce === true) return null;
+  const explicit = typeof options?.reportAnnounceFile === "string" ? options.reportAnnounceFile.trim() : "";
+  if (explicit !== "") return resolve(explicit);
+  return defaultReportAnnouncePath(env, { home });
 }
 
 const RECONNECT_SOURCES = new Set(["duplex", "appServer", "rtc"]);

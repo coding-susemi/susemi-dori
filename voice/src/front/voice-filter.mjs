@@ -19,9 +19,12 @@ export const VOICE_FILTER_DEFAULTS = Object.freeze({
 });
 
 const CRITICAL_KINDS = new Set([
-  "completed", "failed", "blocker", "decision_required",
+  "completed", "completion_report", "failed", "blocker", "decision_required",
   "guard_refused", "outcome_unknown", "body_paused", "safety_fault",
 ]);
+const URL_RE = /(?:[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>)\]},;]+|\bwww\.[^\s"'`<>)\]},;]+)/giu;
+const PATH_RE = /(?:\b[A-Za-z]:[\\/][^\s"'`<>|)\]},;]+|(?:^|(?<=[\s("'\[{:=,]))(?:\\\\[^\\\s"'`<>|]+\\[^\s"'`<>|)\]},;]+|[A-Za-z0-9._-]+\\[A-Za-z0-9._\\-]+|(?:~\/|\.\.?\/|\/[A-Za-z0-9._-])[^\s"'`<>|)\]},;]*|[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+){2,}|[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8}\b))/gu;
+const LEAK_GUARD_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|\bwww\.|[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|(?:^|[\s("'\[{:=,])(?:~\/|\.\.?\/|\/[A-Za-z0-9._-]))/iu;
 const SKIP_MARKER_RE = /\[\s*(?:skip|silent|no-voice)\s*\]/iu;
 const SPEAK_MARKER_RE = /🔊|\[\s*speak\s*\]/giu;
 const XML_SCAFFOLD_RE = /<(?:system-reminder|ultrawork-mode|environment_context|recalled-memory|omo-senpi-task)\b[^>]*>[\s\S]*?<\/(?:system-reminder|ultrawork-mode|environment_context|recalled-memory|omo-senpi-task)>/giu;
@@ -76,8 +79,9 @@ function scrubLineSecrets(line) {
   const redacted = redactSecrets(compact);
   const withoutRedacted = redacted.replace(REDACTED_MARKER_RE, " ");
   const hadSecret = hasSecret(compact) || redacted !== compact || withoutRedacted !== redacted;
-  const stripped = withoutRedacted.replace(RESIDUAL_SECRET_RE, " ").replace(/\s+/gu, " ").trim().replace(/^[,;:|]+|[,;:|]+$/gu, "").trim();
+  const stripped = withoutRedacted.replace(RESIDUAL_SECRET_RE, " ").replace(URL_RE, " ").replace(PATH_RE, " ").replace(/\s+/gu, " ").trim().replace(/^[,;:|]+|[,;:|]+$/gu, "").trim();
   if (stripped !== "" && (hasSecret(stripped) || redactSecrets(stripped) !== stripped)) return { text: "", indented, hadSecret: true };
+  if (stripped !== "" && LEAK_GUARD_RE.test(stripped)) return { text: "", indented, hadSecret };
   return { text: stripped, indented, hadSecret };
 }
 
@@ -104,8 +108,8 @@ function sanitizeRemainder(lines, screenAvailable) {
   const joined = lines.join("\n").trim();
   if (joined === "" || !HAS_WORD_RE.test(joined)) return "";
   const { speechText } = sanitizeForSpeech(joined, { screenAvailable });
-  const clean = speechText.replace(REDACTED_MARKER_RE, " ").replace(/\s+/gu, " ").trim();
-  return HAS_WORD_RE.test(clean) && !hasSecret(clean) ? clean : "";
+  const clean = speechText.replace(REDACTED_MARKER_RE, " ").replace(URL_RE, " ").replace(PATH_RE, " ").replace(/\s+/gu, " ").trim();
+  return HAS_WORD_RE.test(clean) && !hasSecret(clean) && !LEAK_GUARD_RE.test(clean) ? clean : "";
 }
 
 /** Classify one outbound message with skip-first, noise-before-secret, marker, and critical rules. */

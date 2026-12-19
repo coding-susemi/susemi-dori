@@ -33,7 +33,7 @@ const BYPASS_KINDS = new Set([
   "outcome_unknown",
 ]);
 
-const HOLD_KINDS = new Set(["completed", "failed"]);
+const HOLD_KINDS = new Set(["completed", "completion_report", "failed"]);
 
 /** Parse and freeze typing auto-mute configuration with strict range enforcement. */
 export function normalizeTypingMuteConfig(input) {
