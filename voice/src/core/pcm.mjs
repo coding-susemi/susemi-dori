@@ -64,3 +64,5 @@ export class TtsFrames {
     return frames;
   }
 }
+
+export { createHighPassFilter, NOISE_GUARD_DEFAULTS } from "./noise-guard.mjs";

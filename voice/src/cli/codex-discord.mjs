@@ -16,7 +16,9 @@ import { DEFAULT_CONFIRM_CHANNEL_ID, channelMetadataOf } from "../../e2e/confirm
 import { CALL_STATES, DISPOSITIONS, TURN_STATUSES, safeCode as codeField, safeEnum as enumField, safeRef as refField } from "../core/log-safety.mjs";
 import { DEFAULT_IDLE_TIMEOUT_MS } from "../../resources/gpu-guard.mjs";
 import { TTS_ENGINES, TTS_VOICE_STYLES } from "../../tts/engine-config.mjs";
+import { NOISE_GUARD_DEFAULTS } from "../core/noise-guard.mjs";
 import { createCodexDiscordCall } from "../front/codex-discord-call.mjs";
+import { SPEECH_DRAIN_DEFAULTS } from "../front/speech-drain.mjs";
 
 const VOICE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const DEFAULT_CONTEXT_FILE = join(VOICE_DIR, "docs", "voice-piomo-context.md");
@@ -38,6 +40,18 @@ export const CLI_USAGE = `usage: node voice/src/cli/codex-discord.mjs [options]
                                (omitted preserves the owner-confirmed default)
   --fallback-tts-style <style> Supertonic 3 preset F1 | F2 | F3 | F4 | F5
   --idle-timeout-ms <ms>       GPU idle grace before models unload (default: ${DEFAULT_IDLE_TIMEOUT_MS})
+  --noise-guard                Enable wind HPF, sustained barge-in, and echo-tail grace (default: on)
+  --no-noise-guard             Disable wind/noise barge-in guard (use raw single-frame threshold)
+  --wind-filter                Filter inbound wind rumble before Realtime (default: on with noise guard)
+  --no-wind-filter             Measure HPF speech band for barge-in without modifying inbound PCM
+  --wind-cutoff-hz <hz>        4th-order high-pass cutoff in Hz (default: ${NOISE_GUARD_DEFAULTS.highPassCutoffHz})
+  --barge-in-rms <float>       Speech-band RMS threshold for barge-in (default: ${NOISE_GUARD_DEFAULTS.bargeInRms})
+  --barge-in-sustained-ms <ms> Required consecutive speech duration before barge-in (default: ${NOISE_GUARD_DEFAULTS.sustainedMs})
+  --echo-tail-grace-ms <ms>    Post-playback echo-tail barge-in grace (default: ${NOISE_GUARD_DEFAULTS.echoTailGraceMs})
+  --speech-drain               Wait for completed answer playback to drain before next running notice (default: on)
+  --no-speech-drain            Disable sequential speech drain wait before queued running notice
+  --playback-drain-timeout-ms <ms> Max wait for playbackDrained before fallback (default: ${SPEECH_DRAIN_DEFAULTS.drainTimeoutMs})
+  --playback-start-grace-ms <ms>   Grace window waiting for completed answer playback start (default: ${SPEECH_DRAIN_DEFAULTS.startGraceMs})
   --ops-log <path>             Append-only operational log (never contains auth material)
   --out <json>                 Evidence JSON summary, written without auth material
   --offline-check              Run the Codex/Realtime/aiortc preflight; never contacts Discord
@@ -55,6 +69,12 @@ const VALUE_FLAGS = Object.freeze({
   "--fallback-tts-engine": "fallbackTtsEngine",
   "--fallback-tts-style": "fallbackTtsStyle",
   "--idle-timeout-ms": "idleTimeoutMs",
+  "--wind-cutoff-hz": "windCutoffHz",
+  "--barge-in-rms": "bargeInRms",
+  "--barge-in-sustained-ms": "bargeInSustainedMs",
+  "--echo-tail-grace-ms": "echoTailGraceMs",
+  "--playback-drain-timeout-ms": "playbackDrainTimeoutMs",
+  "--playback-start-grace-ms": "playbackStartGraceMs",
   "--ops-log": "opsLogPath",
   "--out": "outPath",
 });
@@ -73,6 +93,15 @@ function baseOptions() {
     fallbackTtsEngine: null,
     fallbackTtsStyle: null,
     idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
+    noiseGuard: true,
+    windFilter: true,
+    windCutoffHz: NOISE_GUARD_DEFAULTS.highPassCutoffHz,
+    bargeInRms: NOISE_GUARD_DEFAULTS.bargeInRms,
+    bargeInSustainedMs: NOISE_GUARD_DEFAULTS.sustainedMs,
+    echoTailGraceMs: NOISE_GUARD_DEFAULTS.echoTailGraceMs,
+    speechDrain: true,
+    playbackDrainTimeoutMs: SPEECH_DRAIN_DEFAULTS.drainTimeoutMs,
+    playbackStartGraceMs: SPEECH_DRAIN_DEFAULTS.startGraceMs,
     opsLogPath: null,
     outPath: null,
     offlineCheck: false,
@@ -98,6 +127,30 @@ export function parseCodexDiscordArgs(argv) {
       options.noContext = true;
       continue;
     }
+    if (flag === "--noise-guard") {
+      options.noiseGuard = true;
+      continue;
+    }
+    if (flag === "--no-noise-guard") {
+      options.noiseGuard = false;
+      continue;
+    }
+    if (flag === "--wind-filter") {
+      options.windFilter = true;
+      continue;
+    }
+    if (flag === "--no-wind-filter") {
+      options.windFilter = false;
+      continue;
+    }
+    if (flag === "--speech-drain") {
+      options.speechDrain = true;
+      continue;
+    }
+    if (flag === "--no-speech-drain") {
+      options.speechDrain = false;
+      continue;
+    }
     const key = VALUE_FLAGS[flag];
     if (key === undefined) {
       errors.push({ code: "CLI_UNKNOWN_FLAG", message: `unknown argument: ${flag}` });
@@ -109,12 +162,39 @@ export function parseCodexDiscordArgs(argv) {
       errors.push({ code: "CLI_MISSING_VALUE", message: `${flag} requires a value` });
       continue;
     }
-    if (flag === "--idle-timeout-ms") {
+    if (flag === "--idle-timeout-ms" || flag === "--playback-drain-timeout-ms") {
       const parsed = Number(value);
       if (!Number.isInteger(parsed) || parsed <= 0) {
         errors.push({ code: "CLI_INVALID_VALUE", message: `${flag} requires a positive integer, got ${value}` });
       } else {
-        options.idleTimeoutMs = parsed;
+        options[key] = parsed;
+      }
+      continue;
+    }
+    if (flag === "--barge-in-sustained-ms" || flag === "--echo-tail-grace-ms" || flag === "--playback-start-grace-ms") {
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        errors.push({ code: "CLI_INVALID_VALUE", message: `${flag} requires a non-negative integer, got ${value}` });
+      } else {
+        options[key] = parsed;
+      }
+      continue;
+    }
+    if (flag === "--wind-cutoff-hz") {
+      const parsed = Number(value);
+      if (!Number.isFinite(parsed) || parsed <= 0 || parsed >= 24_000) {
+        errors.push({ code: "CLI_INVALID_VALUE", message: `${flag} requires a number in (0, 24000), got ${value}` });
+      } else {
+        options.windCutoffHz = parsed;
+      }
+      continue;
+    }
+    if (flag === "--barge-in-rms") {
+      const parsed = Number(value);
+      if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 1) {
+        errors.push({ code: "CLI_INVALID_VALUE", message: `${flag} requires a number in (0, 1], got ${value}` });
+      } else {
+        options.bargeInRms = parsed;
       }
       continue;
     }
@@ -474,6 +554,7 @@ async function runCall(options, io) {
         codexAgentModel: options.codexAgentModel,
         agentInstructions,
         idleTimeoutMs: options.idleTimeoutMs,
+        ...resolveCallNoiseOptions(options),
       },
       adapters: wired.adapters,
       fallback: {
@@ -548,6 +629,28 @@ export const DEFAULT_CODEX_VOICE = "haetsal";
 
 export function resolveCallVoice(options) {
   return options?.voice?.trim() || DEFAULT_CODEX_VOICE;
+}
+
+/** Build the noise-guard and sequential speech-drain call options from parsed CLI flags. */
+export function resolveCallNoiseOptions(options) {
+  const noiseGuard = options?.noiseGuard === false
+    ? { enabled: false }
+    : {
+      enabled: true,
+      highPassCutoffHz: options?.windCutoffHz ?? NOISE_GUARD_DEFAULTS.highPassCutoffHz,
+      bargeInRms: options?.bargeInRms ?? NOISE_GUARD_DEFAULTS.bargeInRms,
+      sustainedMs: options?.bargeInSustainedMs ?? NOISE_GUARD_DEFAULTS.sustainedMs,
+      echoTailGraceMs: options?.echoTailGraceMs ?? NOISE_GUARD_DEFAULTS.echoTailGraceMs,
+      filterInboundAudio: options?.windFilter !== false,
+    };
+  const speechDrain = options?.speechDrain === false
+    ? { enabled: false }
+    : {
+      enabled: true,
+      startGraceMs: options?.playbackStartGraceMs ?? SPEECH_DRAIN_DEFAULTS.startGraceMs,
+      drainTimeoutMs: options?.playbackDrainTimeoutMs ?? SPEECH_DRAIN_DEFAULTS.drainTimeoutMs,
+    };
+  return { noiseGuard, speechDrain };
 }
 
 /** Events the CLI mirrors into the ops log so a live call's in/out turns are auditable. */

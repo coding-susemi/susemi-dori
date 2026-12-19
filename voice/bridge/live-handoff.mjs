@@ -161,6 +161,7 @@ export function createLiveHandoff(options = {}) {
     onGuardRefused = () => {},
     onStatus = () => {},
     settlementProbe,
+    waitForPlaybackDrain,
     screenAvailable = false,
   } = options;
   if (typeof connectBody !== "function") throw new HandoffError("HANDOFF_BAD_ARGUMENT", "connectBody is required");
@@ -259,10 +260,31 @@ export function createLiveHandoff(options = {}) {
   function sessionFor(bodySession) {
     let session = sessions.get(bodySession);
     if (session === undefined) {
-      session = { queue: [], order: [], running: false, dispatchingRecord: null };
+      session = { queue: [], order: [], running: false, dispatchingRecord: null, pendingCompletedSpeech: null };
       sessions.set(bodySession, session);
     }
     return session;
+  }
+
+  async function waitForPriorSpeechDrain(record) {
+    const session = sessionFor(record.bodySession);
+    const prior = session.pendingCompletedSpeech;
+    session.pendingCompletedSpeech = null;
+    if (typeof waitForPlaybackDrain !== "function" || closed) return;
+    try {
+      await Promise.race([
+        Promise.resolve().then(() => waitForPlaybackDrain({
+          reason: "completed_to_running",
+          delegationItemId: record.delegationItemId,
+          priorDelegationItemId: prior?.delegationItemId ?? null,
+          expectPlayback: prior !== null,
+          completedAt: prior?.at ?? null,
+        })),
+        shutdown.then(() => ({ waited: false, reason: "closed" })),
+      ]);
+    } catch { // no-excuse-ok: catch - drain wait failure must never block or fail a live job.
+      // Fall through so the running status still speaks.
+    }
   }
 
   function settleRecord(record, result) {
@@ -900,6 +922,8 @@ export function createLiveHandoff(options = {}) {
       } else if (admission.disposition === "started" || admission.disposition === "queued") {
         record.state = "running";
         emitStatus(record, "running");
+        await waitForPriorSpeechDrain(record);
+        if (closed) return closedResult(record);
         await speakStatus(record, "running");
       } else if (admission.disposition !== "reconciled") {
         record.state = "terminal";
@@ -923,6 +947,12 @@ export function createLiveHandoff(options = {}) {
       const completedText = buildStatusText("completed", { summary: speech.speechText });
       const chunks = splitSpeakable(completedText);
       const spoken = await speakStatus(record, "completed", { summary: speech.speechText });
+      if (spoken.delivered) {
+        sessionFor(record.bodySession).pendingCompletedSpeech = {
+          delegationItemId: record.delegationItemId,
+          at: clock.now(),
+        };
+      }
       return withSpeech({
         ...base,
         disposition: speech.speechText === "" ? "no_speech" : "delivered",
@@ -1298,6 +1328,9 @@ export function createLiveHandoff(options = {}) {
 
   /** Barge-in cuts playback in the call layer; it never cancels body work. */
   function noteBargeIn({ callEpoch } = {}) {
+    for (const session of sessions.values()) {
+      session.pendingCompletedSpeech = null;
+    }
     audit({ kind: "barge_in", callEpoch: callEpoch ?? null });
     return { disposition: "barge_in_no_cancel", cancelled: false };
   }

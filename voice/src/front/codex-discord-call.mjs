@@ -17,9 +17,11 @@ import { EventEmitter } from "node:events";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FRAME_BYTES, rms } from "../core/pcm.mjs";
+import { createBargeInGuard, normalizeNoiseGuardConfig } from "../core/noise-guard.mjs";
 import { safeCode, safeEnum, safeText, safeDetail } from "../core/log-safety.mjs";
 import { resolveTtsConfig } from "../../tts/engine-config.mjs";
 import { buildRealtimeStart } from "./codex-live-prompts.mjs";
+import { createSpeechDrainQueue, normalizeSpeechDrainConfig } from "./speech-drain.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VOICE_ROOT = resolve(HERE, "../..");
@@ -160,6 +162,31 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     agentInstructions: typeof call.agentInstructions === "string" ? call.agentInstructions : null,
     idleTimeoutMs: Number.isInteger(call.idleTimeoutMs) && call.idleTimeoutMs > 0 ? call.idleTimeoutMs : null,
   });
+  let noiseGuardConfig;
+  let speechDrainConfig;
+  try {
+    noiseGuardConfig = normalizeNoiseGuardConfig(call.noiseGuard);
+    const mergedDrain = call.speechDrain === undefined || call.speechDrain === null || typeof call.speechDrain === "boolean"
+      ? (timeouts.playbackDrainMs !== undefined || timeouts.playbackStartGraceMs !== undefined
+        ? {
+          enabled: call.speechDrain === true,
+          ...(timeouts.playbackDrainMs !== undefined ? { drainTimeoutMs: timeouts.playbackDrainMs } : {}),
+          ...(timeouts.playbackStartGraceMs !== undefined ? { startGraceMs: timeouts.playbackStartGraceMs } : {}),
+        }
+        : call.speechDrain)
+      : {
+        ...call.speechDrain,
+        ...(timeouts.playbackDrainMs !== undefined && call.speechDrain.drainTimeoutMs === undefined
+          ? { drainTimeoutMs: timeouts.playbackDrainMs }
+          : {}),
+        ...(timeouts.playbackStartGraceMs !== undefined && call.speechDrain.startGraceMs === undefined
+          ? { startGraceMs: timeouts.playbackStartGraceMs }
+          : {}),
+      };
+    speechDrainConfig = normalizeSpeechDrainConfig(mergedDrain);
+  } catch (error) {
+    throw new CallError("CALL_BAD_CONFIG", messageOf(error));
+  }
   const fallbackConfig = Object.freeze({
     voiceDir: typeof fallback.voiceDir === "string" && fallback.voiceDir !== "" ? fallback.voiceDir : VOICE_ROOT,
     engine: typeof fallback.engine === "string" && fallback.engine !== "" ? fallback.engine : null,
@@ -194,6 +221,8 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     || typeof clock.clearTimeout !== "function") {
     throw new CallError("CALL_BAD_CONFIG", "adapters.clock must expose now(), setTimeout(), and clearTimeout()");
   }
+  const bargeInGuard = createBargeInGuard(noiseGuardConfig);
+  const speechDrain = createSpeechDrainQueue({ clock, config: speechDrainConfig });
 
   const line = typeof log?.line === "function" ? (message) => log.line(message) : () => {};
   const fail = typeof log?.fail === "function" ? (message) => log.fail(message) : () => {};
@@ -373,6 +402,8 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         realtimeSessionId: realtimeInfo?.realtimeSessionId ?? null,
       },
       playback: { gen: playbackGen, active: playbackActive, activeGen },
+      noiseGuard: bargeInGuard.snapshot(),
+      speechDrain: speechDrain.snapshot(),
       queueDepth: liveQueue.queueDepth,
       activeJob: liveQueue.activeJob,
       stats: {
@@ -438,9 +469,17 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       });
     });
     on(instance, "frames", (frames) => handleOwnerFrames(frames));
-    on(instance, "playbackDrained", () => {
+    on(instance, "playbackDrained", (payload) => {
+      const drainedGen = payload?.gen;
+      if (drainedGen !== undefined && drainedGen !== null && activeGen !== null && drainedGen !== activeGen) {
+        return;
+      }
+      const resolvedGen = activeGen ?? drainedGen ?? null;
       playbackActive = false;
       activeGen = null;
+      bargeInGuard.notePlaybackEnded(clock.now());
+      speechDrain.notePlaybackDrained(resolvedGen);
+      events.emit("playback-drained", { gen: resolvedGen });
     });
   }
 
@@ -520,15 +559,26 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     // The owner's Discord audio is the Realtime model's only input; forward every frame in the
     // batch even after the first one starts the cut. One cut and one audit call per batch.
     let cutStarted = false;
+    const nowMs = clock.now();
     for (const frame of Array.isArray(frames) ? frames : [frames]) {
       if (!(frame?.pcm instanceof Uint8Array) || frame.pcm.byteLength !== FRAME_BYTES) continue;
+      const playing = playbackActive && activeGen !== null;
+      let outboundPcm = frame.pcm;
+      let shouldCut = false;
+      if (noiseGuardConfig.enabled) {
+        const decision = bargeInGuard.processFrame(frame.pcm, { nowMs, playbackActive: playing && !cutStarted });
+        outboundPcm = decision.pcm;
+        shouldCut = decision.shouldBargeIn;
+      } else {
+        shouldCut = playing && rms(frame) > BARGE_IN_RMS;
+      }
       try {
-        rtc?.sendAudio?.(frame.pcm);
+        rtc?.sendAudio?.(outboundPcm);
       } catch (error) { // no-excuse-ok: catch - a closed lane is reported, not fatal to the call.
         events.emit("audio-send-error", { code: codeOf(error), message: messageOf(error) });
         continue;
       }
-      if (!cutStarted && playbackActive && activeGen !== null && rms(frame) > BARGE_IN_RMS) {
+      if (!cutStarted && playing && shouldCut) {
         cutStarted = true;
         void bargeIn({ gen: activeGen }).catch((error) => {
           events.emit("barge-in-error", { code: codeOf(error), message: messageOf(error) });
@@ -547,9 +597,10 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       events.emit("playback-error", { code: codeOf(error), message: messageOf(error) });
       return;
     }
-    if (wrote > 0 && !playbackActive) {
+    if (wrote > 0 && (!playbackActive || activeGen !== playbackGen)) {
       playbackActive = true;
       activeGen = playbackGen;
+      speechDrain.notePlaybackStarted(playbackGen);
       events.emit("playback-started", { gen: playbackGen });
     }
   }
@@ -792,6 +843,8 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     playbackActive = false;
     acceptOutbound = false;
     activeGen = null;
+    bargeInGuard.noteBargeInTriggered(clock.now());
+    speechDrain.noteBargeIn(target);
     const flushGen = target + 1;
     playbackGen = Math.max(playbackGen, flushGen);
     let stopped = false;
@@ -845,6 +898,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         events.emit("delegation-status", { ...status, callEpoch: liveEpoch });
       },
       settlementProbe: () => probeBackingSettlement(appServer),
+      waitForPlaybackDrain: (context) => speechDrain.waitForDrain(context),
       screenAvailable: false,
       ...(adapters.expectedSteerBuild ? { expectedSteerBuild: adapters.expectedSteerBuild } : {}),
       ...(adapters.confirmation ? { confirmation: adapters.confirmation } : {}),
@@ -1005,6 +1059,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     playbackActive = false;
     acceptOutbound = false;
     activeGen = null;
+    speechDrain.close();
     if (closingGen !== null) {
       try {
         duplex?.stopPlayback?.(closingGen);
@@ -1267,6 +1322,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     playbackActive = false;
     acceptOutbound = false;
     activeGen = null;
+    speechDrain.close();
     const resolvedDetail = detail ?? lastFailureDetail;
     stopReason = resolvedDetail === null ? { code, reason } : { code, reason, detail: resolvedDetail };
     lastError = resolvedDetail === null ? { code, message: reason } : { code, message: reason, detail: resolvedDetail };
