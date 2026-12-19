@@ -16,17 +16,24 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { FRAME_BYTES, rms } from "../core/pcm.mjs";
+import { FRAME_BYTES, FRAME_MS, rms } from "../core/pcm.mjs";
 import { createBargeInGuard, normalizeNoiseGuardConfig } from "../core/noise-guard.mjs";
 import { safeCode, safeEnum, safeText, safeDetail } from "../core/log-safety.mjs";
 import { resolveTtsConfig } from "../../tts/engine-config.mjs";
 import { buildRealtimeStart } from "./codex-live-prompts.mjs";
+import { STATUS_TEXT } from "./live-status.mjs";
+import {
+  backoffDelayMs,
+  buildRecoveryStatusContext,
+  createPendingSpeechBuffer,
+  normalizeReconnectConfig,
+} from "./reconnect-policy.mjs";
 import { createSpeechDrainQueue, normalizeSpeechDrainConfig } from "./speech-drain.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VOICE_ROOT = resolve(HERE, "../..");
 
-export const CALL_STATES = Object.freeze(["ADMIT", "LIVE_STARTING", "LIVE", "SWITCHING", "LOCAL", "CLOSED"]);
+export const CALL_STATES = Object.freeze(["ADMIT", "LIVE_STARTING", "LIVE", "RECONNECTING", "SWITCHING", "LOCAL", "CLOSED"]);
 export const CALL_CODES = Object.freeze([
   "CALL_BAD_CONFIG",
   "CALL_STATE",
@@ -40,6 +47,11 @@ export const CALL_CODES = Object.freeze([
   "LIVE_UNSAFE",
   "PRIVACY_GATE_VIOLATION",
   "DAVE_DECRYPT_BLOCKED",
+  "RECONNECTING",
+  "RECONNECT_EXHAUSTED",
+  "DISCORD_DISCONNECTED",
+  "DAVE_RECONNECT_NOT_READY",
+  "VAD_FALLBACK_HPF",
   "GPU_BUSY_GAME_ACTIVE",
   "WMI_QUERY_FAILED",
 ]);
@@ -48,16 +60,20 @@ export const FALLBACK_TRIGGER_CODES = Object.freeze(["LIVE_SIN_QUOTA", "LIVE_UNA
 /** Privacy, DAVE, and backing-thread safety faults end the call; they never fall back. */
 export const TERMINAL_FAULT_CODES = Object.freeze(["LIVE_UNSAFE", "PRIVACY_GATE_VIOLATION", "DAVE_DECRYPT_BLOCKED"]);
 export const BARGE_IN_RMS = 0.04;
+export const BACKCHANNEL_PATTERN = /^(?:응|어|음|예|네|그래|아|오|흠|알았어|알겠어)[.!?\s]*$/u;
 /** Terminal call-side delegation records kept for duplicate suppression; tombstones live in the handoff. */
 const DELEGATED_TERMINAL_LIMIT = 128;
 const DEFAULT_CLOSE_TIMEOUT_MS = 8_000;
 export const DEFAULT_READY_TIMEOUT_MS = 45_000;
+const PAUSE_CONFIRM_TIMEOUT_MS = 400;
+const AGENT_INSTRUCTIONS_TIMEOUT_MS = 1_500;
 const LOCAL_USAGE_UNKNOWN = null;
 
 const ALLOWED_TRANSITIONS = Object.freeze({
   ADMIT: Object.freeze(["LIVE_STARTING", "CLOSED"]),
   LIVE_STARTING: Object.freeze(["LIVE", "SWITCHING", "CLOSED"]),
-  LIVE: Object.freeze(["SWITCHING", "CLOSED"]),
+  LIVE: Object.freeze(["RECONNECTING", "SWITCHING", "CLOSED"]),
+  RECONNECTING: Object.freeze(["LIVE", "SWITCHING", "CLOSED"]),
   SWITCHING: Object.freeze(["LOCAL", "CLOSED"]),
   LOCAL: Object.freeze(["CLOSED"]),
   CLOSED: Object.freeze([]),
@@ -119,6 +135,104 @@ function withTimeout(promise, timeoutMs, message) {
   });
 }
 
+function sleepWithClock(clock, ms, signal = null) {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    let timer = null;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clock.clearTimeout(timer);
+      timer = null;
+      resolvePromise(false);
+    };
+    const onDone = () => {
+      if (settled) return;
+      settled = true;
+      timer = null;
+      signal?.removeEventListener?.("abort", onAbort);
+      resolvePromise(true);
+    };
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    timer = clock.setTimeout(onDone, ms);
+    timer?.unref?.();
+  });
+}
+
+function withClockTimeout(clock, promise, timeoutMs, message, signal = null) {
+  if (signal?.aborted) return Promise.reject(new CallError("CALL_CLOSED", "aborted"));
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const cleanup = () => {
+      if (timer !== null) clock.clearTimeout(timer);
+      timer = null;
+      signal?.removeEventListener?.("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(new CallError("CALL_CLOSED", "aborted"));
+    };
+    let timer = clock.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(new CallError("CALL_TIMEOUT", message));
+    }, timeoutMs);
+    timer?.unref?.();
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolvePromise(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(error);
+      },
+    );
+  });
+}
+
+function inferSpeakableDisposition(text) {
+  const value = String(text ?? "").trim();
+  if (value === STATUS_TEXT.completed || value.startsWith(`${STATUS_TEXT.completed} `)) return "completed";
+  if (value === STATUS_TEXT.failed) return "failed";
+  if (value === STATUS_TEXT.outcome_unknown) return "outcome_unknown";
+  if (value === STATUS_TEXT.progress) return "progress";
+  if (value === STATUS_TEXT.body_wait) return "body_wait";
+  if (value === STATUS_TEXT.running) return "running";
+  if (value === STATUS_TEXT.accepted) return "accepted";
+  if (value === STATUS_TEXT.queued) return "queued";
+  if (value === STATUS_TEXT.held) return "held";
+  if (value === STATUS_TEXT.body_busy) return "body_busy";
+  if (value === STATUS_TEXT.body_paused) return "body_paused";
+  if (value === STATUS_TEXT.input_refused) return "input_refused";
+  if (value === STATUS_TEXT.ask_again) return "ask_again";
+  if (value === STATUS_TEXT.cancelled) return "cancelled";
+  if (value === STATUS_TEXT.session_busy) return "session_busy";
+  if (value === STATUS_TEXT.held_draft) return "held_draft";
+  if (value === STATUS_TEXT.turn_conflict) return "turn_conflict";
+  if (value === STATUS_TEXT.connect_failed) return "connect_failed";
+  return "completed";
+}
+
+function extractFrameText(event) {
+  const content = event?.content;
+  if (Array.isArray(content)) {
+    const first = content.find((entry) => typeof entry?.text === "string");
+    if (first) return first.text;
+  }
+  return typeof event?.text === "string" ? event.text : "";
+}
+
 function verifyRtcClosed(rtc, result) {
   if (rtc === null) return true;
   if (result?.closed === true || result?.code === "RTC_PEER_CLOSED") return true;
@@ -164,8 +278,17 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   });
   let noiseGuardConfig;
   let speechDrainConfig;
+  let reconnectConfig;
+  let tailPaddingMs = 0;
   try {
     noiseGuardConfig = normalizeNoiseGuardConfig(call.noiseGuard);
+    reconnectConfig = normalizeReconnectConfig(call.reconnect);
+    if (call.tailPaddingMs !== undefined) {
+      if (typeof call.tailPaddingMs !== "number" || !Number.isFinite(call.tailPaddingMs) || call.tailPaddingMs < 0) {
+        throw new TypeError("call.tailPaddingMs must be a non-negative finite number");
+      }
+      tailPaddingMs = call.tailPaddingMs;
+    }
     const mergedDrain = call.speechDrain === undefined || call.speechDrain === null || typeof call.speechDrain === "boolean"
       ? (timeouts.playbackDrainMs !== undefined || timeouts.playbackStartGraceMs !== undefined
         ? {
@@ -211,6 +334,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   const playTestTone = optionalFunction(adapters.playTestTone, "adapters.playTestTone");
   const postNotice = optionalFunction(adapters.postNotice, "adapters.postNotice");
   const speakNotice = optionalFunction(adapters.speakNotice, "adapters.speakNotice");
+  const resolveAgentInstructions = optionalFunction(adapters.resolveAgentInstructions, "adapters.resolveAgentInstructions");
   const localIo = adapters.localIo ?? null;
   if (localIo !== null && typeof localIo !== "object") throw new CallError("CALL_BAD_CONFIG", "adapters.localIo must be an object");
   // One clock for utterance timestamps and every handoff timer; tests inject a fake clock.
@@ -299,7 +423,10 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
 
   const events = new EventEmitter();
   const listeners = [];
+  const liveTransportListeners = [];
   const epoch = randomUUID();
+  const pendingSpeechBuffer = createPendingSpeechBuffer({ maxItems: 16 });
+  const delegationEpochs = new Map();
   const stats = {
     delegations: 0,
     deliveries: 0,
@@ -309,6 +436,10 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     completions: 0,
     statuses: {},
     bargeIns: 0,
+    bargeInPauses: 0,
+    bargeInResumes: 0,
+    bargeInConfirmedCuts: 0,
+    playbackFinishes: 0,
     resubmissions: 0,
     localModelLoads: 0,
     testTones: 0,
@@ -317,6 +448,10 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     backingSettlementReuses: 0,
     backingGuardRefusals: 0,
     backingGuardFailClosed: 0,
+    reconnects: 0,
+    reconnectAttempts: 0,
+    reconnectSuccesses: 0,
+    reconnectFlushes: 0,
   };
   const delegated = new Map();
   const submittedClientMessageIds = new Set();
@@ -343,6 +478,9 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   let playbackActive = false;
   let acceptOutbound = false;
   let bargeInInFlight = false;
+  let pauseActive = false;
+  let pausedGen = null;
+  let pauseConfirmTimer = null;
   let fallbackLatched = false;
   let fallbackPromise = null;
   let fallbackResult = null;
@@ -353,6 +491,13 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   /** Serial lane for the per-job backing proof; two sessions never confirm concurrently. */
   let guardLane = Promise.resolve();
   let unsafeSettlePromise = null;
+  let reconnectPromise = null;
+  let activeReconnect = null;
+  let postRecoveryFlushTimer = null;
+  let postRecoveryNoticeQueue = [];
+  let postRecoveryFlushPending = false;
+  let postRecoverySameSessionPending = false;
+  let lastRecoveryStatusContext = "";
 
   function on(emitter, event, handler) {
     if (typeof emitter?.on !== "function") return;
@@ -360,7 +505,18 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     listeners.push([emitter, event, handler]);
   }
 
+  function onLiveTransport(emitter, event, handler) {
+    if (typeof emitter?.on !== "function") return;
+    emitter.on(event, handler);
+    liveTransportListeners.push([emitter, event, handler]);
+  }
+
+  function detachLiveTransportListeners() {
+    for (const [emitter, event, handler] of liveTransportListeners.splice(0)) emitter.off?.(event, handler);
+  }
+
   function detachListeners() {
+    detachLiveTransportListeners();
     for (const [emitter, event, handler] of listeners.splice(0)) emitter.off?.(event, handler);
   }
 
@@ -401,7 +557,15 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         threadId: threadInfo?.threadId ?? null,
         realtimeSessionId: realtimeInfo?.realtimeSessionId ?? null,
       },
-      playback: { gen: playbackGen, active: playbackActive, activeGen },
+      playback: { gen: playbackGen, active: playbackActive, activeGen, paused: pauseActive, pausedGen },
+      reconnect: {
+        enabled: reconnectConfig.enabled,
+        active: reconnectPromise !== null,
+        attempts: activeReconnect?.attempts ?? 0,
+        pendingSpeech: pendingSpeechBuffer.size,
+        bufferStats: pendingSpeechBuffer.stats(),
+        lastStatusContext: lastRecoveryStatusContext,
+      },
       noiseGuard: bargeInGuard.snapshot(),
       speechDrain: speechDrain.snapshot(),
       queueDepth: liveQueue.queueDepth,
@@ -462,10 +626,63 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     });
   }
 
+  function clearPauseTimer() {
+    if (pauseConfirmTimer !== null) {
+      clock.clearTimeout(pauseConfirmTimer);
+      pauseConfirmTimer = null;
+    }
+  }
+
+  function clearPauseState() {
+    clearPauseTimer();
+    pauseActive = false;
+    pausedGen = null;
+  }
+
+  function cancelPostRecoveryFlush() {
+    if (postRecoveryFlushTimer !== null) {
+      clock.clearTimeout(postRecoveryFlushTimer);
+      postRecoveryFlushTimer = null;
+    }
+    postRecoveryFlushPending = false;
+    postRecoverySameSessionPending = false;
+    postRecoveryNoticeQueue = [];
+  }
+
+  function cancelReconnectSync(reason = "cancelled") {
+    cancelPostRecoveryFlush();
+    clearPauseState();
+    const ctx = activeReconnect;
+    if (ctx !== null && !ctx.abortController.signal.aborted) {
+      ctx.cancelReason = reason;
+      ctx.abortController.abort();
+    }
+  }
+
+  function emitReadOnlyNotice(notice) {
+    events.emit("notice", notice);
+    if (speakNotice !== undefined) {
+      void Promise.resolve(speakNotice(notice)).catch((error) => {
+        events.emit("notice-error", { code: codeOf(error), message: messageOf(error) });
+      });
+    }
+  }
+
   function attachDuplex(instance) {
     on(instance, "fault", (fault) => {
+      cancelReconnectSync(typeof fault?.reason === "string" ? fault.reason : "duplex_fault");
       void handleDuplexFault(fault).catch((error) => {
         events.emit("fault-handler-error", { code: codeOf(error), message: messageOf(error) });
+      });
+    });
+    on(instance, "reconnecting", (payload) => {
+      if (!reconnectConfig.enabled || closing || fallbackLatched) return;
+      if (state !== "LIVE" && state !== "RECONNECTING") return;
+      void triggerReconnect({
+        source: "duplex",
+        code: "DISCORD_DISCONNECTED",
+        reason: typeof payload?.reason === "string" ? payload.reason : "duplex_reconnecting",
+        needsDiscord: true,
       });
     });
     on(instance, "frames", (frames) => handleOwnerFrames(frames));
@@ -475,6 +692,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         return;
       }
       const resolvedGen = activeGen ?? drainedGen ?? null;
+      clearPauseState();
       playbackActive = false;
       activeGen = null;
       bargeInGuard.notePlaybackEnded(clock.now());
@@ -494,23 +712,47 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   }
 
   function attachAppServer(instance) {
-    on(instance, "realtime-stage", (payload) => recordRealtimeStage(payload, "event"));
-    on(instance, "backing-turn-started", (payload) => events.emit("backing-turn-started", payload));
-    on(instance, "backing-turn-completed", (payload) => events.emit("backing-turn-completed", payload));
-    on(instance, "realtime-error", (payload) => {
+    onLiveTransport(instance, "realtime-stage", (payload) => {
+      if (instance !== appServer) return;
+      recordRealtimeStage(payload, "event");
+    });
+    onLiveTransport(instance, "backing-turn-started", (payload) => {
+      if (instance !== appServer) return;
+      events.emit("backing-turn-started", payload);
+    });
+    onLiveTransport(instance, "backing-turn-completed", (payload) => {
+      if (instance !== appServer) return;
+      events.emit("backing-turn-completed", payload);
+    });
+    onLiveTransport(instance, "realtime-error", (payload) => {
+      if (instance !== appServer) return;
       void handleLiveError(payload?.error ?? payload).catch((error) => {
         void closeObserved({ code: codeOf(error), reason: messageOf(error), terminal: true });
       });
     });
-    on(instance, "realtime-closed", (payload) => {
-      if (state !== "LIVE" || closing) return;
-      triggerFallback({ code: "LIVE_UNAVAILABLE", message: `realtime closed: ${String(payload?.reason ?? "")}` });
+    onLiveTransport(instance, "realtime-closed", (payload) => {
+      if (instance !== appServer || closing || fallbackLatched) return;
+      const reason = `realtime closed: ${String(payload?.reason ?? "")}`;
+      if (state === "RECONNECTING") {
+        void triggerReconnect({ source: "appServer", code: "LIVE_UNAVAILABLE", reason, needsDiscord: false });
+        return;
+      }
+      if (state !== "LIVE") return;
+      if (reconnectConfig.enabled) {
+        void triggerReconnect({ source: "appServer", code: "LIVE_UNAVAILABLE", reason, needsDiscord: false });
+        return;
+      }
+      triggerFallback({ code: "LIVE_UNAVAILABLE", message: reason });
     });
-    on(instance, "unsafe", (error) => {
-      if (state !== "LIVE" && state !== "LIVE_STARTING") return;
+    onLiveTransport(instance, "unsafe", (error) => {
+      if (instance !== appServer) return;
+      if (state !== "LIVE" && state !== "LIVE_STARTING" && state !== "RECONNECTING") return;
       const code = codeOf(error);
       // A broker fault may arrive as a LiveError or a plain `{code, message}` payload.
       const reason = typeof error?.message === "string" && error.message !== "" ? error.message : messageOf(error);
+      // 0ms sync gate cutoff: cancel recovery timers and reject pending speech before async teardown.
+      cancelReconnectSync(reason);
+      pendingSpeechBuffer.rejectAll(new CallError(code, reason));
       // Stop new writes first, settle the handoff (guard_wait -> guard_refused, rest -> closed),
       // and only then let closeInternal run handoff.close().
       void settleHandoffUnsafe(code, reason)
@@ -519,38 +761,119 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
           void closeObserved({ code: codeOf(failure), reason: messageOf(failure), terminal: true });
         });
     });
-    on(instance, "exit", (payload) => {
+    onLiveTransport(instance, "exit", (payload) => {
       // During LIVE_STARTING the pending startRealtime promise carries the typed failure; an
       // exit event there must not race a generic 429 into a local fallback.
-      if (state !== "LIVE" || closing) return;
-      triggerFallback({ code: "LIVE_UNAVAILABLE", message: messageOf(payload?.error ?? "codex app-server exited") });
+      if (instance !== appServer || closing || fallbackLatched) return;
+      const reason = messageOf(payload?.error ?? "codex app-server exited");
+      if (state === "RECONNECTING") {
+        void triggerReconnect({ source: "appServer", code: "LIVE_UNAVAILABLE", reason, needsDiscord: false });
+        return;
+      }
+      if (state !== "LIVE") return;
+      if (reconnectConfig.enabled) {
+        void triggerReconnect({ source: "appServer", code: "LIVE_UNAVAILABLE", reason, needsDiscord: false });
+        return;
+      }
+      triggerFallback({ code: "LIVE_UNAVAILABLE", message: reason });
     });
   }
 
   function attachRtc(instance) {
-    on(instance, "event", (event) => handleRtcEvent(event));
-    on(instance, "frame", (frame) => handleRtcFrame(frame));
-    on(instance, "state", (state) => {
-      // The sidecar's actual connection transition, never setAnswer returning.
-      if (state === "connected") reportPeerStage?.();
+    onLiveTransport(instance, "event", (event) => {
+      if (instance !== rtc) return;
+      handleRtcEvent(event);
     });
-    on(instance, "channel", (payload) => {
+    onLiveTransport(instance, "frame", (frame) => {
+      if (instance !== rtc) return;
+      handleRtcFrame(frame);
+    });
+    onLiveTransport(instance, "state", (rtcState) => {
+      if (instance !== rtc) return;
+      // The sidecar's actual connection transition, never setAnswer returning.
+      if (rtcState === "connected") reportPeerStage?.();
+    });
+    onLiveTransport(instance, "channel", (payload) => {
+      if (instance !== rtc) return;
       if (payload?.state === "open") reportChannelStage?.();
     });
-    on(instance, "closed", () => {
+    onLiveTransport(instance, "closed", () => {
       // Startup failures are typed by the pending rtc/start promises; only a lost LIVE lane
-      // is a fallback trigger here.
-      if (state !== "LIVE" || closing) return;
-      triggerFallback({ code: "LIVE_UNAVAILABLE", message: "rtc peer closed unexpectedly" });
+      // is a reconnect/fallback trigger here.
+      if (instance !== rtc || closing || fallbackLatched) return;
+      const reason = "rtc peer closed unexpectedly";
+      if (state === "RECONNECTING") {
+        void triggerReconnect({ source: "rtc", code: "LIVE_UNAVAILABLE", reason, needsDiscord: false });
+        return;
+      }
+      if (state !== "LIVE") return;
+      if (reconnectConfig.enabled) {
+        void triggerReconnect({ source: "rtc", code: "LIVE_UNAVAILABLE", reason, needsDiscord: false });
+        return;
+      }
+      triggerFallback({ code: "LIVE_UNAVAILABLE", message: reason });
     });
   }
 
   async function handleDuplexFault(fault) {
     if (state === "CLOSED" || closing) return snapshot();
-    return closeInternal({
-      code: typeof fault?.code === "string" ? fault.code : "PRIVACY_GATE_VIOLATION",
-      reason: typeof fault?.reason === "string" ? fault.reason : "duplex fault",
-      terminal: true,
+    const code = typeof fault?.code === "string" ? fault.code : "PRIVACY_GATE_VIOLATION";
+    const reason = typeof fault?.reason === "string" ? fault.reason : "duplex fault";
+    cancelReconnectSync(reason);
+    pendingSpeechBuffer.rejectAll(new CallError(code, reason));
+    return closeInternal({ code, reason, terminal: true });
+  }
+
+  function startPauseFirst(gen) {
+    if (pauseActive || !playbackActive || gen === null || state !== "LIVE" || closing) return;
+    if (typeof duplex?.pausePlayback === "function") {
+      let pausedOk = false;
+      try {
+        pausedOk = duplex.pausePlayback(gen) === true;
+      } catch (error) { // no-excuse-ok: catch - pause failure must not crash call.
+        events.emit("barge-in-error", { code: codeOf(error), message: messageOf(error) });
+        return;
+      }
+      if (!pausedOk) return;
+    }
+    pauseActive = true;
+    pausedGen = gen;
+    stats.bargeInPauses += 1;
+    events.emit("barge-in-paused", { gen });
+    clearPauseTimer();
+    pauseConfirmTimer = clock.setTimeout(() => {
+      pauseConfirmTimer = null;
+      if (!pauseActive || pausedGen !== gen || state !== "LIVE" || closing) return;
+      commitPausedBargeIn(gen, "timeout");
+    }, PAUSE_CONFIRM_TIMEOUT_MS);
+    pauseConfirmTimer?.unref?.();
+  }
+
+  function resumePausedPlayback(reason) {
+    if (!pauseActive || pausedGen === null) return;
+    const gen = pausedGen;
+    clearPauseTimer();
+    pauseActive = false;
+    pausedGen = null;
+    let resumed = false;
+    if (typeof duplex?.resumePlayback === "function") {
+      try {
+        resumed = duplex.resumePlayback(gen) === true;
+      } catch (error) { // no-excuse-ok: catch - resume failure must not crash call.
+        events.emit("barge-in-error", { code: codeOf(error), message: messageOf(error) });
+      }
+    }
+    stats.bargeInResumes += 1;
+    events.emit("barge-in-resumed", { gen, reason, resumed });
+  }
+
+  function commitPausedBargeIn(gen, reason) {
+    clearPauseTimer();
+    pauseActive = false;
+    pausedGen = null;
+    stats.bargeInConfirmedCuts += 1;
+    void bargeIn({ gen, reason }).catch((error) => {
+      events.emit("barge-in-error", { code: codeOf(error), message: messageOf(error) });
     });
   }
 
@@ -559,16 +882,23 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     // The owner's Discord audio is the Realtime model's only input; forward every frame in the
     // batch even after the first one starts the cut. One cut and one audit call per batch.
     let cutStarted = false;
-    const nowMs = clock.now();
+    const baseNowMs = clock.now();
+    let frameIndex = 0;
     for (const frame of Array.isArray(frames) ? frames : [frames]) {
       if (!(frame?.pcm instanceof Uint8Array) || frame.pcm.byteLength !== FRAME_BYTES) continue;
+      const nowMs = baseNowMs + frameIndex * FRAME_MS;
+      frameIndex += 1;
       const playing = playbackActive && activeGen !== null;
       let outboundPcm = frame.pcm;
       let shouldCut = false;
+      let shouldPause = false;
+      let shouldResume = false;
       if (noiseGuardConfig.enabled) {
         const decision = bargeInGuard.processFrame(frame.pcm, { nowMs, playbackActive: playing && !cutStarted });
         outboundPcm = decision.pcm;
         shouldCut = decision.shouldBargeIn;
+        shouldPause = decision.shouldPause === true;
+        shouldResume = decision.shouldResume === true;
       } else {
         shouldCut = playing && rms(frame) > BARGE_IN_RMS;
       }
@@ -578,8 +908,14 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         events.emit("audio-send-error", { code: codeOf(error), message: messageOf(error) });
         continue;
       }
-      if (!cutStarted && playing && shouldCut) {
+      if (playing && shouldPause && !pauseActive) {
+        startPauseFirst(activeGen);
+      } else if (playing && shouldResume && pauseActive) {
+        resumePausedPlayback("silence");
+      } else if (!cutStarted && playing && shouldCut) {
         cutStarted = true;
+        clearPauseState();
+        stats.bargeInConfirmedCuts += 1;
         void bargeIn({ gen: activeGen }).catch((error) => {
           events.emit("barge-in-error", { code: codeOf(error), message: messageOf(error) });
         });
@@ -597,11 +933,14 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       events.emit("playback-error", { code: codeOf(error), message: messageOf(error) });
       return;
     }
-    if (wrote > 0 && (!playbackActive || activeGen !== playbackGen)) {
-      playbackActive = true;
-      activeGen = playbackGen;
-      speechDrain.notePlaybackStarted(playbackGen);
-      events.emit("playback-started", { gen: playbackGen });
+    if (wrote > 0) {
+      bargeInGuard.noteOutboundFrame(frame.pcm, clock.now());
+      if (!playbackActive || activeGen !== playbackGen) {
+        playbackActive = true;
+        activeGen = playbackGen;
+        speechDrain.notePlaybackStarted(playbackGen);
+        events.emit("playback-started", { gen: playbackGen });
+      }
     }
   }
 
@@ -612,18 +951,38 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         void handleDelegation(event);
         break;
       case "turn.created":
+        clearPauseState();
         responseGen += 1;
         playbackGen = Math.max(playbackGen + 1, responseGen);
         acceptOutbound = true;
         events.emit("turn", { gen: playbackGen });
         break;
-      case "turn.done":
+      case "turn.done": {
         acceptOutbound = false;
+        const finishingGen = activeGen ?? (playbackActive ? playbackGen : null);
+        if (finishingGen !== null && typeof duplex?.finishPlayback === "function") {
+          try {
+            if (duplex.finishPlayback(finishingGen) === true) stats.playbackFinishes += 1;
+          } catch (error) { // no-excuse-ok: catch - finishPlayback failure must not crash call.
+            events.emit("playback-error", { code: codeOf(error), message: messageOf(error) });
+          }
+        }
         break;
-      case "input_transcript.added":
-        handoff?.noteOwnerUtterance?.({ text: String(event.text ?? ""), callEpoch: liveEpoch, at: clock.now() });
-        events.emit("owner-transcript", { text: String(event.text ?? "") });
+      }
+      case "input_transcript.added": {
+        const text = String(event.text ?? "");
+        handoff?.noteOwnerUtterance?.({ text, callEpoch: liveEpoch, at: clock.now() });
+        events.emit("owner-transcript", { text });
+        if (pauseActive && pausedGen !== null) {
+          const trimmed = text.trim();
+          if (BACKCHANNEL_PATTERN.test(trimmed)) {
+            resumePausedPlayback("backchannel");
+          } else if (trimmed !== "") {
+            commitPausedBargeIn(pausedGen, "transcript");
+          }
+        }
         break;
+      }
       case "output_transcript.added":
         events.emit("output-transcript", { text: String(event.text ?? "") });
         break;
@@ -702,7 +1061,17 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   }
 
   /** The handoff's per-job body-write hook; it must never call closeInternal itself. */
-  function beforeBodyWrite() {
+  async function beforeBodyWrite(input = {}) {
+    // 3-way write safety (2): a submitted/uncertain job must reconcile via readOutcome only.
+    const rec = input?.record;
+    if (rec?.writeAdmitted === true || (typeof rec?.clientMessageId === "string" && rec.clientMessageId !== "")) {
+      throw new CallError("CALL_STATE", "submitted/uncertain job must not re-enter beforeBodyWrite", { state });
+    }
+    // 3-way write safety (3): confirmed-unsubmitted queued jobs await active reconnect without
+    // tripping CALL_STATE -> onGuardRefused -> closeInternal, then fail closed if non-LIVE.
+    while (state === "RECONNECTING" && reconnectPromise !== null && !closing) {
+      await reconnectPromise;
+    }
     if (state !== "LIVE" || closing) {
       throw new CallError("CALL_STATE", "the call is not LIVE for a body write", { state });
     }
@@ -790,6 +1159,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     // beforeBodyWrite hook, immediately before the only body write.
     const record = { key, disposition: "settling", clientMessageId: null, promise: null, terminal: false };
     delegated.set(key, record);
+    delegationEpochs.set(created.delegationItemId, liveEpoch);
     stats.delegations += 1;
     record.promise = (async () => handoff.delegationCreated(created, { callEpoch: liveEpoch, bodySession: config.bodySession }))()
       .then((result) => {
@@ -840,6 +1210,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       return { cut: false, reason: "stale_generation", expected: target, received: gen };
     }
     bargeInInFlight = true;
+    clearPauseState();
     playbackActive = false;
     acceptOutbound = false;
     activeGen = null;
@@ -878,14 +1249,47 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     return factory({
       connectBody,
       appendSpeakable: (event) => {
-        // The speech sink may still hold a queued status after a close or a state change; only a
-        // live, non-closing lane may append, and the refusal is the sink's typed error.
-        if (rtc === null || state !== "LIVE" || closing) {
+        if (closing || state === "CLOSED" || state === "SWITCHING" || state === "LOCAL") {
           throw new CallError("CALL_STATE", "appendSpeakable requires an open LIVE lane", { state });
+        }
+        const delegationItemId = typeof event?.delegation_item_id === "string" && event.delegation_item_id !== ""
+          ? event.delegation_item_id
+          : "unknown";
+        const text = extractFrameText(event);
+        const disposition = inferSpeakableDisposition(text);
+        const originEpoch = delegationEpochs.get(delegationItemId) ?? liveEpoch;
+        if (state === "RECONNECTING" || (postRecoverySameSessionPending && originEpoch === liveEpoch)) {
+          return pendingSpeechBuffer.enqueue({
+            delegationItemId,
+            disposition,
+            text,
+            frame: { ...event, _originEpoch: originEpoch },
+          });
+        }
+        if (rtc === null || state !== "LIVE") {
+          throw new CallError("CALL_STATE", "appendSpeakable requires an open LIVE lane", { state });
+        }
+        // Post-respawn items from a previous Realtime session (epoch - 1) cannot target the new
+        // session's delegation_item_id; emit them as read-only notices instead of re-delegating.
+        if (originEpoch < liveEpoch) {
+          const notice = {
+            kind: "recovery_status",
+            delegationItemId,
+            disposition,
+            text,
+            callEpoch: originEpoch,
+            readOnly: true,
+          };
+          if (postRecoveryFlushPending) {
+            postRecoveryNoticeQueue.push(notice);
+          } else {
+            emitReadOnlyNotice(notice);
+          }
+          return Promise.resolve({ delivered: true, readOnlyNotice: true });
         }
         return rtc.sendEvent(event);
       },
-      beforeBodyWrite: () => beforeBodyWrite(),
+      beforeBodyWrite: (input) => beforeBodyWrite(input),
       onGuardRefused: ({ error }) => {
         // The handoff already settled the current record guard_refused; this only closes the
         // call and leaves the queued jobs to handoff.close().
@@ -933,6 +1337,364 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     return closeInternal({ code, reason: message, terminal: true, ...(detail === null ? {} : { detail }) });
   }
 
+  async function openRealtimeTransport({ token, agentInstructions, recoveryStatusContext = "" }) {
+    const nextAppServer = await createAppServer();
+    appServer = nextAppServer;
+    attachAppServer(nextAppServer);
+    await nextAppServer.start();
+    threadInfo = await nextAppServer.startThread(config.codexAgentModel ? { model: config.codexAgentModel } : {});
+    const nextRtc = await createRtcClient();
+    rtc = nextRtc;
+    attachRtc(nextRtc);
+    if (nextRtc?.ready !== undefined) {
+      await withTimeout(Promise.resolve(nextRtc.ready), timing.readyMs, "rtc sidecar did not become ready");
+    }
+    const offer = await nextRtc.createOffer({ timeoutMs: timing.readyMs });
+    const startInfo = buildRealtimeStart({
+      voice: config.voice,
+      model: config.codexAgentModel,
+      agentInstructions,
+    });
+    const realtimeStartInstructions = recoveryStatusContext !== ""
+      ? `${startInfo.realtimeStartInstructions}\n\n${recoveryStatusContext}`
+      : startInfo.realtimeStartInstructions;
+    return nextAppServer.startRealtime({
+      sdp: offer.sdp,
+      voice: startInfo.voice,
+      model: startInfo.model,
+      prompt: startInfo.prompt,
+      realtimeStartInstructions,
+      initialItems: startInfo.initialItems,
+      onStage: (payload) => recordRealtimeStage(payload, "onStage"),
+      mediaReady: async (answerSdp, reportStage) => {
+        const isCurrent = () => token === liveToken && (state === "LIVE_STARTING" || state === "RECONNECTING");
+        if (!isCurrent()) return false;
+        // Peer is reported only from the sidecar's actual `connected` transition (or the
+        // waitForConnected confirmation below), never from setAnswer returning.
+        reportPeerStage = () => {
+          if (isCurrent()) reportStage?.("peer-connected");
+        };
+        reportChannelStage = () => {
+          if (isCurrent()) reportStage?.("data-channel-open");
+        };
+        let statsPoller = null;
+        try {
+          await nextRtc.setAnswer({ sdp: answerSdp, type: "answer" });
+          // Standalone WebRTC control run: a bare waitForConnected leaves the sidecar at
+          // peer_connected with oai-events closed (0/8 runs, 12-34s timeouts), while a
+          // 400ms stats() heartbeat during the wait opens it in ~1s (6/6 runs). Keep the
+          // heartbeat strictly scoped to this wait and never let it fail the call.
+          if (typeof nextRtc?.stats === "function" && typeof setInterval === "function") {
+            statsPoller = setInterval(() => {
+              try {
+                const pending = nextRtc.stats({ timeoutMs: 2000 });
+                if (typeof pending?.catch === "function") pending.catch(() => {});
+              } catch {
+                // Heartbeat is best-effort; the gate deadline still governs the wait.
+              }
+            }, 400);
+            if (typeof statsPoller?.unref === "function") statsPoller.unref();
+          }
+          const connected = await nextRtc.waitForConnected({ timeoutMs: timing.readyMs });
+          if (connected?.state === "connected" && connected?.channel === "open") {
+            // Fallback for a client that did not emit its state/channel events.
+            reportPeerStage();
+            reportChannelStage();
+            return true;
+          }
+          return false;
+        } finally {
+          if (statsPoller) {
+            clearInterval(statsPoller);
+            statsPoller = null;
+          }
+          reportPeerStage = null;
+          reportChannelStage = null;
+        }
+      },
+    });
+  }
+
+  async function closeOldLiveTransport() {
+    detachLiveTransportListeners();
+    const oldRtc = rtc;
+    const oldApp = appServer;
+    rtc = null;
+    appServer = null;
+    threadInfo = null;
+    realtimeInfo = null;
+    if (oldRtc !== null) {
+      try {
+        await withTimeout(Promise.resolve().then(() => oldRtc.close?.()), timing.closeMs, "rtcClient.close() did not settle");
+      } catch (error) { // no-excuse-ok: catch - teardown continues; old close never proves new safety.
+        events.emit("teardown-error", { target: "rtc", code: codeOf(error), message: messageOf(error) });
+      }
+    }
+    if (oldApp !== null) {
+      try {
+        await withTimeout(Promise.resolve().then(() => oldApp.close?.()), timing.closeMs, "appServer.close() did not settle");
+      } catch (error) { // no-excuse-ok: catch - teardown continues; old close never proves new safety.
+        events.emit("teardown-error", { target: "appServer", code: codeOf(error), message: messageOf(error) });
+      }
+    }
+    // 3-way write safety (1): teardown only; never proves new-transport safety.
+    backingSettlementTurnId = null;
+  }
+
+  function schedulePostRecoveryFlush({ sameSession, seededCount = 0 }) {
+    cancelPostRecoveryFlush();
+    const delayMs = reconnectConfig.postRecoveryFlushDelayMs;
+    postRecoveryFlushPending = true;
+    postRecoverySameSessionPending = Boolean(sameSession);
+    const runFlush = async () => {
+      postRecoveryFlushTimer = null;
+      postRecoveryFlushPending = false;
+      postRecoverySameSessionPending = false;
+      if (state !== "LIVE" || closing) {
+        postRecoveryNoticeQueue = [];
+        return;
+      }
+      if (sameSession) {
+        let flushedCount = 0;
+        try {
+          const flushed = await pendingSpeechBuffer.flush(async (item) => {
+            if (state !== "LIVE" || closing || rtc === null) {
+              throw new CallError("CALL_STATE", "lane closed during post-recovery flush", { state });
+            }
+            await speechDrain.waitForDrain({ expectPlayback: flushedCount > 0 });
+            if (state !== "LIVE" || closing || rtc === null) {
+              throw new CallError("CALL_STATE", "lane closed during post-recovery flush", { state });
+            }
+            const rawFrame = item.frame ?? {};
+            const { _originEpoch: _ignored, ...wireFrame } = rawFrame;
+            await rtc.sendEvent(wireFrame);
+            flushedCount += 1;
+          });
+          stats.reconnectFlushes += 1;
+          events.emit("recovery-flushed", { mode: "same_session", count: flushed.length });
+        } catch (error) { // no-excuse-ok: catch - flush abort on close/drop is non-fatal.
+          events.emit("recovery-flush-error", { code: codeOf(error), message: messageOf(error) });
+        }
+        return;
+      }
+      const notices = postRecoveryNoticeQueue.splice(0);
+      for (const notice of notices) {
+        if (state !== "LIVE" || closing) break;
+        emitReadOnlyNotice(notice);
+      }
+      stats.reconnectFlushes += 1;
+      events.emit("recovery-flushed", { mode: "respawn", seededCount, noticeCount: notices.length });
+    };
+    if (delayMs <= 0) {
+      void runFlush();
+      return;
+    }
+    postRecoveryFlushTimer = clock.setTimeout(() => { void runFlush(); }, delayMs);
+    postRecoveryFlushTimer?.unref?.();
+  }
+
+  async function resolveFreshInstructions(signal) {
+    if (resolveAgentInstructions === undefined) return config.agentInstructions;
+    try {
+      const fresh = await withClockTimeout(
+        clock,
+        Promise.resolve().then(() => resolveAgentInstructions()),
+        AGENT_INSTRUCTIONS_TIMEOUT_MS,
+        "resolveAgentInstructions timed out",
+        signal,
+      );
+      if (typeof fresh === "string" && fresh.trim() !== "") return fresh;
+    } catch {
+      /* fail-open: keep configured agentInstructions if resolver fails or exceeds 1500ms */ // no-excuse-ok: catch
+    }
+    return config.agentInstructions;
+  }
+
+  function isReconnectCancelled(ctx) {
+    return closing || state !== "RECONNECTING" || fallbackLatched || ctx.abortController.signal.aborted;
+  }
+
+  async function runReconnect(ctx) {
+    const signal = ctx.abortController.signal;
+    if (ctx.needsDiscord) {
+      if (typeof duplex?.waitForRecovery === "function") {
+        const remainingMs = Math.max(0, reconnectConfig.maxTotalMs - (clock.now() - ctx.startedAt));
+        const outcome = await duplex.waitForRecovery({ signal, timeoutMs: remainingMs });
+        if (isReconnectCancelled(ctx)) return snapshot();
+        if (duplex?.fault) {
+          return handleDuplexFault(duplex.fault);
+        }
+        if (outcome?.ok !== true) {
+          pendingSpeechBuffer.rejectAll(new CallError("RECONNECT_EXHAUSTED", "Discord voice recovery exhausted"));
+          return closeInternal({ code: "RECONNECT_EXHAUSTED", reason: "Discord voice recovery exhausted", terminal: true });
+        }
+      }
+      if (isReconnectCancelled(ctx)) return snapshot();
+      if (typeof duplex?.checkGates === "function" && duplex.checkGates(false) !== null) {
+        return handleDuplexFault(duplex.fault ?? { code: "DAVE_RECONNECT_NOT_READY", reason: "duplex gate failed after recovery" });
+      }
+    }
+
+    const liveTransportAlive = !ctx.needsLiveRespawn
+      && appServer !== null && appServer.closed !== true
+      && rtc !== null && rtc.closed !== true;
+    if (liveTransportAlive) {
+      if (isReconnectCancelled(ctx)) return snapshot();
+      if (typeof duplex?.checkGates === "function" && duplex.checkGates(false) !== null) {
+        return handleDuplexFault(duplex.fault ?? { code: "DAVE_RECONNECT_NOT_READY", reason: "duplex gate failed before LIVE" });
+      }
+      stats.reconnectSuccesses += 1;
+      transition("LIVE", { mode: "same_session", epoch: liveEpoch });
+      events.emit("reconnected", { mode: "same_session", attempts: ctx.attempts, epoch: liveEpoch });
+      schedulePostRecoveryFlush({ sameSession: true });
+      return snapshot();
+    }
+
+    await closeOldLiveTransport();
+    if (isReconnectCancelled(ctx)) return snapshot();
+
+    for (let attempt = 0; attempt < reconnectConfig.maxAttempts; attempt += 1) {
+      if (isReconnectCancelled(ctx)) return snapshot();
+      const elapsed = clock.now() - ctx.startedAt;
+      if (elapsed >= reconnectConfig.maxTotalMs) break;
+      const delayMs = backoffDelayMs(attempt, reconnectConfig);
+      if (delayMs > 0) {
+        const remaining = reconnectConfig.maxTotalMs - elapsed;
+        if (remaining <= 0) break;
+        const ok = await sleepWithClock(clock, Math.min(delayMs, remaining), signal);
+        if (!ok || isReconnectCancelled(ctx)) return snapshot();
+      }
+      if (typeof duplex?.checkGates === "function" && duplex.checkGates(false) !== null) {
+        return handleDuplexFault(duplex.fault ?? { code: "DAVE_RECONNECT_NOT_READY", reason: "duplex gate failed during reconnect" });
+      }
+      ctx.attempts += 1;
+      stats.reconnectAttempts += 1;
+      const freshInstructions = await resolveFreshInstructions(signal);
+      if (isReconnectCancelled(ctx)) return snapshot();
+      const preStartItems = pendingSpeechBuffer.snapshot();
+      const recoveryStatusContext = buildRecoveryStatusContext(preStartItems, 500);
+      liveEpoch += 1;
+      liveToken += 1;
+      const token = liveToken;
+      try {
+        const opened = await openRealtimeTransport({
+          token,
+          agentInstructions: freshInstructions,
+          recoveryStatusContext,
+        });
+        if (isReconnectCancelled(ctx) || token !== liveToken) {
+          await closeOldLiveTransport();
+          return snapshot();
+        }
+        if (typeof duplex?.checkGates === "function" && duplex.checkGates(false) !== null) {
+          await closeOldLiveTransport();
+          return handleDuplexFault(duplex.fault ?? { code: "DAVE_RECONNECT_NOT_READY", reason: "duplex gate failed before LIVE" });
+        }
+        realtimeInfo = opened;
+        lastRecoveryStatusContext = recoveryStatusContext;
+        const preStartKeys = new Set(preStartItems.map((item) => `${item.delegationItemId}\u0000${item.text}`));
+        const drained = pendingSpeechBuffer.markSeeded();
+        const postStartItems = drained.filter((item) => !preStartKeys.has(`${item.delegationItemId}\u0000${item.text}`));
+        for (const item of postStartItems) {
+          postRecoveryNoticeQueue.push({
+            kind: "recovery_status",
+            delegationItemId: item.delegationItemId,
+            disposition: item.disposition,
+            text: item.text,
+            callEpoch: item.frame?._originEpoch ?? (liveEpoch - 1),
+            readOnly: true,
+          });
+        }
+        stats.reconnectSuccesses += 1;
+        transition("LIVE", { mode: "respawn", epoch: liveEpoch, threadId: opened?.threadId ?? threadInfo?.threadId ?? null });
+        events.emit("reconnected", { mode: "respawn", attempts: ctx.attempts, epoch: liveEpoch });
+        schedulePostRecoveryFlush({ sameSession: false, seededCount: preStartItems.length });
+        return snapshot();
+      } catch (error) {
+        await closeOldLiveTransport();
+        if (isReconnectCancelled(ctx)) return snapshot();
+        const errCode = codeOf(error);
+        const errMsg = messageOf(error);
+        lastError = { code: errCode, message: errMsg };
+        if (TERMINAL_FAULT_CODES.includes(errCode)) {
+          pendingSpeechBuffer.rejectAll(new CallError(errCode, errMsg));
+          return closeInternal({ code: errCode, reason: errMsg, terminal: true });
+        }
+        if (errCode === "LIVE_SIN_QUOTA") {
+          pendingSpeechBuffer.rejectAll(new CallError(errCode, errMsg));
+          if (!ctx.needsDiscord && (typeof duplex?.checkGates !== "function" || duplex.checkGates(false) === null)) {
+            return triggerFallback({ code: errCode, message: errMsg });
+          }
+          return closeInternal({ code: errCode, reason: errMsg, terminal: true });
+        }
+      }
+    }
+
+    if (isReconnectCancelled(ctx)) return snapshot();
+    pendingSpeechBuffer.rejectAll(new CallError("RECONNECT_EXHAUSTED", "reconnect attempts exhausted"));
+    if (!ctx.needsDiscord && reconnectConfig.fallbackOnExhausted
+      && (typeof duplex?.checkGates !== "function" || duplex.checkGates(false) === null)) {
+      return triggerFallback({ code: "LIVE_UNAVAILABLE", message: "reconnect exhausted; falling back to local pipeline" });
+    }
+    return closeInternal({ code: "RECONNECT_EXHAUSTED", reason: "reconnect attempts exhausted", terminal: true });
+  }
+
+  function triggerReconnect({ source, code, reason, needsDiscord }) {
+    if (!reconnectConfig.enabled || closing || state === "CLOSED" || fallbackLatched) {
+      return Promise.resolve(snapshot());
+    }
+    if (state !== "LIVE" && state !== "RECONNECTING") return Promise.resolve(snapshot());
+    if (reconnectPromise !== null) {
+      if (activeReconnect !== null) {
+        if (needsDiscord) activeReconnect.needsDiscord = true;
+        if (source !== "duplex") activeReconnect.needsLiveRespawn = true;
+      }
+      return reconnectPromise;
+    }
+    liveToken += 1;
+    clearPauseState();
+    cancelPostRecoveryFlush();
+    const cutGen = activeGen ?? (playbackGen > 0 ? playbackGen : null);
+    playbackActive = false;
+    acceptOutbound = false;
+    activeGen = null;
+    playbackGen = Math.max(playbackGen + 1, responseGen + 1);
+    if (cutGen !== null) {
+      try {
+        duplex?.stopPlayback?.(cutGen);
+      } catch {
+        /* the player may already be gone */ // no-excuse-ok: catch
+      }
+    }
+    speechDrain.resetPlayback();
+    stats.reconnects += 1;
+    transition("RECONNECTING", { code, reason, source });
+    events.emit("reconnecting", { code, reason, source, needsDiscord: Boolean(needsDiscord) });
+    const ctx = {
+      abortController: new AbortController(),
+      needsDiscord: Boolean(needsDiscord),
+      needsLiveRespawn: source !== "duplex",
+      source,
+      code,
+      reason,
+      startedAt: clock.now(),
+      attempts: 0,
+      cancelReason: null,
+    };
+    activeReconnect = ctx;
+    const promise = runReconnect(ctx)
+      .catch(async (error) => {
+        if (state === "CLOSED" || closing) return snapshot();
+        return closeInternal({ code: codeOf(error), reason: messageOf(error), terminal: true });
+      })
+      .finally(() => {
+        if (activeReconnect === ctx) activeReconnect = null;
+        if (reconnectPromise === promise) reconnectPromise = null;
+      });
+    reconnectPromise = promise;
+    return promise;
+  }
+
   async function start() {
     if (started) throw new CallError("CALL_STATE", "start() may run only once");
     started = true;
@@ -942,6 +1704,8 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         channelId: config.channelId,
         ownerId: config.ownerId,
         daveEncryption: true,
+        ...(call.reconnect !== undefined ? { reconnect: reconnectConfig } : {}),
+        ...(call.tailPaddingMs !== undefined ? { tailPaddingMs } : {}),
       });
       attachDuplex(duplex);
       if (duplex?.fault) {
@@ -953,75 +1717,9 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       liveToken += 1;
       const token = liveToken;
       handoff = await createHandoff();
-      appServer = await createAppServer();
-      attachAppServer(appServer);
-      await appServer.start();
-      threadInfo = await appServer.startThread(config.codexAgentModel ? { model: config.codexAgentModel } : {});
-      rtc = await createRtcClient();
-      attachRtc(rtc);
-      if (rtc?.ready !== undefined) {
-        await withTimeout(Promise.resolve(rtc.ready), timing.readyMs, "rtc sidecar did not become ready");
-      }
-      const offer = await rtc.createOffer({ timeoutMs: timing.readyMs });
-      const startInfo = buildRealtimeStart({
-        voice: config.voice,
-        model: config.codexAgentModel,
+      const opened = await openRealtimeTransport({
+        token,
         agentInstructions: config.agentInstructions,
-      });
-      const opened = await appServer.startRealtime({
-        sdp: offer.sdp,
-        voice: startInfo.voice,
-        model: startInfo.model,
-        prompt: startInfo.prompt,
-        realtimeStartInstructions: startInfo.realtimeStartInstructions,
-        initialItems: startInfo.initialItems,
-        onStage: (payload) => recordRealtimeStage(payload, "onStage"),
-        mediaReady: async (answerSdp, reportStage) => {
-          if (token !== liveToken || state !== "LIVE_STARTING") return false;
-          const isCurrent = () => token === liveToken && state === "LIVE_STARTING";
-          // Peer is reported only from the sidecar's actual `connected` transition (or the
-          // waitForConnected confirmation below), never from setAnswer returning.
-          reportPeerStage = () => {
-            if (isCurrent()) reportStage?.("peer-connected");
-          };
-          reportChannelStage = () => {
-            if (isCurrent()) reportStage?.("data-channel-open");
-          };
-          let statsPoller = null;
-          try {
-            await rtc.setAnswer({ sdp: answerSdp, type: "answer" });
-            // Standalone WebRTC control run: a bare waitForConnected leaves the sidecar at
-            // peer_connected with oai-events closed (0/8 runs, 12-34s timeouts), while a
-            // 400ms stats() heartbeat during the wait opens it in ~1s (6/6 runs). Keep the
-            // heartbeat strictly scoped to this wait and never let it fail the call.
-            if (typeof rtc?.stats === "function" && typeof setInterval === "function") {
-              statsPoller = setInterval(() => {
-                try {
-                  const pending = rtc.stats({ timeoutMs: 2000 });
-                  if (typeof pending?.catch === "function") pending.catch(() => {});
-                } catch {
-                  // Heartbeat is best-effort; the gate deadline still governs the wait.
-                }
-              }, 400);
-              if (typeof statsPoller?.unref === "function") statsPoller.unref();
-            }
-            const connected = await rtc.waitForConnected({ timeoutMs: timing.readyMs });
-            if (connected?.state === "connected" && connected?.channel === "open") {
-              // Fallback for a client that did not emit its state/channel events.
-              reportPeerStage();
-              reportChannelStage();
-              return true;
-            }
-            return false;
-          } finally {
-            if (statsPoller) {
-              clearInterval(statsPoller);
-              statsPoller = null;
-            }
-            reportPeerStage = null;
-            reportChannelStage = null;
-          }
-        },
       });
       // A quota or close may have won the race while the SDP answer was in flight; a late
       // realtime-open must never resurrect the invalidated Live generation.
@@ -1039,9 +1737,11 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
 
   function triggerFallback(trigger) {
     if (fallbackLatched) return fallbackPromise ?? Promise.resolve({ switched: false, reason: "sticky" });
-    if (state !== "LIVE" && state !== "LIVE_STARTING") {
+    if (state !== "LIVE" && state !== "LIVE_STARTING" && state !== "RECONNECTING") {
       return Promise.resolve({ switched: false, reason: `state:${state}` });
     }
+    cancelReconnectSync("fallback");
+    pendingSpeechBuffer.rejectAll(new CallError(trigger?.code ?? "LIVE_UNAVAILABLE", trigger?.message ?? "switching to local"));
     fallbackLatched = true;
     fallbackPromise = switchToLocal(trigger).catch(async (error) => {
       lastError = { code: codeOf(error), message: messageOf(error) };
@@ -1055,6 +1755,8 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     // Invalidate the Live generation first, then fence playback. Any late SDP/audio/delegation
     // is now stale because both the token and the state changed.
     liveToken += 1;
+    clearPauseState();
+    cancelPostRecoveryFlush();
     const closingGen = activeGen ?? (playbackGen > 0 ? playbackGen : null);
     playbackActive = false;
     acceptOutbound = false;
@@ -1073,6 +1775,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     } catch {
       /* handoff close is idempotent; its settled results are observed below */ // no-excuse-ok: catch
     }
+    detachLiveTransportListeners();
 
     const teardownErrors = [];
     let rtcVerified = false;
@@ -1292,7 +1995,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   }
 
   async function handleLiveError(error) {
-    if (state !== "LIVE" && state !== "LIVE_STARTING") return;
+    if (state !== "LIVE" && state !== "LIVE_STARTING" && state !== "RECONNECTING") return;
     if (closing) return;
     const code = codeOf(error);
     const message = messageOf(error);
@@ -1303,14 +2006,26 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       logStageFailure("live-error", code, message, detail);
     }
     if (TERMINAL_FAULT_CODES.includes(code)) {
+      cancelReconnectSync(message);
+      pendingSpeechBuffer.rejectAll(new CallError(code, message));
       await closeInternal({ code, reason: message, terminal: true, ...(detail === null ? {} : { detail }) });
       return;
     }
+    if (code === "LIVE_SIN_QUOTA") {
+      triggerFallback({ code, message });
+      return;
+    }
     if (FALLBACK_TRIGGER_CODES.includes(code)) {
+      if (reconnectConfig.enabled && (state === "LIVE" || state === "RECONNECTING")) {
+        void triggerReconnect({ source: "appServer", code, reason: message, needsDiscord: false });
+        return;
+      }
       triggerFallback({ code, message });
       return;
     }
     // Generic failures (an ordinary HTTP 429, a start/protocol failure) never switch engines.
+    cancelReconnectSync(message);
+    pendingSpeechBuffer.rejectAll(new CallError(code, message));
     await closeInternal({ code, reason: message, terminal: true, ...(detail === null ? {} : { detail }) });
   }
 
@@ -1318,11 +2033,20 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     if (closePromise !== null) return closePromise;
     closing = true;
     liveToken += 1;
+    cancelReconnectSync(reason);
+    pendingSpeechBuffer.rejectAll(new CallError(code, reason));
     const closingGen = activeGen ?? (playbackGen > 0 ? playbackGen : null);
     playbackActive = false;
     acceptOutbound = false;
     activeGen = null;
     speechDrain.close();
+    if (closingGen !== null) {
+      try {
+        duplex?.stopPlayback?.(closingGen);
+      } catch {
+        /* player already stopped */ // no-excuse-ok: catch
+      }
+    }
     const resolvedDetail = detail ?? lastFailureDetail;
     stopReason = resolvedDetail === null ? { code, reason } : { code, reason, detail: resolvedDetail };
     lastError = resolvedDetail === null ? { code, message: reason } : { code, message: reason, detail: resolvedDetail };
@@ -1333,13 +2057,6 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         try {
           await unsafeSettlePromise;
         } catch { /* settleHandoffUnsafe never rejects */ } // no-excuse-ok: catch
-      }
-      if (closingGen !== null) {
-        try {
-          duplex?.stopPlayback?.(closingGen);
-        } catch {
-          /* player already stopped */ // no-excuse-ok: catch
-        }
       }
       try {
         handoff?.close?.();
