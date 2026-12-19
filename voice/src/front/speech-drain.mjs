@@ -71,6 +71,7 @@ export function createSpeechDrainQueue({ clock, config: rawConfig } = {}) {
     noPlaybackStarted: 0,
     alreadyDrained: 0,
     closed: 0,
+    reconnectResets: 0,
   };
 
   function settleWaiter(waiter, result) {
@@ -182,6 +183,17 @@ export function createSpeechDrainQueue({ clock, config: rawConfig } = {}) {
     return Promise.resolve({ waited: false, reason: "idle", gen: null });
   }
 
+  /** Settle in-flight waits for a transport reconnect without closing the queue. */
+  function resetPlayback() {
+    const cutGen = activeGen;
+    playbackActive = false;
+    activeGen = null;
+    stats.reconnectResets += 1;
+    for (const waiter of [...waiters]) {
+      settleWaiter(waiter, { waited: true, reason: "reconnecting", gen: cutGen });
+    }
+  }
+
   function close() {
     closed = true;
     playbackActive = false;
@@ -208,6 +220,7 @@ export function createSpeechDrainQueue({ clock, config: rawConfig } = {}) {
     notePlaybackStarted,
     notePlaybackDrained,
     noteBargeIn,
+    resetPlayback,
     waitForDrain,
     close,
     snapshot,

@@ -8,7 +8,7 @@ import { createClient } from "../src/adapters/body-endpoint/client.mjs";
 import { FRAME_BYTES, PCM, rms } from "../src/core/pcm.mjs";
 import { createHighPassFilter, NOISE_GUARD_DEFAULTS } from "../src/core/noise-guard.mjs";
 import { createCodexDiscordCall } from "../src/front/codex-discord-call.mjs";
-import { SPEECH_DRAIN_DEFAULTS } from "../src/front/speech-drain.mjs";
+import { createSpeechDrainQueue, SPEECH_DRAIN_DEFAULTS } from "../src/front/speech-drain.mjs";
 import { parseCodexDiscordArgs, resolveCallNoiseOptions } from "../src/cli/codex-discord.mjs";
 import { createLiveHandoff } from "../bridge/live-handoff.mjs";
 import { connectPlain, feedEvent, startFakeEndpoint, success } from "./support/fake-endpoint.mjs";
@@ -651,5 +651,74 @@ describe("CLI driving noise-guard and speech-drain defaults", () => {
     ]);
     assert.equal(invalid.errors.length, 4);
     assert.ok(invalid.errors.every((e) => e.code === "CLI_INVALID_VALUE"));
+  });
+});
+
+describe("speech drain reconnect resetPlayback", () => {
+  const makeQueue = () => {
+    const clock = fakeClock(1_000);
+    const queue = createSpeechDrainQueue({
+      clock,
+      config: { enabled: true, startGraceMs: 2_000, drainTimeoutMs: 15_000 },
+    });
+    return { clock, queue };
+  };
+
+  it("settles active drain waiters as reconnecting mid-drain and lets a new generation drain", async () => {
+    const { clock, queue } = makeQueue();
+    queue.notePlaybackStarted(1);
+    const pending = queue.waitForDrain();
+    assert.equal(queue.snapshot().pendingWaiters, 1);
+
+    queue.resetPlayback();
+    assert.deepEqual(await pending, { waited: true, reason: "reconnecting", gen: 1 });
+    assert.equal(queue.snapshot().playbackActive, false);
+    assert.equal(queue.snapshot().activeGen, null);
+    assert.equal(queue.snapshot().pendingWaiters, 0);
+    assert.equal(queue.snapshot().stats.reconnectResets, 1);
+    assert.equal(clock.pending(), 0, "resetPlayback must clear waiter timers");
+
+    clock.advance(20_000);
+    assert.equal(queue.snapshot().stats.timeouts, 0, "cleared timers must never fire");
+
+    queue.notePlaybackStarted(2);
+    const next = queue.waitForDrain();
+    assert.equal(queue.snapshot().pendingWaiters, 1);
+    assert.equal(queue.notePlaybackDrained(2), true);
+    assert.deepEqual(await next, { waited: true, reason: "drained", gen: 2 });
+    assert.equal(queue.snapshot().stats.drained, 1);
+  });
+
+  it("settles start-grace waiters as reconnecting and clears their grace timer", async () => {
+    const { clock, queue } = makeQueue();
+    const grace = queue.waitForDrain({ expectPlayback: true, completedAt: clock.now() });
+    assert.equal(queue.snapshot().pendingWaiters, 1);
+    queue.resetPlayback();
+    assert.deepEqual(await grace, { waited: true, reason: "reconnecting", gen: null });
+    assert.equal(clock.pending(), 0);
+    clock.advance(2_500);
+    assert.equal(queue.snapshot().stats.noPlaybackStarted, 0, "cleared grace timer must never fire");
+    assert.equal(queue.snapshot().stats.reconnectResets, 1);
+  });
+
+  it("repeated idle resets are safe and close() still settles waiters as closed", async () => {
+    const { clock, queue } = makeQueue();
+    queue.resetPlayback();
+    queue.resetPlayback();
+    assert.equal(queue.snapshot().stats.reconnectResets, 2);
+    assert.equal(queue.snapshot().pendingWaiters, 0);
+
+    queue.notePlaybackStarted(3);
+    const cut = queue.waitForDrain();
+    queue.resetPlayback();
+    assert.deepEqual(await cut, { waited: true, reason: "reconnecting", gen: 3 });
+
+    queue.notePlaybackStarted(4);
+    const closedWaiter = queue.waitForDrain();
+    queue.close();
+    assert.deepEqual(await closedWaiter, { waited: true, reason: "closed", gen: null });
+    assert.equal(clock.pending(), 0);
+    assert.equal(queue.snapshot().stats.closed, 1);
+    assert.equal(queue.snapshot().stats.reconnectResets, 3);
   });
 });
