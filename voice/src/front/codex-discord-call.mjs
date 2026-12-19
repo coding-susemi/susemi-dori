@@ -18,10 +18,11 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FRAME_BYTES, FRAME_MS, rms } from "../core/pcm.mjs";
 import { createBargeInGuard, normalizeNoiseGuardConfig } from "../core/noise-guard.mjs";
+import { applySoftNoiseGate, createNeuralVad, normalizeNeuralVadConfig } from "../core/neural-vad.mjs";
 import { safeCode, safeEnum, safeText, safeDetail } from "../core/log-safety.mjs";
 import { resolveTtsConfig } from "../../tts/engine-config.mjs";
 import { buildRealtimeStart } from "./codex-live-prompts.mjs";
-import { STATUS_TEXT } from "./live-status.mjs";
+import { SPEAKABLE_BYTES, STATUS_TEXT, buildStatusText, splitSpeakable } from "./live-status.mjs";
 import {
   backoffDelayMs,
   buildRecoveryStatusContext,
@@ -29,6 +30,8 @@ import {
   normalizeReconnectConfig,
 } from "./reconnect-policy.mjs";
 import { createSpeechDrainQueue, normalizeSpeechDrainConfig } from "./speech-drain.mjs";
+import { createTypingAutoMute, normalizeTypingMuteConfig } from "./typing-mute.mjs";
+import { classifyVoiceText, createLaneProgressCoalescer, normalizeVoiceFilterConfig } from "./voice-filter.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VOICE_ROOT = resolve(HERE, "../..");
@@ -279,10 +282,16 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   let noiseGuardConfig;
   let speechDrainConfig;
   let reconnectConfig;
+  let neuralVadConfig;
+  let voiceFilterConfig;
+  let typingMuteConfig;
   let tailPaddingMs = 0;
   try {
     noiseGuardConfig = normalizeNoiseGuardConfig(call.noiseGuard);
     reconnectConfig = normalizeReconnectConfig(call.reconnect);
+    neuralVadConfig = normalizeNeuralVadConfig(call.neuralVad);
+    voiceFilterConfig = normalizeVoiceFilterConfig(call.voiceFilter);
+    typingMuteConfig = normalizeTypingMuteConfig(call.typingMute);
     if (call.tailPaddingMs !== undefined) {
       if (typeof call.tailPaddingMs !== "number" || !Number.isFinite(call.tailPaddingMs) || call.tailPaddingMs < 0) {
         throw new TypeError("call.tailPaddingMs must be a non-negative finite number");
@@ -334,7 +343,16 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   const playTestTone = optionalFunction(adapters.playTestTone, "adapters.playTestTone");
   const postNotice = optionalFunction(adapters.postNotice, "adapters.postNotice");
   const speakNotice = optionalFunction(adapters.speakNotice, "adapters.speakNotice");
+  const appendText = optionalFunction(adapters.appendText, "adapters.appendText");
+  const createVadScorer = optionalFunction(adapters.createVadScorer, "adapters.createVadScorer");
   const resolveAgentInstructions = optionalFunction(adapters.resolveAgentInstructions, "adapters.resolveAgentInstructions");
+  const schemaCapabilities = call.schemaCapabilities ?? null;
+  const audioPreferences = call.audioPreferences ?? null;
+  const allowedTypingChannels = Array.isArray(call.typingChannelIds) && call.typingChannelIds.length > 0
+    ? call.typingChannelIds
+    : (typeof call.typingChannelId === "string" && call.typingChannelId.trim() !== ""
+      ? [call.typingChannelId.trim()]
+      : (config.confirmChannelId !== "" ? [config.confirmChannelId] : []));
   const localIo = adapters.localIo ?? null;
   if (localIo !== null && typeof localIo !== "object") throw new CallError("CALL_BAD_CONFIG", "adapters.localIo must be an object");
   // One clock for utterance timestamps and every handoff timer; tests inject a fake clock.
@@ -424,9 +442,17 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   const events = new EventEmitter();
   const listeners = [];
   const liveTransportListeners = [];
+  const clientListeners = [];
   const epoch = randomUUID();
   const pendingSpeechBuffer = createPendingSpeechBuffer({ maxItems: 16 });
   const delegationEpochs = new Map();
+  const typingAutoMute = createTypingAutoMute({
+    config: typingMuteConfig,
+    clock,
+    ownerId: config.ownerId,
+    guildId: config.guildId,
+    allowedChannelIds: allowedTypingChannels,
+  });
   const stats = {
     delegations: 0,
     deliveries: 0,
@@ -444,6 +470,10 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     localModelLoads: 0,
     testTones: 0,
     notices: 0,
+    laneNotices: 0,
+    typingMuteDrops: 0,
+    typingMuteHolds: 0,
+    typingMuteFlushes: 0,
     backingSettlements: 0,
     backingSettlementReuses: 0,
     backingGuardRefusals: 0,
@@ -466,6 +496,11 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   let rtc = null;
   let handoff = null;
   let stack = null;
+  let vadScorer = null;
+  let neuralVad = null;
+  let vadMode = "hpf_only";
+  let vadModeReason = neuralVadConfig.enabled ? "uninitialized" : "disabled";
+  let lastSoftGain = 1;
   let threadInfo = null;
   let realtimeInfo = null;
   let stopReason = null;
@@ -511,14 +546,42 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     liveTransportListeners.push([emitter, event, handler]);
   }
 
+  function onClient(emitter, event, handler) {
+    if (typeof emitter?.on !== "function") return;
+    emitter.on(event, handler);
+    clientListeners.push([emitter, event, handler]);
+  }
+
+  function detachClientListeners() {
+    for (const [emitter, event, handler] of clientListeners.splice(0)) emitter.off?.(event, handler);
+  }
+
   function detachLiveTransportListeners() {
     for (const [emitter, event, handler] of liveTransportListeners.splice(0)) emitter.off?.(event, handler);
   }
 
   function detachListeners() {
+    detachClientListeners();
     detachLiveTransportListeners();
     for (const [emitter, event, handler] of listeners.splice(0)) emitter.off?.(event, handler);
   }
+
+  const laneProgressCoalescer = createLaneProgressCoalescer({
+    clock,
+    config: voiceFilterConfig,
+    onEmit: (payload) => {
+      void deliverFilteredNotice({
+        delegationItemId: payload.items?.[0]?.id ?? `lane-${clock.now()}`,
+        kind: payload.kind || "progress",
+        text: payload.text,
+        priority: payload.priority,
+        bypassTypingMute: payload.bypassTypingMute === true,
+        source: "lane_progress",
+      }).catch((error) => {
+        events.emit("notice-error", { code: codeOf(error), message: messageOf(error) });
+      });
+    },
+  });
 
   function settleWaiters(next) {
     for (const waiter of [...waits]) {
@@ -568,6 +631,19 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       },
       noiseGuard: bargeInGuard.snapshot(),
       speechDrain: speechDrain.snapshot(),
+      vad: {
+        enabled: neuralVadConfig.enabled,
+        mode: vadMode,
+        reason: vadModeReason,
+        ...(neuralVad !== null
+          ? neuralVad.snapshot(clock.now())
+          : { available: false, degraded: neuralVadConfig.enabled, stale: false, speaking: false, probability: null, softGain: 1 }),
+      },
+      voiceFilter: {
+        enabled: voiceFilterConfig.enabled,
+        ...laneProgressCoalescer.snapshot(),
+      },
+      typingMute: typingAutoMute.snapshot(),
       queueDepth: liveQueue.queueDepth,
       activeJob: liveQueue.activeJob,
       stats: {
@@ -668,6 +744,215 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     }
   }
 
+  function setVadMode(nextMode, reason) {
+    if (vadMode === nextMode && vadModeReason === reason) return;
+    vadMode = nextMode;
+    vadModeReason = reason;
+    const code = nextMode === "hpf_only" && neuralVadConfig.enabled ? "VAD_FALLBACK_HPF" : null;
+    if (code !== null) {
+      line(`call: vad-mode=${nextMode} code=${safeCode(code)} reason=${safeText(reason)}`);
+    }
+    events.emit("vad-mode", { mode: nextMode, reason, code });
+  }
+
+  async function initNeuralVad() {
+    if (!neuralVadConfig.enabled) {
+      vadMode = "hpf_only";
+      vadModeReason = "disabled";
+      return;
+    }
+    if (createVadScorer === undefined) {
+      neuralVad = createNeuralVad({ config: neuralVadConfig, scorer: null, clock });
+      setVadMode("hpf_only", "scorer_missing");
+      return;
+    }
+    let resolvedScorer = null;
+    try {
+      resolvedScorer = await createVadScorer();
+    } catch {
+      /* fail-open: neural VAD falls back to HPF-only when scorer startup fails */ // no-excuse-ok: catch
+      resolvedScorer = null;
+    }
+    if (closing || state === "CLOSED") {
+      if (resolvedScorer !== null && typeof resolvedScorer.close === "function") {
+        try {
+          await resolvedScorer.close();
+        } catch (error) { // no-excuse-ok: catch - scorer close must not block teardown.
+          events.emit("teardown-error", { target: "vad", code: codeOf(error), message: messageOf(error) });
+        }
+      }
+      return;
+    }
+    vadScorer = resolvedScorer;
+    neuralVad = createNeuralVad({ config: neuralVadConfig, scorer: vadScorer, clock });
+    neuralVad.on("degraded", ({ reason }) => setVadMode("hpf_only", reason ?? "degraded"));
+    const initialSnap = neuralVad.snapshot(clock.now());
+    if (initialSnap.available) {
+      setVadMode("neural_vad", "ready");
+    } else {
+      setVadMode("hpf_only", initialSnap.degradedReason ?? vadScorer?.reason ?? "unavailable");
+    }
+  }
+
+  async function closeNeuralVad() {
+    const vad = neuralVad;
+    const scorer = vadScorer;
+    neuralVad = null;
+    vadScorer = null;
+    lastSoftGain = 1;
+    if (vad !== null) {
+      try {
+        await vad.close();
+      } catch (error) { // no-excuse-ok: catch - scorer close must not block teardown.
+        events.emit("teardown-error", { target: "vad", code: codeOf(error), message: messageOf(error) });
+      }
+      return;
+    }
+    if (scorer !== null && typeof scorer.close === "function") {
+      try {
+        await scorer.close();
+      } catch (error) { // no-excuse-ok: catch - scorer close must not block teardown.
+        events.emit("teardown-error", { target: "vad", code: codeOf(error), message: messageOf(error) });
+      }
+    }
+  }
+
+  async function deliverNoticeOut(notice) {
+    if (state !== "LIVE" || closing) return false;
+    await speechDrain.waitForDrain({ expectPlayback: true });
+    if (state !== "LIVE" || closing) return false;
+    emitReadOnlyNotice(notice);
+    if (appendText !== undefined && typeof notice.text === "string" && notice.text !== "") {
+      try {
+        await appendText(notice.text, notice);
+      } catch (error) { // no-excuse-ok: catch - text append failure must not crash call.
+        events.emit("notice-error", { code: codeOf(error), message: messageOf(error) });
+      }
+    }
+    stats.laneNotices += 1;
+    return true;
+  }
+
+  async function deliverFilteredNotice(item) {
+    if (closing || state === "CLOSED" || state === "SWITCHING" || state === "LOCAL") {
+      return { delivered: false, reason: "not_live" };
+    }
+    const kind = typeof item.kind === "string" && item.kind !== "" ? item.kind : "progress";
+    const notice = {
+      kind,
+      delegationItemId: item.delegationItemId ?? `lane-${clock.now()}`,
+      text: item.text ?? "",
+      priority: item.priority ?? "routine",
+      bypassTypingMute: item.bypassTypingMute === true,
+      source: item.source ?? "lane_progress",
+      readOnly: true,
+    };
+    if (typingMuteConfig.enabled) {
+      const verdict = typingAutoMute.evaluateOutbound(notice);
+      if (verdict.decision === "DROP") {
+        stats.typingMuteDrops += 1;
+        return { delivered: false, dropped: true, reason: verdict.reason };
+      }
+      if (verdict.decision === "HOLD") {
+        stats.typingMuteHolds += 1;
+        return { delivered: false, held: true, reason: verdict.reason };
+      }
+    }
+    if (state === "RECONNECTING") {
+      try {
+        await pendingSpeechBuffer.enqueue({
+          delegationItemId: notice.delegationItemId,
+          disposition: kind,
+          text: notice.text,
+          frame: { type: "lane_progress", notice, _originEpoch: liveEpoch },
+        });
+        return { delivered: true, buffered: true };
+      } catch (error) { // no-excuse-ok: catch - reconnect abort/overflow must not crash lane delivery.
+        events.emit("notice-error", { code: codeOf(error), message: messageOf(error) });
+        return { delivered: false, reason: codeOf(error) };
+      }
+    }
+    if (state !== "LIVE") return { delivered: false, reason: "not_live" };
+    const delivered = await deliverNoticeOut(notice);
+    return { delivered };
+  }
+
+  async function deliverHeldItem(item) {
+    if (state !== "LIVE" || closing) return;
+    if (item.fromHandoff === true && item.frame) {
+      await speechDrain.waitForDrain({ expectPlayback: true });
+      if (state !== "LIVE" || closing) return;
+      const originEpoch = delegationEpochs.get(item.delegationItemId) ?? liveEpoch;
+      if (originEpoch === liveEpoch && rtc !== null) {
+        try {
+          await rtc.sendEvent(item.frame);
+        } catch (error) { // no-excuse-ok: catch - flushed handoff speech failure must not crash call.
+          events.emit("notice-error", { code: codeOf(error), message: messageOf(error) });
+        }
+        return;
+      }
+      emitReadOnlyNotice({
+        kind: item.kind || "completed",
+        delegationItemId: item.delegationItemId,
+        text: item.text ?? "",
+        readOnly: true,
+      });
+      return;
+    }
+    await deliverNoticeOut({
+      kind: item.kind || "completed",
+      delegationItemId: item.delegationItemId ?? `held-${clock.now()}`,
+      text: item.text ?? "",
+      priority: item.priority ?? "critical",
+      bypassTypingMute: true,
+      source: item.source ?? "typing_hold_flush",
+      readOnly: true,
+    });
+  }
+
+  function handleOwnerSpoke(source) {
+    if (!typingMuteConfig.enabled || state !== "LIVE" || closing) return;
+    const wasMuted = typingAutoMute.snapshot().typingActive;
+    const flushed = typingAutoMute.noteOwnerSpoke();
+    if (flushed.length > 0) stats.typingMuteFlushes += flushed.length;
+    if (wasMuted || flushed.length > 0) {
+      events.emit("typing-mute", { active: false, source, flushedCount: flushed.length });
+    }
+    for (const item of flushed) {
+      void deliverHeldItem(item).catch((error) => {
+        events.emit("notice-error", { code: codeOf(error), message: messageOf(error) });
+      });
+    }
+  }
+
+  function reportLaneProgress(update) {
+    if (closing || state === "CLOSED" || state === "SWITCHING" || state === "LOCAL") {
+      return { queued: false, suppressed: true, reason: "not_live" };
+    }
+    if (update !== null && typeof update === "object" && !Array.isArray(update)) {
+      const rawKind = typeof update.kind === "string" ? update.kind.trim().toLowerCase() : "";
+      if (rawKind === "confirm" || rawKind.startsWith("confirm_")) {
+        const rawText = typeof update.text === "string" ? update.text : (typeof update.summary === "string" ? update.summary : "");
+        const classified = classifyVoiceText(rawText, { kind: "decision_required", source: update.source ?? "lane_progress", screenAvailable: false });
+        if (!classified.speak) return { queued: false, suppressed: true, reason: classified.reason };
+        const text = splitSpeakable(classified.text, SPEAKABLE_BYTES)[0] ?? "";
+        if (text === "") return { queued: false, suppressed: true, reason: "empty" };
+        void deliverFilteredNotice({
+          delegationItemId: typeof update.id === "string" && update.id !== "" ? update.id : `lane-${clock.now()}`,
+          kind: "confirm",
+          text,
+          priority: "critical",
+          bypassTypingMute: true,
+          source: "lane_progress",
+        }).catch((error) => {
+          events.emit("notice-error", { code: codeOf(error), message: messageOf(error) });
+        });
+        return { queued: false, emitted: true, immediate: true, payload: { text, kind: "confirm", priority: "critical", bypassTypingMute: true } };
+      }
+    }
+    return laneProgressCoalescer.enqueue(update);
+  }
+
   function attachDuplex(instance) {
     on(instance, "fault", (fault) => {
       cancelReconnectSync(typeof fault?.reason === "string" ? fault.reason : "duplex_fault");
@@ -699,6 +984,27 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       speechDrain.notePlaybackDrained(resolvedGen);
       events.emit("playback-drained", { gen: resolvedGen });
     });
+    const discordClient = instance?.session?.client;
+    if (typeof discordClient?.on === "function") {
+      onClient(discordClient, "typingStart", (typing) => {
+        if (closing || state === "CLOSED") return;
+        if (typing?.user?.bot === true || typing?.member?.user?.bot === true) return;
+        const userId = typing?.user?.id ?? typing?.member?.id ?? null;
+        const eventGuildId = typing?.guild?.id ?? typing?.channel?.guildId ?? null;
+        const eventChannelId = typing?.channel?.id ?? typing?.channelId ?? null;
+        const res = typingAutoMute.noteTypingEvent({ userId, guildId: eventGuildId, channelId: eventChannelId });
+        if (res.accepted) events.emit("typing-mute", { active: true, source: "typingStart", expiresAt: res.expiresAt });
+      });
+      onClient(discordClient, "messageCreate", (message) => {
+        if (closing || state === "CLOSED") return;
+        if (message?.author?.bot === true) return;
+        const userId = message?.author?.id ?? null;
+        const eventGuildId = message?.guild?.id ?? message?.guildId ?? null;
+        const eventChannelId = message?.channel?.id ?? message?.channelId ?? null;
+        const res = typingAutoMute.noteTypingEvent({ userId, guildId: eventGuildId, channelId: eventChannelId });
+        if (res.accepted) events.emit("typing-mute", { active: true, source: "messageCreate", expiresAt: res.expiresAt });
+      });
+    }
   }
 
   function closeObserved(input) {
@@ -889,24 +1195,46 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       const nowMs = baseNowMs + frameIndex * FRAME_MS;
       frameIndex += 1;
       const playing = playbackActive && activeGen !== null;
+      let vadState = null;
+      let neuralSpeaking;
+      if (neuralVad !== null && neuralVadConfig.enabled) {
+        vadState = neuralVad.pushFrame(frame.pcm, nowMs);
+        neuralSpeaking = (vadState.available && !vadState.stale) ? vadState.speaking : undefined;
+      }
       let outboundPcm = frame.pcm;
       let shouldCut = false;
       let shouldPause = false;
       let shouldResume = false;
+      let idleSpeechOnset = false;
       if (noiseGuardConfig.enabled) {
-        const decision = bargeInGuard.processFrame(frame.pcm, { nowMs, playbackActive: playing && !cutStarted });
+        const decision = bargeInGuard.processFrame(frame.pcm, {
+          nowMs,
+          playbackActive: playing && !cutStarted,
+          neuralSpeaking,
+        });
         outboundPcm = decision.pcm;
         shouldCut = decision.shouldBargeIn;
         shouldPause = decision.shouldPause === true;
         shouldResume = decision.shouldResume === true;
+        idleSpeechOnset = decision.idleSpeechOnset === true;
       } else {
         shouldCut = playing && rms(frame) > BARGE_IN_RMS;
+      }
+      if (neuralVadConfig.softGateEnabled && vadState !== null && vadState.available && !vadState.stale) {
+        const targetGain = vadState.softGain;
+        outboundPcm = applySoftNoiseGate(outboundPcm, { fromGain: lastSoftGain, toGain: targetGain });
+        lastSoftGain = targetGain;
+      } else {
+        lastSoftGain = 1;
       }
       try {
         rtc?.sendAudio?.(outboundPcm);
       } catch (error) { // no-excuse-ok: catch - a closed lane is reported, not fatal to the call.
         events.emit("audio-send-error", { code: codeOf(error), message: messageOf(error) });
         continue;
+      }
+      if (idleSpeechOnset) {
+        handleOwnerSpoke("idle_speech_onset");
       }
       if (playing && shouldPause && !pauseActive) {
         startPauseFirst(activeGen);
@@ -973,8 +1301,9 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         const text = String(event.text ?? "");
         handoff?.noteOwnerUtterance?.({ text, callEpoch: liveEpoch, at: clock.now() });
         events.emit("owner-transcript", { text });
+        const trimmed = text.trim();
+        if (trimmed !== "") handleOwnerSpoke("input_transcript.added");
         if (pauseActive && pausedGen !== null) {
-          const trimmed = text.trim();
           if (BACKCHANNEL_PATTERN.test(trimmed)) {
             resumePausedPlayback("backchannel");
           } else if (trimmed !== "") {
@@ -1303,16 +1632,101 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       },
       settlementProbe: () => probeBackingSettlement(appServer),
       waitForPlaybackDrain: (context) => speechDrain.waitForDrain(context),
+      beforeSpeak: (voiceFilterConfig.enabled || typingMuteConfig.enabled)
+        ? ({ delegationItemId, disposition, summary, reason }) => {
+          let nextSummary = summary;
+          let bypassTypingMute = false;
+          if (voiceFilterConfig.enabled && typeof summary === "string" && summary !== "") {
+            const classified = classifyVoiceText(summary, { kind: disposition, source: "handoff", screenAvailable: false });
+            if (!classified.speak) return { action: "suppress" };
+            nextSummary = classified.text;
+            bypassTypingMute = classified.bypassTypingMute === true;
+          }
+          if (typingMuteConfig.enabled) {
+            const completedPrefix = STATUS_TEXT.completed;
+            let cleanSummary = typeof nextSummary === "string" ? nextSummary.trim() : "";
+            if (disposition === "completed") {
+              if (cleanSummary === completedPrefix) cleanSummary = "";
+              else if (
+                cleanSummary.startsWith(completedPrefix)
+                && /^\s/u.test(cleanSummary.slice(completedPrefix.length))
+              ) {
+                cleanSummary = cleanSummary.slice(completedPrefix.length).trim();
+              }
+            }
+            const rawSpokenText = Object.hasOwn(STATUS_TEXT, disposition)
+              ? buildStatusText(disposition, { summary: cleanSummary, reason })
+              : cleanSummary;
+            const spokenText = splitSpeakable(rawSpokenText, SPEAKABLE_BYTES)[0] ?? "";
+            const evalItem = {
+              kind: disposition,
+              delegationItemId,
+              disposition,
+              summary: cleanSummary,
+              reason,
+              bypassTypingMute,
+              fromHandoff: true,
+              text: spokenText,
+              frame: {
+                type: "delegation.context.append",
+                delegation_item_id: delegationItemId,
+                channel: "speakable",
+                content: [{ type: "input_text", text: spokenText }],
+              },
+            };
+            const verdict = typingAutoMute.evaluateOutbound(evalItem);
+            if (verdict.decision === "DROP") {
+              stats.typingMuteDrops += 1;
+              return { action: "suppress" };
+            }
+            if (verdict.decision === "HOLD") {
+              stats.typingMuteHolds += 1;
+              return { action: "hold" };
+            }
+          }
+          return {
+            action: "speak",
+            ...(nextSummary !== undefined ? { summary: nextSummary } : {}),
+            bypassTypingMute,
+          };
+        }
+        : null,
       screenAvailable: false,
       ...(adapters.expectedSteerBuild ? { expectedSteerBuild: adapters.expectedSteerBuild } : {}),
       ...(adapters.confirmation ? { confirmation: adapters.confirmation } : {}),
       onNotice: (notice) => {
-        events.emit("notice", notice);
-        if (speakNotice !== undefined) {
-          void Promise.resolve(speakNotice(notice)).catch((error) => {
-            events.emit("notice-error", { code: codeOf(error), message: messageOf(error) });
-          });
+        let outNotice = notice;
+        if ((voiceFilterConfig.enabled || typingMuteConfig.enabled) && notice !== null && typeof notice === "object") {
+          const rawKind = typeof notice.kind === "string" ? notice.kind : "";
+          const normKind = rawKind === "soft_pending" ? "progress" : (rawKind.startsWith("confirm") ? "confirm" : rawKind);
+          let bypassTypingMute = notice.bypassTypingMute === true || normKind === "confirm";
+          const rawText = typeof notice.text === "string" ? notice.text : (typeof notice.say === "string" ? notice.say : "");
+          if (voiceFilterConfig.enabled && rawText !== "") {
+            const classified = classifyVoiceText(rawText, { kind: normKind, source: "notice", screenAvailable: false });
+            if (!classified.speak && normKind !== "confirm") return;
+            if (classified.speak) {
+              outNotice = { ...notice, ...(typeof notice.text === "string" ? { text: classified.text } : { say: classified.text }) };
+              if (classified.bypassTypingMute) bypassTypingMute = true;
+            }
+          }
+          if (typingMuteConfig.enabled) {
+            const verdict = typingAutoMute.evaluateOutbound({
+              kind: normKind,
+              text: outNotice.text ?? outNotice.say ?? "",
+              bypassTypingMute,
+              source: "notice",
+            });
+            if (verdict.decision === "DROP") {
+              stats.typingMuteDrops += 1;
+              return;
+            }
+            if (verdict.decision === "HOLD") {
+              stats.typingMuteHolds += 1;
+              return;
+            }
+          }
         }
+        emitReadOnlyNotice(outNotice);
       },
       onAudit: (row) => events.emit("audit", row),
       clock,
@@ -1365,6 +1779,8 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       prompt: startInfo.prompt,
       realtimeStartInstructions,
       initialItems: startInfo.initialItems,
+      ...(schemaCapabilities !== null ? { schemaCapabilities } : {}),
+      ...(audioPreferences !== null ? { audioPreferences } : {}),
       onStage: (payload) => recordRealtimeStage(payload, "onStage"),
       mediaReady: async (answerSdp, reportStage) => {
         const isCurrent = () => token === liveToken && (state === "LIVE_STARTING" || state === "RECONNECTING");
@@ -1466,6 +1882,11 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
               throw new CallError("CALL_STATE", "lane closed during post-recovery flush", { state });
             }
             const rawFrame = item.frame ?? {};
+            if (rawFrame.type === "lane_progress" && rawFrame.notice) {
+              await deliverNoticeOut(rawFrame.notice);
+              flushedCount += 1;
+              return;
+            }
             const { _originEpoch: _ignored, ...wireFrame } = rawFrame;
             await rtc.sendEvent(wireFrame);
             flushedCount += 1;
@@ -1480,7 +1901,11 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       const notices = postRecoveryNoticeQueue.splice(0);
       for (const notice of notices) {
         if (state !== "LIVE" || closing) break;
-        emitReadOnlyNotice(notice);
+        if (notice.source === "lane_progress") {
+          await deliverNoticeOut(notice);
+        } else {
+          emitReadOnlyNotice(notice);
+        }
       }
       stats.reconnectFlushes += 1;
       events.emit("recovery-flushed", { mode: "respawn", seededCount, noticeCount: notices.length });
@@ -1596,6 +2021,10 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         const drained = pendingSpeechBuffer.markSeeded();
         const postStartItems = drained.filter((item) => !preStartKeys.has(`${item.delegationItemId}\u0000${item.text}`));
         for (const item of postStartItems) {
+          if (item.frame?.type === "lane_progress" && item.frame?.notice) {
+            postRecoveryNoticeQueue.push(item.frame.notice);
+            continue;
+          }
           postRecoveryNoticeQueue.push({
             kind: "recovery_status",
             delegationItemId: item.delegationItemId,
@@ -1712,6 +2141,8 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
         await handleDuplexFault(duplex.fault);
         return snapshot();
       }
+      await initNeuralVad();
+      if (closing || state === "CLOSED") return snapshot();
       transition("LIVE_STARTING");
       liveEpoch += 1;
       liveToken += 1;
@@ -1770,6 +2201,9 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       }
     }
     playbackGen = Math.max(playbackGen + 1, responseGen + 1);
+    laneProgressCoalescer.close();
+    detachClientListeners();
+    await closeNeuralVad();
     try {
       handoff?.close?.();
     } catch {
@@ -2063,7 +2497,10 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
       } catch {
         /* handoff close is idempotent */ // no-excuse-ok: catch
       }
+      laneProgressCoalescer.close();
+      detachClientListeners();
       for (const [label, thunk] of [
+        ["vad", () => closeNeuralVad()],
         ["rtc", () => rtc?.close?.()],
         ["appServer", () => appServer?.close?.()],
         ["duplex", () => duplex?.close?.()],
@@ -2105,6 +2542,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
     },
     start,
     bargeIn,
+    reportLaneProgress,
     stop,
     waitForState,
     snapshot,

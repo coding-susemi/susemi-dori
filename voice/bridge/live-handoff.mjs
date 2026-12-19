@@ -101,8 +101,8 @@ const SAY = Object.freeze({
 
 const REFUSALS = new Set(["turn_conflict", "held_draft", "session_busy"]);
 
-/** Speech errors that may have reached the wire: no retry, never counted delivered (IS-1). */
-const NO_SPEECH_RETRY = new Set(["RTC_TIMEOUT"]);
+/** Speech errors that may have reached the wire or reflect closed/reconnecting state: no retry. */
+const NO_SPEECH_RETRY = new Set(["RTC_TIMEOUT", "CALL_STATE", "RECONNECT_ABORTED"]);
 
 const normalizeText = (text) => String(text ?? "").normalize("NFC").replace(/\s+/gu, " ").trim();
 
@@ -162,10 +162,14 @@ export function createLiveHandoff(options = {}) {
     onStatus = () => {},
     settlementProbe,
     waitForPlaybackDrain,
+    beforeSpeak = null,
     screenAvailable = false,
   } = options;
   if (typeof connectBody !== "function") throw new HandoffError("HANDOFF_BAD_ARGUMENT", "connectBody is required");
   if (typeof appendSpeakable !== "function") throw new HandoffError("HANDOFF_BAD_ARGUMENT", "appendSpeakable is required");
+  if (beforeSpeak !== null && beforeSpeak !== undefined && typeof beforeSpeak !== "function") {
+    throw new HandoffError("HANDOFF_BAD_ARGUMENT", "beforeSpeak must be a function or null");
+  }
 
   const sink = createSpeechSink({ append: appendSpeakable, clock, dedupeMs: HANDOFF_LIMITS.speechDedupeMs });
   const seen = new Map();
@@ -228,14 +232,48 @@ export function createLiveHandoff(options = {}) {
 
   async function speakText(delegationItemId, disposition, optionsForSpeech = {}) {
     if (closed) return { delivered: false };
+    let effectiveSummary = optionsForSpeech.summary;
+    if (typeof beforeSpeak === "function") {
+      let decision = null;
+      try {
+        decision = await beforeSpeak({
+          delegationItemId,
+          disposition,
+          summary: optionsForSpeech.summary,
+          reason: optionsForSpeech.reason,
+        });
+      } catch {
+        // Fail-open on filter hook errors so critical handoff status is not silently dropped. // no-excuse-ok: catch
+        decision = null;
+      }
+      if (closed) return { delivered: false };
+      if (decision !== null && typeof decision === "object") {
+        if (decision.action === "suppress") return { delivered: false, suppressed: true };
+        if (decision.action === "hold") return { delivered: false, held: true };
+        if (typeof decision.summary === "string") {
+          let nextSummary = decision.summary.trim();
+          const completedPrefix = STATUS_TEXT.completed;
+          if (disposition === "completed") {
+            if (nextSummary === completedPrefix) nextSummary = "";
+            else if (
+              nextSummary.startsWith(completedPrefix)
+              && /^\s/u.test(nextSummary.slice(completedPrefix.length))
+            ) {
+              nextSummary = nextSummary.slice(completedPrefix.length).trim();
+            }
+          }
+          effectiveSummary = nextSummary;
+        }
+      }
+    }
     const input = {
       delegationItemId,
       disposition,
-      ...(optionsForSpeech.summary === undefined ? {} : { summary: optionsForSpeech.summary }),
+      ...(effectiveSummary === undefined ? {} : { summary: effectiveSummary }),
       ...(optionsForSpeech.reason === undefined ? {} : { reason: optionsForSpeech.reason }),
     };
     let result = await sink.speak(input);
-    // Only an error that proves the frame never left may be retried; a timeout may have spoken.
+    // Only an error that proves the frame never left may be retried; timeouts and state aborts never retry.
     if (result.speechError !== undefined && !NO_SPEECH_RETRY.has(result.speechError) && !closed) {
       result = await sink.speak(input);
     }
