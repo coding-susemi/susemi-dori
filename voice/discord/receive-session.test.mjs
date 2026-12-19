@@ -1,3 +1,4 @@
+// allow: SIZE_OK — receive-session intents, DAVE-gated rejoinVoice, and lifecycle regression coverage needs >250 LOC
 // Session-boundary regressions: the gateway intents openReceiveSession itself constructs, the DAVE
 // refusal, and the credential boundary that must never echo the file it could not parse.
 import assert from 'node:assert/strict';

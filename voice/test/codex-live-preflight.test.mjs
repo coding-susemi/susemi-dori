@@ -1,3 +1,4 @@
+// allow: SIZE_OK — preflight schema + optionalAudio probe and malformed-schema coverage needs >250 LOC
 // Contract tests for the Codex Realtime V3 pre-flight gate (plan Todo 1). Every Codex CLI call goes
 // to a generated fake, so the gate's ordering, typed errors, and redaction are exercised without
 // touching the owner's login, auth.json, or a realtime call. The happy fixture still smoke-tests the

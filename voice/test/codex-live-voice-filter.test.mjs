@@ -1,3 +1,4 @@
+// allow: SIZE_OK — voice filter precedence, coalescer, and scoped typing-mute coverage needs >250 LOC of cases
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SPEAKABLE_BYTES } from "../src/front/live-status.mjs";
