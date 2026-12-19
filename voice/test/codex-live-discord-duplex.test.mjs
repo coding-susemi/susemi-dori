@@ -1,4 +1,5 @@
 // label: contract-fake. Offline contract tests for the Codex Live Discord DAVE duplex adapter.
+// allow: SIZE_OK — single offline contract suite for discord-duplex sharing the fake gateway/DAVE/clock harness across baseline and v4 P1/P2 gates.
 // A fake discord.js client/connection and fake @discordjs/voice module are injected through
 // openReceiveSession hooks; real @discordjs/voice AudioPacket and real @discordjs/opus codecs
 // exercise normalization and 20 ms reblocking. No Discord gateway, token, or network is used.
@@ -12,6 +13,7 @@ import {
   DAVE_DECRYPT_BLOCKED,
   PRIVACY_GATE_VIOLATION,
   createDaveGateState,
+  createDiscordDuplex,
   daveSnapshot,
   evaluateDaveGate,
   hardDaveBlockers,
@@ -685,4 +687,619 @@ test("pure helpers unwrap RTP counters, classify occupancy, and evaluate the DAV
   assert.equal(normalizeAudioPacket(makeOpus(20)).sequence, null);
   assert.throws(() => normalizeAudioPacket({ payload: "nope" }), TypeError);
   assert.throws(() => normalizeAudioPacket(new AudioPacket(makeOpus(20), 1, 1, 0x1_0000_0000)), TypeError);
+});
+
+function makeV4Connection({
+  members = [[OWNER_ID, false], [BOT_ID, true]], dave = true, stats = {},
+  passthroughEnabled = false, consecutiveFailures = 0, failureTolerance = 36,
+  sessionReady = true, protocolVersion = 1,
+} = {}) {
+  const decryption = { successes: 0, failures: 0, passthroughs: 0, ...stats };
+  const daveState = {
+    protocolVersion,
+    session: {
+      ready: sessionReady,
+      getDecryptionStats: (userId) => {
+        if (userId !== OWNER_ID) return null;
+        const snapshot = { ...decryption };
+        snapshot.attempts ??= snapshot.successes + snapshot.failures;
+        return snapshot;
+      },
+      canPassthrough: () => passthroughEnabled,
+    },
+    pendingTransitions: new Map(),
+    reinitializing: false,
+    consecutiveFailures,
+    failureTolerance,
+    downgraded: false,
+    lastTransitionId: 1,
+  };
+  const conn = new EventEmitter();
+  conn.state = {
+    status: "ready",
+    networking: {
+      state: {
+        dave: dave ? daveState : null,
+        connectionData: { encryptionMode: "aead_xchacha20_poly1305_rtpsize", connectedClients: new Set(members.map(([id]) => id)) },
+      },
+    },
+  };
+  conn.joinConfig = { channelId: CHANNEL_ID, selfId: BOT_ID };
+  const subscriptions = [], subscribeCalls = [], unsubscribes = [];
+  conn.receiver = {
+    subscriptions: new Map(),
+    subscribe(userId, options) {
+      subscribeCalls.push({ userId, options });
+      const stream = new EventEmitter();
+      stream.destroyed = false;
+      stream.destroy = () => {
+        stream.destroyed = true;
+        conn.receiver.subscriptions.delete(userId);
+        stream.emit("close");
+      };
+      conn.receiver.subscriptions.set(userId, stream);
+      subscriptions.push(stream);
+      return stream;
+    },
+  };
+  conn.subscribe = (player) => ({ unsubscribe: () => unsubscribes.push(player) });
+  conn.destroyCalls = 0;
+  conn.destroy = () => { conn.destroyCalls += 1; };
+  return { conn, decryption, daveState, subscriptions, subscribeCalls, unsubscribes };
+}
+
+function attachPauseSpies(player) {
+  player.pauseCalls = [];
+  player.unpauseCalls = 0;
+  player.pause = (interpolateSilence) => {
+    player.pauseCalls.push(interpolateSilence);
+    player.state = { status: "paused", resource: player.state?.resource };
+    return true;
+  };
+  player.unpause = () => {
+    player.unpauseCalls += 1;
+    player.state = { status: "playing", resource: player.state?.resource };
+    return true;
+  };
+}
+
+function emitConnStatus(conn, nextStatus) {
+  const prev = { ...conn.state };
+  conn.state = { ...conn.state, status: nextStatus };
+  conn.emit("stateChange", prev, conn.state);
+}
+
+async function flushMicrotasks(turns = 6) {
+  for (let i = 0; i < turns; i += 1) await Promise.resolve();
+}
+
+test("P1 soft grace recovers within disconnectGraceMs without rejoin, coalesces Disconnected, and stays off by default", async () => {
+  const off = makeHarness();
+  const offAdapter = await open(off);
+  const offEvents = [];
+  offAdapter.on("reconnecting", (e) => offEvents.push(e));
+  emitConnStatus(off.connection, "disconnected");
+  assert.equal(offEvents.length, 0);
+  assert.equal(offAdapter.mediaSuspended, false);
+  assert.equal(offAdapter.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 1);
+  await offAdapter.close();
+
+  const h = makeHarness();
+  const waitDaveCalls = [];
+  h.hooks.waitForDaveReady = async (conn, opts) => {
+    waitDaveCalls.push({ conn, hasClock: typeof opts?.clock?.now === "function", hasSignal: Boolean(opts?.signal) });
+    return true;
+  };
+  const adapter = await open(h, { reconnect: { enabled: true, disconnectGraceMs: 5_000 } });
+  const events = [];
+  adapter.on("reconnecting", (e) => events.push(["reconnecting", e]));
+  adapter.on("reconnected", (e) => events.push(["reconnected", e]));
+
+  // Non-Disconnected transitions never trigger recovery.
+  emitConnStatus(h.connection, "signalling");
+  emitConnStatus(h.connection, "connecting");
+  assert.equal(events.length, 0);
+  assert.equal(adapter.mediaSuspended, false);
+
+  assert.equal(adapter.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 1);
+  emitConnStatus(h.connection, "disconnected");
+  emitConnStatus(h.connection, "disconnected"); // single-flight coalesce
+  assert.equal(events.length, 1);
+  assert.equal(events[0][0], "reconnecting");
+  assert.equal(adapter.mediaSuspended, true);
+  assert.equal(adapter.recovering, true);
+  assert.equal(adapter.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 0);
+
+  const waitPromise = adapter.waitForRecovery();
+  h.clock.advance(2_000);
+  emitConnStatus(h.connection, "signalling");
+  h.clock.advance(1_000);
+  emitConnStatus(h.connection, "connecting");
+  h.clock.advance(1_000);
+  emitConnStatus(h.connection, "ready");
+  const outcome = await waitPromise;
+  assert.deepEqual(outcome, { ok: true, mode: "soft", attempts: 0 });
+  assert.equal(h.joinCalls.length, 1, "soft grace must not call session.rejoinVoice");
+  assert.equal(adapter.mediaSuspended, false);
+  assert.equal(adapter.recovering, false);
+  assert.equal(events.length, 2);
+  assert.deepEqual(events[1], ["reconnected", { mode: "soft", attempts: 0 }]);
+  assert.equal(waitDaveCalls.at(-1).hasClock, true);
+  assert.equal(waitDaveCalls.at(-1).hasSignal, true);
+  assert.equal(adapter.writePcm48({ epoch: "e1", gen: 2, pcm: makePcm48() }), 1);
+  await adapter.close();
+});
+
+test("P1 hard rejoin resets SSRC, exempts Stage-2 bot voiceStateUpdate, isolates old transport, and bounds attempts", async () => {
+  const h = makeHarness();
+  const nextConn = makeV4Connection();
+  let rejoinCallCount = 0;
+  h.hooks.joinVoice = (opts) => {
+    h.joinCalls.push(opts);
+    if (h.joinCalls.length === 1) return h.connection;
+    rejoinCallCount += 1;
+    if (rejoinCallCount === 1) throw new Error("transient gateway failure");
+    return nextConn.conn;
+  };
+  const adapter = await open(h, {
+    reconnect: { enabled: true, disconnectGraceMs: 5_000, maxRejoinAttempts: 5, backoffMs: [1000, 2000, 4000, 8000, 15000] },
+  });
+
+  // Establish initial SSRC=500 before drop.
+  const frames = [];
+  adapter.on("frames", (batch) => frames.push(...batch));
+  emitPacket(h, makeOpus(20), { sequence: 1, timestamp: 0, ssrc: 500 });
+  assert.equal(frames.length, 1);
+  const oldStream = h.subscriptions.at(-1);
+
+  emitConnStatus(h.connection, "disconnected");
+  const recovery = adapter.waitForRecovery();
+  // Stage-2 bot voiceStateUpdate (bot_absent) during recovery is exempt.
+  h.emitLeave(BOT_ID);
+  assert.equal(adapter.fault, null);
+
+  // Grace expires at 5000ms -> backoff 1000ms (attempt 1 fails) -> backoff 2000ms (attempt 2 succeeds).
+  h.clock.advance(5_000);
+  await flushMicrotasks();
+  h.clock.advance(1_000);
+  await flushMicrotasks();
+  assert.equal(rejoinCallCount, 1);
+  assert.equal(adapter.mediaSuspended, true);
+  h.clock.advance(2_000);
+  await flushMicrotasks();
+  const outcome = await recovery;
+  assert.deepEqual(outcome, { ok: true, mode: "rejoin", attempts: 2 });
+  assert.equal(adapter.mediaSuspended, false);
+  assert.equal(adapter.fault, null);
+  assert.equal(h.joinCalls.at(-1).daveEncryption, true);
+  assert.equal(h.unsubscribes.length, 1, "old player subscription must be detached on rebind");
+
+  // Old transport events must not disturb the rebound connection.
+  emitConnStatus(h.connection, "disconnected");
+  oldStream.emit("data", new AudioPacket(makeOpus(20), 2, 960, 500));
+  assert.equal(adapter.recovering, false);
+  assert.equal(adapter.fault, null);
+
+  // New SSRC=9999 accepted after SSRC reset.
+  nextConn.subscriptions.at(-1).emit("data", new AudioPacket(makeOpus(20), 10, 0, 9999));
+  assert.equal(frames.length, 2);
+  assert.equal(frames[1].ssrc, 9999);
+  assert.equal(adapter.fault, null);
+  await adapter.close();
+
+  // Bounded attempts: exhaustion produces terminal fault and leaves 0 timers.
+  const exh = makeHarness();
+  let exhJoins = 0;
+  exh.hooks.joinVoice = (opts) => {
+    exh.joinCalls.push(opts);
+    exhJoins += 1;
+    if (exhJoins === 1) return exh.connection;
+    throw new Error("still down");
+  };
+  const exhAdapter = await open(exh, {
+    reconnect: { enabled: true, disconnectGraceMs: 100, maxRejoinAttempts: 2, backoffMs: [50, 100] },
+  });
+  emitConnStatus(exh.connection, "disconnected");
+  const exhRec = exhAdapter.waitForRecovery();
+  exh.clock.advance(100);
+  await flushMicrotasks();
+  exh.clock.advance(50);
+  await flushMicrotasks();
+  exh.clock.advance(100);
+  await flushMicrotasks();
+  const exhOut = await exhRec;
+  assert.equal(exhOut.ok, false);
+  assert.equal(exhAdapter.fault?.code, DAVE_DECRYPT_BLOCKED);
+  assert.equal(exhAdapter.fault?.reason, "RECONNECT_EXHAUSTED");
+  assert.equal(exhAdapter.mediaSuspended, true);
+  assert.equal(exh.clock.timers.size, 0);
+  await exhAdapter.close();
+});
+
+test("P1 Stage-3 re-gate fails closed on unencryptedPassthroughPackets, waitForDaveReady false/throw, or occupancy breach", async () => {
+  // (a) unencryptedPassthroughPackets: 1 -> terminal DAVE_PASSTHROUGH_ONLY, never emits reconnected.
+  const pt = makeHarness();
+  const ptNext = makeV4Connection({ stats: { passthroughs: 1 } });
+  pt.hooks.joinVoice = (opts) => {
+    pt.joinCalls.push(opts);
+    return pt.joinCalls.length === 1 ? pt.connection : ptNext.conn;
+  };
+  const ptAdapter = await open(pt, {
+    reconnect: { enabled: true, disconnectGraceMs: 100, maxRejoinAttempts: 2, backoffMs: [50] },
+  });
+  const ptReconnected = [];
+  ptAdapter.on("reconnected", (e) => ptReconnected.push(e));
+  emitConnStatus(pt.connection, "disconnected");
+  const ptRec = ptAdapter.waitForRecovery();
+  pt.clock.advance(100);
+  await flushMicrotasks();
+  pt.clock.advance(50);
+  await flushMicrotasks();
+  await ptRec;
+  assert.equal(ptAdapter.fault?.code, DAVE_DECRYPT_BLOCKED);
+  assert.equal(ptAdapter.fault?.reason, "DAVE_PASSTHROUGH_ONLY");
+  assert.equal(ptAdapter.mediaSuspended, true);
+  assert.equal(ptReconnected.length, 0);
+  assert.equal(ptAdapter.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 0);
+  await ptAdapter.close();
+
+  // (b) waitForDaveReady => false -> terminal DAVE_SESSION_NOT_READY, mediaSuspended stays true.
+  const nr = makeHarness();
+  let daveCalls = 0;
+  nr.hooks.waitForDaveReady = async () => {
+    daveCalls += 1;
+    return daveCalls === 1;
+  };
+  const nrAdapter = await open(nr, { reconnect: { enabled: true, disconnectGraceMs: 100 } });
+  emitConnStatus(nr.connection, "disconnected");
+  const nrRec = nrAdapter.waitForRecovery();
+  emitConnStatus(nr.connection, "ready");
+  await nrRec;
+  assert.equal(nrAdapter.fault?.code, DAVE_DECRYPT_BLOCKED);
+  assert.equal(nrAdapter.fault?.reason, "DAVE_SESSION_NOT_READY");
+  assert.equal(nrAdapter.mediaSuspended, true);
+  assert.equal(nr.clock.timers.size, 0);
+  await nrAdapter.close();
+
+  // (c) waitForDaveReady throws -> terminal DAVE_READINESS_CHECK_FAILED.
+  const th = makeHarness();
+  let thCalls = 0;
+  th.hooks.waitForDaveReady = async () => {
+    thCalls += 1;
+    if (thCalls === 1) return true;
+    throw new Error("probe exploded");
+  };
+  const thAdapter = await open(th, { reconnect: { enabled: true, disconnectGraceMs: 100 } });
+  emitConnStatus(th.connection, "disconnected");
+  const thRec = thAdapter.waitForRecovery();
+  emitConnStatus(th.connection, "ready");
+  await thRec;
+  assert.equal(thAdapter.fault?.code, DAVE_DECRYPT_BLOCKED);
+  assert.equal(thAdapter.fault?.reason, "DAVE_READINESS_CHECK_FAILED");
+  assert.equal(thAdapter.mediaSuspended, true);
+  await thAdapter.close();
+
+  // (d) Default clock-based pollDaveReady bounds wait and leaves 0 timers on timeout.
+  const poll = makeHarness();
+  delete poll.hooks.waitForDaveReady;
+  const pollAdapter = await open(poll, {
+    reconnect: { enabled: true, disconnectGraceMs: 100, daveReadyTimeoutMs: 500, davePollIntervalMs: 100 },
+  });
+  poll.daveState.session.ready = false;
+  emitConnStatus(poll.connection, "disconnected");
+  const pollRec = pollAdapter.waitForRecovery();
+  emitConnStatus(poll.connection, "ready");
+  await flushMicrotasks();
+  for (let i = 0; i < 6; i += 1) {
+    poll.clock.advance(100);
+    await flushMicrotasks();
+  }
+  await pollRec;
+  assert.equal(pollAdapter.fault?.code, DAVE_DECRYPT_BLOCKED);
+  assert.equal(pollAdapter.fault?.reason, "DAVE_SESSION_NOT_READY");
+  assert.equal(poll.clock.timers.size, 0);
+  await pollAdapter.close();
+});
+
+test("P1 OWNER_ABSENT (null & move), 3rd-party join, and OWNER_IS_BOT during recovery execute 0ms sync cutoff", async () => {
+  const cases = [
+    {
+      label: "OWNER_ABSENT after===null",
+      reason: "OWNER_ABSENT",
+      trigger: (h) => h.emitLeave(OWNER_ID),
+    },
+    {
+      label: "OWNER_ABSENT channel move",
+      reason: "OWNER_ABSENT",
+      trigger: (h) => h.client.emit("voiceStateUpdate", voiceState(OWNER_ID, CHANNEL_ID), voiceState(OWNER_ID, "999000111222")),
+    },
+    {
+      label: "ROOM_NOT_EXCLUSIVE 3rd-party join",
+      reason: "ROOM_NOT_EXCLUSIVE",
+      trigger: (h) => h.emitJoin(OTHER_ID),
+    },
+    {
+      label: "OWNER_IS_BOT",
+      reason: "OWNER_IS_BOT",
+      trigger: (h) => {
+        h.client.emit("voiceStateUpdate", voiceState(OWNER_ID, "other-ch", true), voiceState(OWNER_ID, CHANNEL_ID, true));
+      },
+    },
+  ];
+  for (const scenario of cases) {
+    const h = makeHarness();
+    const adapter = await open(h, {
+      reconnect: { enabled: true, disconnectGraceMs: 5_000, maxRejoinAttempts: 3, backoffMs: [1000] },
+    });
+    const reconnected = [];
+    adapter.on("reconnected", (e) => reconnected.push(e));
+    emitConnStatus(h.connection, "disconnected");
+    const recPromise = adapter.waitForRecovery();
+    assert.ok(h.clock.timers.size > 0, `${scenario.label}: soft-grace timer should be armed`);
+
+    // Trigger privacy breach at t=0ms synchronously before advancing clock.
+    scenario.trigger(h);
+    assert.equal(adapter.fault?.code, PRIVACY_GATE_VIOLATION, scenario.label);
+    assert.equal(adapter.fault?.reason, scenario.reason, scenario.label);
+    assert.equal(adapter.mediaSuspended, true, scenario.label);
+    assert.equal(h.clock.timers.size, 0, `${scenario.label}: recovery timers must be preempted at 0ms`);
+
+    h.clock.advance(60_000);
+    await flushMicrotasks();
+    const out = await recPromise;
+    assert.equal(out.ok, false, scenario.label);
+    assert.equal(h.joinCalls.length, 1, `${scenario.label}: must not attempt rejoin after privacy fault`);
+    assert.equal(reconnected.length, 0, scenario.label);
+    await adapter.close();
+
+    // Also verify AbortSignal preemption during Stage-3 waitForDaveReady for OWNER_ABSENT.
+    if (scenario.label === "OWNER_ABSENT after===null") {
+      const h3 = makeHarness();
+      let sig3 = null;
+      let calls3 = 0;
+      h3.hooks.waitForDaveReady = async (_conn, opts) => {
+        calls3 += 1;
+        if (calls3 === 1) return true;
+        sig3 = opts.signal;
+        return new Promise((resolve) => {
+          opts.signal.addEventListener("abort", () => resolve(false), { once: true });
+        });
+      };
+      const a3 = await open(h3, { reconnect: { enabled: true, disconnectGraceMs: 5_000 } });
+      emitConnStatus(h3.connection, "disconnected");
+      const r3 = a3.waitForRecovery();
+      emitConnStatus(h3.connection, "ready");
+      await flushMicrotasks();
+      assert.equal(sig3?.aborted, false);
+      h3.emitLeave(OWNER_ID);
+      assert.equal(sig3?.aborted, true, "Stage-3 waitForDaveReady signal must abort at 0ms on OWNER_ABSENT");
+      assert.equal(a3.fault?.reason, "OWNER_ABSENT");
+      await r3;
+      await a3.close();
+    }
+  }
+});
+
+test("P2 pausePlayback/resumePlayback buffer up to 30 frames, ignore Idle while paused, and finishPlayback writes 13x20ms=260ms Opus tail", async () => {
+  const h = makeHarness();
+  const adapter = await open(h, { tailPaddingMs: 250, maxHoldFrames: 30 });
+  attachPauseSpies(h.player);
+  const events = [];
+  for (const name of ["playbackStarted", "playbackPaused", "playbackResumed", "playbackFinished", "playbackDrained"]) {
+    adapter.on(name, (payload) => events.push([name, payload]));
+  }
+
+  assert.equal(adapter.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 1);
+  assert.equal(adapter.pausePlayback(1), true);
+  assert.equal(adapter.pausePlayback(1), false, "duplicate pause is a no-op");
+  assert.deepEqual(h.player.pauseCalls, [true]);
+
+  // Idle while paused is ignored (no playbackDrained, stream stays open).
+  h.player.emit("stateChange", { status: "paused" }, { status: "idle" });
+  assert.equal(events.some(([name]) => name === "playbackDrained"), false);
+
+  // Write 35 frames while paused -> drop oldest 5, hold 30, 0 written to stream yet.
+  for (let i = 0; i < 35; i += 1) {
+    assert.equal(adapter.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 1);
+  }
+  assert.equal(adapter.stats().opusPackets, 1);
+  assert.equal(adapter.stats().pausedDroppedFrames, 5);
+
+  // finishPlayback while paused defers until resumePlayback.
+  assert.equal(adapter.finishPlayback(1), true);
+  assert.equal(adapter.finishPlayback(1), false, "duplicate finish while paused is a no-op");
+  assert.equal(adapter.stats().tailOpusPackets, 0);
+
+  // Resume drains 30 held frames, calls unpause, then appends 13x20ms=260ms tail and ends stream.
+  assert.equal(adapter.resumePlayback(1), true);
+  assert.equal(h.player.unpauseCalls, 1);
+  assert.equal(adapter.stats().opusPackets, 31);
+  assert.equal(adapter.stats().tailOpusPackets, 13);
+  const stream = h.player.playCalls[0].stream;
+  assert.equal(stream.writableEnded, true);
+
+  // Duplicate finishPlayback and gen>currentGen / null are safe no-ops; late write to ended gen is stale.
+  assert.equal(adapter.finishPlayback(1), false);
+  assert.equal(adapter.finishPlayback(null), false);
+  assert.equal(adapter.finishPlayback(2), false);
+  assert.equal(adapter.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 0);
+  assert.equal(adapter.stats().tailOpusPackets, 13);
+
+  // Verify every emitted packet (31 audio + 13 tail = 44) decodes to 3840 bytes, and last 13 are near-silent.
+  const packets = drainPlayer(h);
+  assert.equal(packets.length, 44);
+  const dec = new OpusEncoder(PCM.sampleRate, PCM.channels);
+  for (const pkt of packets) assert.equal(Buffer.from(dec.decode(pkt)).byteLength, FRAME_BYTES);
+  const lastTailPcm = Buffer.from(dec.decode(packets.at(-1)));
+  let peak = 0;
+  for (let i = 0; i < lastTailPcm.length; i += 2) peak = Math.max(peak, Math.abs(lastTailPcm.readInt16LE(i)));
+  assert.ok(peak < 50, `tail Opus frame must decode to near-silence, got peak=${peak}`);
+
+  // Player transitions to Idle -> playbackDrained fires AFTER playbackFinished.
+  h.player.emit("stateChange", { status: "playing" }, { status: "idle" });
+  assert.deepEqual(events.map(([name]) => name), [
+    "playbackStarted", "playbackPaused", "playbackResumed", "playbackFinished", "playbackDrained",
+  ]);
+  await adapter.close();
+});
+
+test("P2 stopPlayback, gen>currentGen, and fail during pause clear queue with 0 tail and no playbackDrained", async () => {
+  // (a) stopPlayback during pause -> 0 held frames written, 0 tail, no playbackDrained.
+  const s = makeHarness();
+  const sa = await open(s, { tailPaddingMs: 250 });
+  attachPauseSpies(s.player);
+  const sEvents = [];
+  for (const name of ["playbackFinished", "playbackDrained", "playbackStopped"]) {
+    sa.on(name, () => sEvents.push(name));
+  }
+  assert.equal(sa.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 1);
+  assert.equal(sa.pausePlayback(1), true);
+  assert.equal(sa.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 1);
+  assert.equal(sa.finishPlayback(1), true);
+  assert.equal(sa.stopPlayback(1), true);
+  assert.equal(sa.paused, false);
+  assert.equal(sa.stats().opusPackets, 1);
+  assert.equal(sa.stats().tailOpusPackets, 0);
+  assert.equal(s.player.playCalls[0].stream.destroyed, true);
+  assert.deepEqual(sEvents, ["playbackStopped"]);
+  assert.equal(sa.resumePlayback(1), false);
+  await sa.close();
+
+  // (b) gen > currentGen during pause clears pause/queue/endPending with 0 tail and no playbackDrained.
+  const g = makeHarness();
+  const ga = await open(g, { tailPaddingMs: 250 });
+  attachPauseSpies(g.player);
+  const gDrained = [];
+  ga.on("playbackDrained", (e) => gDrained.push(e));
+  assert.equal(ga.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 1);
+  assert.equal(ga.pausePlayback(1), true);
+  assert.equal(ga.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 1);
+  assert.equal(ga.finishPlayback(1), true);
+  assert.equal(ga.writePcm48({ epoch: "e1", gen: 2, pcm: makePcm48() }), 1);
+  assert.equal(ga.paused, false);
+  assert.equal(ga.stats().tailOpusPackets, 0);
+  assert.equal(g.player.playCalls[0].stream.destroyed, true);
+  assert.equal(gDrained.length, 0);
+  assert.equal(ga.finishPlayback(2), true);
+  assert.equal(ga.stats().tailOpusPackets, 13);
+  await ga.close();
+
+  // (c) fail() during pause -> 0 plaintext, 0 tail, no playbackDrained.
+  const f = makeHarness();
+  const fa = await open(f, { tailPaddingMs: 250 });
+  attachPauseSpies(f.player);
+  const fDrained = [];
+  fa.on("playbackDrained", () => fDrained.push(true));
+  assert.equal(fa.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 1);
+  assert.equal(fa.pausePlayback(1), true);
+  assert.equal(fa.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 1);
+  f.emitLeave(OWNER_ID);
+  assert.equal(fa.fault?.reason, "OWNER_ABSENT");
+  assert.equal(fa.paused, false);
+  assert.equal(fa.stats().opusPackets, 1);
+  assert.equal(fa.stats().tailOpusPackets, 0);
+  assert.equal(fDrained.length, 0);
+  await fa.close();
+
+  // (d) Default tailPaddingMs: 0 writes 0 tail packets on finishPlayback.
+  const z = makeHarness();
+  const za = await open(z);
+  assert.equal(za.writePcm48({ epoch: "e1", gen: 1, pcm: makePcm48() }), 1);
+  assert.equal(za.finishPlayback(1), true);
+  assert.equal(za.stats().tailOpusPackets, 0);
+  assert.equal(z.player.playCalls[0].stream.writableEnded, true);
+  await za.close();
+});
+
+test("malformed reconnect/tail config, missing player, and waitForRecovery abort/timeout fail closed cleanly", async () => {
+  const h = makeHarness();
+  const badConfigs = [
+    { reconnect: "yes" },
+    { reconnect: { enabled: "true" } },
+    { reconnect: { enabled: true, backoffMs: [] } },
+    { reconnect: { enabled: true, backoffMs: [-1] } },
+    { reconnect: { enabled: true, maxRejoinAttempts: 0 } },
+    { reconnect: { enabled: true, disconnectGraceMs: -10 } },
+    { tailPaddingMs: -5 },
+    { maxHoldFrames: 0 },
+  ];
+  for (const bad of badConfigs) {
+    await assert.rejects(
+      openDiscordDuplex({ token: TOKEN, hooks: h.hooks, voice: h.voiceModule, clock: h.clock, ...bad }),
+      (err) => err instanceof TypeError || err instanceof RangeError,
+    );
+  }
+  assert.equal(h.joinCalls.length, 0);
+
+  // Missing player fails closed in createDiscordDuplex.
+  assert.throws(() => createDiscordDuplex({
+    session: { guildId: GUILD_ID, channelId: CHANNEL_ID, ownerId: OWNER_ID, connection: h.connection, client: h.client, close: async () => {} },
+    voice: { createAudioPlayer: () => null },
+  }), TypeError);
+
+  // waitForRecovery respects AbortSignal and timeoutMs without leaking timers.
+  const wr = makeHarness();
+  const wra = await open(wr, { reconnect: { enabled: true, disconnectGraceMs: 5_000 } });
+  emitConnStatus(wr.connection, "disconnected");
+  const ac = new AbortController();
+  const abortedWait = wra.waitForRecovery({ signal: ac.signal });
+  ac.abort();
+  assert.deepEqual(await abortedWait, { ok: false, reason: "ABORTED" });
+
+  const timedWait = wra.waitForRecovery({ timeoutMs: 200 });
+  wr.clock.advance(200);
+  assert.deepEqual(await timedWait, { ok: false, reason: "TIMEOUT" });
+  await wra.close();
+  assert.equal(wr.clock.timers.size, 0);
+});
+
+test("P1 bot_absent during recovery does not mask subsequent 3rd-party join or owner departure", async () => {
+  // (a) Stage-2 bot_absent followed by 3rd-party join -> 0ms sync cutoff ROOM_NOT_EXCLUSIVE, 0 timers left.
+  const third = makeHarness();
+  const thirdAdapter = await open(third, {
+    reconnect: { enabled: true, disconnectGraceMs: 5_000, maxRejoinAttempts: 3, backoffMs: [1000] },
+  });
+  const thirdReconnected = [];
+  thirdAdapter.on("reconnected", (e) => thirdReconnected.push(e));
+  emitConnStatus(third.connection, "disconnected");
+  const thirdRec = thirdAdapter.waitForRecovery();
+  third.emitLeave(BOT_ID);
+  assert.equal(thirdAdapter.fault, null, "bot_absent alone during recovery stays exempt");
+  assert.ok(third.clock.timers.size > 0);
+  third.emitJoin(OTHER_ID);
+  assert.equal(thirdAdapter.fault?.code, PRIVACY_GATE_VIOLATION);
+  assert.equal(thirdAdapter.fault?.reason, "ROOM_NOT_EXCLUSIVE");
+  assert.equal(thirdAdapter.mediaSuspended, true);
+  assert.equal(third.clock.timers.size, 0, "recovery timers must abort at 0ms");
+  third.clock.advance(60_000);
+  await flushMicrotasks();
+  assert.equal((await thirdRec).ok, false);
+  assert.equal(third.joinCalls.length, 1);
+  assert.equal(thirdReconnected.length, 0);
+  await thirdAdapter.close();
+
+  // (b) Stage-2 bot_absent followed by owner departure (null and move) -> 0ms sync cutoff OWNER_ABSENT, 0 timers left.
+  for (const [label, trigger] of [
+    ["after===null", (h) => h.emitLeave(OWNER_ID)],
+    ["channel move", (h) => h.client.emit("voiceStateUpdate", voiceState(OWNER_ID, CHANNEL_ID), voiceState(OWNER_ID, "999000111222"))],
+  ]) {
+    const owner = makeHarness();
+    const ownerAdapter = await open(owner, {
+      reconnect: { enabled: true, disconnectGraceMs: 5_000, maxRejoinAttempts: 3, backoffMs: [1000] },
+    });
+    emitConnStatus(owner.connection, "disconnected");
+    const ownerRec = ownerAdapter.waitForRecovery();
+    owner.emitLeave(BOT_ID);
+    assert.equal(ownerAdapter.fault, null, `${label}: bot_absent alone stays exempt`);
+    trigger(owner);
+    assert.equal(ownerAdapter.fault?.code, PRIVACY_GATE_VIOLATION, label);
+    assert.equal(ownerAdapter.fault?.reason, "OWNER_ABSENT", label);
+    assert.equal(ownerAdapter.mediaSuspended, true, label);
+    assert.equal(owner.clock.timers.size, 0, `${label}: recovery timers must abort at 0ms`);
+    owner.clock.advance(60_000);
+    await flushMicrotasks();
+    assert.equal((await ownerRec).ok, false, label);
+    assert.equal(owner.joinCalls.length, 1, label);
+    await ownerAdapter.close();
+  }
 });
