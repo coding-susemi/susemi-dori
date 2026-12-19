@@ -805,7 +805,6 @@ export function createDiscordDuplex({
     recoveryAbort = controller;
     stats.reconnectStarts += 1;
     logDave("reconnecting", { reason });
-    adapter.emit("reconnecting", { reason, attempt: 0 });
     const promise = runRecovery(controller.signal).finally(() => {
       if (activeStageCleanup !== null) {
         const cleanup = activeStageCleanup;
@@ -816,6 +815,7 @@ export function createDiscordDuplex({
       if (recoveringPromise === promise) recoveringPromise = null;
     });
     recoveringPromise = promise;
+    adapter.emit("reconnecting", { reason, attempt: 0 });
     return promise;
   }
 
@@ -832,6 +832,8 @@ export function createDiscordDuplex({
     if (recoveringPromise === null) {
       if (fault !== null) return { ok: false, fault };
       if (closed) return { ok: false, reason: "CLOSED" };
+      if (detached) return { ok: false, reason: "DETACHED" };
+      if (mediaSuspended) return { ok: false, reason: "MEDIA_SUSPENDED" };
       return { ok: true, recovering: false };
     }
     if (signal?.aborted) return { ok: false, reason: "ABORTED" };

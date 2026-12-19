@@ -1343,3 +1343,97 @@ test("P1 bot_absent during recovery does not mask subsequent 3rd-party join or o
     await ownerAdapter.close();
   }
 });
+
+test("P1 synchronous waitForRecovery inside reconnecting listener awaits full Stage 1-3 re-gate", async () => {
+  // (a) Happy path: waitForRecovery called synchronously from "reconnecting" waits through soft grace, rejoin, and Stage-3 DAVE re-gate.
+  const h = makeHarness();
+  const nextConn = makeV4Connection();
+  h.hooks.joinVoice = (opts) => {
+    h.joinCalls.push(opts);
+    return h.joinCalls.length === 1 ? h.connection : nextConn.conn;
+  };
+  let waitDaveCalls = 0;
+  h.hooks.waitForDaveReady = async () => {
+    waitDaveCalls += 1;
+    return true;
+  };
+  const adapter = await open(h, {
+    reconnect: { enabled: true, disconnectGraceMs: 200, maxRejoinAttempts: 2, backoffMs: [100] },
+  });
+  const reconnected = [];
+  let listenerState = null;
+  let syncWait = null;
+  let settled = false;
+  let waitOutcome = null;
+  adapter.on("reconnected", (e) => reconnected.push(e));
+  adapter.on("reconnecting", () => {
+    listenerState = { mediaSuspended: adapter.mediaSuspended, recovering: adapter.recovering };
+    syncWait = adapter.waitForRecovery({ timeoutMs: 5_000 });
+    syncWait.then((res) => {
+      settled = true;
+      waitOutcome = res;
+    });
+  });
+
+  emitConnStatus(h.connection, "disconnected");
+  assert.deepEqual(listenerState, { mediaSuspended: true, recovering: true });
+  assert.ok(syncWait !== null, "reconnecting listener must have invoked waitForRecovery");
+  await flushMicrotasks();
+  assert.equal(settled, false, "waitForRecovery must not resolve early before Stage 1-3 completes");
+  assert.equal(reconnected.length, 0);
+  assert.equal(adapter.mediaSuspended, true);
+  assert.equal(h.joinCalls.length, 1);
+
+  // Soft grace expires (200ms) -> rejoin backoff (100ms) -> rejoin + Stage-3 re-gate.
+  h.clock.advance(200);
+  await flushMicrotasks();
+  assert.equal(settled, false, "waitForRecovery must still wait during rejoin backoff");
+  h.clock.advance(100);
+  await flushMicrotasks();
+  const outcome = await syncWait;
+  assert.equal(settled, true);
+  assert.deepEqual(outcome, { ok: true, mode: "rejoin", attempts: 1 });
+  assert.deepEqual(waitOutcome, outcome);
+  assert.equal(h.joinCalls.length, 2);
+  assert.equal(waitDaveCalls, 2, "Stage-3 waitForDaveReady must run before waitForRecovery resolves");
+  assert.equal(reconnected.length, 1);
+  assert.equal(adapter.mediaSuspended, false);
+  assert.equal(adapter.recovering, false);
+  await adapter.close();
+  assert.equal(h.clock.timers.size, 0);
+
+  // (b) Fail-closed path: Stage-3 DAVE blocker during sync waitForRecovery resolves ok:false and never lifts mediaSuspended.
+  const pt = makeHarness();
+  const ptNext = makeV4Connection({ stats: { passthroughs: 1 } });
+  pt.hooks.joinVoice = (opts) => {
+    pt.joinCalls.push(opts);
+    return pt.joinCalls.length === 1 ? pt.connection : ptNext.conn;
+  };
+  const ptAdapter = await open(pt, {
+    reconnect: { enabled: true, disconnectGraceMs: 100, maxRejoinAttempts: 2, backoffMs: [50] },
+  });
+  const ptReconnected = [];
+  let ptWait = null;
+  let ptSettled = false;
+  ptAdapter.on("reconnected", (e) => ptReconnected.push(e));
+  ptAdapter.on("reconnecting", () => {
+    ptWait = ptAdapter.waitForRecovery({ timeoutMs: 5_000 });
+    ptWait.then(() => { ptSettled = true; });
+  });
+
+  emitConnStatus(pt.connection, "disconnected");
+  await flushMicrotasks();
+  assert.equal(ptSettled, false, "waitForRecovery must stay pending until Stage-3 re-gate runs");
+  pt.clock.advance(100);
+  await flushMicrotasks();
+  pt.clock.advance(50);
+  await flushMicrotasks();
+  const ptOutcome = await ptWait;
+  assert.equal(ptOutcome.ok, false);
+  assert.equal(ptAdapter.fault?.code, DAVE_DECRYPT_BLOCKED);
+  assert.equal(ptAdapter.fault?.reason, "DAVE_PASSTHROUGH_ONLY");
+  assert.equal(ptAdapter.mediaSuspended, true);
+  assert.equal(ptReconnected.length, 0);
+  await ptAdapter.close();
+  assert.equal(pt.clock.timers.size, 0);
+});
