@@ -501,7 +501,7 @@ reconnecting, reconnected, barge-in-paused, barge-in-resumed, vad-mode, typing-m
 
 ### 12.5 알려진 제약 및 오프라인 검증
 
-- 현재 `openDiscordDuplex`는 `openReceiveSession`에 `includeTypingIntent`를 아직 전달하지 않는다. 따라서 기존 `GuildMessages` 의도 기반 `messageCreate` 신호는 동작하지만, 실시간 `typingStart` 수신에는 후속으로 `discord-duplex.mjs`의 `includeTypingIntent` 전달이 필요하다.
+- `openDiscordDuplex`는 `includeTypingIntent`(기본 `false`)를 `openReceiveSession`으로 전달한다. CLI는 타이핑 자동 음소거가 켜져 있으면(`resolveCallV4Options` 기본값, `--no-typing-mute`면 꺼짐) `includeTypingIntent: true`를 넘겨 `GuildMessageTyping` 의도를 추가하고 실시간 `typingStart`를 수신한다. 옵션이 없거나 유효하지 않으면 기존 4개 의도(`GuildMessages` 기반 `messageCreate` 포함)로 동작한다.
 - 오프라인 검증 명령:
 
 ```bash

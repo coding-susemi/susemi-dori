@@ -8,6 +8,8 @@ import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { AudioPacket } from "@discordjs/voice";
+import { GatewayIntentBits } from "discord.js";
+import { RECEIVE_INTENTS } from "../discord/receive-session.mjs";
 import { FRAME_BYTES, PCM } from "../src/core/pcm.mjs";
 import {
   DAVE_DECRYPT_BLOCKED,
@@ -188,9 +190,11 @@ function makeHarness({
   client.destroy = async () => { client.destroyCalls += 1; };
   client.channels = { cache: new Map([[CHANNEL_ID, channel]]) };
   client.guilds = { cache: new Map([[GUILD_ID, channel.guild]]) };
+  const clientIntents = [];
   class FakeClient extends EventEmitter {
     constructor(options) {
       super();
+      clientIntents.push(options?.intents);
       this.options = options;
       return client;
     }
@@ -204,7 +208,7 @@ function makeHarness({
     waitForDaveReady: async () => true,
   };
   return {
-    voice, voiceModule: voice.module, connection, client, channel, joinCalls, hooks,
+    voice, voiceModule: voice.module, connection, client, clientIntents, channel, joinCalls, hooks,
     subscriptions, subscribeCalls, unsubscribes, destroyCalls, decryption, daveState, clock, opsLog,
     get player() { return subscribedPlayer; },
     emitJoin(id, bot = false) {
@@ -616,6 +620,42 @@ test("open rejects non-duplex config, a missing token, and an unready DAVE sessi
     (error) => error.code === DAVE_DECRYPT_BLOCKED && error.reason === "DAVE_SESSION_NOT_READY" && !String(error.message).includes(TOKEN));
   assert.equal(unready.destroyCalls.connection, 1);
   assert.equal(unready.client.destroyCalls, 1);
+});
+
+test("forwards includeTypingIntent to openReceiveSession while defaulting to the four receive intents", async () => {
+  const plain = makeHarness();
+  const defaultAdapter = await open(plain);
+  assert.equal(plain.clientIntents.length, 1);
+  assert.deepEqual([...plain.clientIntents[0]], [...RECEIVE_INTENTS]);
+  assert.equal(plain.clientIntents[0].includes(GatewayIntentBits.GuildMessageTyping), false);
+  await defaultAdapter.close();
+
+  const explicitFalse = makeHarness();
+  const falseAdapter = await open(explicitFalse, { includeTypingIntent: false });
+  assert.deepEqual([...explicitFalse.clientIntents[0]], [...RECEIVE_INTENTS]);
+  await falseAdapter.close();
+
+  const enabled = makeHarness();
+  const typingAdapter = await open(enabled, { includeTypingIntent: true });
+  assert.equal(enabled.clientIntents.length, 1);
+  assert.equal(enabled.clientIntents[0].includes(GatewayIntentBits.GuildMessageTyping), true);
+  assert.equal(enabled.clientIntents[0].length, RECEIVE_INTENTS.length + 1);
+  for (const intent of RECEIVE_INTENTS) assert.equal(enabled.clientIntents[0].includes(intent), true);
+  await typingAdapter.close();
+  assert.equal(enabled.destroyCalls.connection, 1);
+  assert.equal(enabled.client.destroyCalls, 1);
+});
+
+test("ignores non-boolean includeTypingIntent values safely without echoing the token", async () => {
+  for (const value of ["true", 1, {}, null, undefined]) {
+    const h = makeHarness();
+    const adapter = await open(h, { includeTypingIntent: value });
+    assert.equal(h.clientIntents.length, 1);
+    assert.deepEqual([...h.clientIntents[0]], [...RECEIVE_INTENTS]);
+    assert.equal(h.clientIntents[0].includes(GatewayIntentBits.GuildMessageTyping), false);
+    for (const line of h.opsLog.lines) assert.equal(line.includes(TOKEN), false);
+    await adapter.close();
+  }
 });
 
 test("pure helpers unwrap RTP counters, classify occupancy, and evaluate the DAVE gate", () => {

@@ -530,6 +530,7 @@ async function createAdapters({
         opsLog,
         reconnect: target?.reconnect ?? v4Options.reconnect,
         tailPaddingMs: target?.tailPaddingMs ?? v4Options.tailPaddingMs,
+        includeTypingIntent: resolveDuplexTypingIntent(v4Options),
       });
       try {
         const channel = await duplex.session.client.channels.fetch(options.confirmChannelId);
@@ -926,6 +927,11 @@ export function resolveCallV4Options(options) {
   const rawTypingChannelId = typeof options?.typingChannelId === "string" ? options.typingChannelId.trim() : "";
   const typingChannelId = rawTypingChannelId !== "" ? rawTypingChannelId : null;
   return { reconnect, noiseGuard, tailPaddingMs, neuralVad, voiceFilter, typingMute, typingChannelId };
+}
+
+/** Live typingStart needs GuildMessageTyping only when the CLI typing mute is enabled. */
+export function resolveDuplexTypingIntent(v4Options) {
+  return v4Options?.typingMute?.enabled === true;
 }
 
 const RECONNECT_SOURCES = new Set(["duplex", "appServer", "rtc"]);

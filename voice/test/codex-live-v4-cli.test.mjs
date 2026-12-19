@@ -8,6 +8,8 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { GatewayIntentBits } from "discord.js";
+import { RECEIVE_INTENTS } from "../discord/receive-session.mjs";
 import {
   CALL_LOG_EVENTS,
   V4_CALL_LOG_EVENTS,
@@ -17,12 +19,72 @@ import {
   registerCallLogging,
   resolveCallNoiseOptions,
   resolveCallV4Options,
+  resolveDuplexTypingIntent,
   resolveStartupVoiceContext,
 } from "../src/cli/codex-discord.mjs";
+import { openDiscordDuplex } from "../src/adapters/codex-live/discord-duplex.mjs";
 import { RECONNECT_DEFAULTS } from "../src/front/reconnect-policy.mjs";
 import { TYPING_MUTE_DEFAULTS } from "../src/front/typing-mute.mjs";
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "cli", "codex-discord.mjs");
+
+async function captureCliDuplexIntents(includeTypingIntent) {
+  const captured = [];
+  class FakeClient extends EventEmitter {
+    constructor(options) {
+      super();
+      captured.push(options.intents);
+      this.user = { id: "1471360434035621932" };
+      this.guilds = {
+        cache: new Map([["1471365369813008481", { id: "1471365369813008481", voiceAdapterCreator: {} }]]),
+      };
+      this.channels = {
+        cache: new Map(),
+        fetch: async () => ({
+          id: "1471365370723176550",
+          guildId: "1471365369813008481",
+          guild: { id: "1471365369813008481" },
+          members: { size: 0, values: () => [] },
+        }),
+      };
+    }
+    async login() {}
+    isReady() { return true; }
+    async destroy() {}
+  }
+  const connection = new EventEmitter();
+  connection.state = { status: "ready" };
+  connection.destroy = () => {};
+  connection.subscribe = () => ({ unsubscribe() {} });
+  const player = new EventEmitter();
+  player.play = () => {};
+  player.stop = () => {};
+  const voice = {
+    VoiceConnectionStatus: { Ready: "ready", Disconnected: "disconnected", Signalling: "signalling", Connecting: "connecting", Destroyed: "destroyed" },
+    AudioPlayerStatus: { Idle: "idle", Playing: "playing" },
+    StreamType: { Opus: "opus" },
+    EndBehaviorType: { Manual: 0 },
+    createAudioPlayer: () => player,
+    createAudioResource: () => ({}),
+  };
+  const adapter = await openDiscordDuplex({
+    token: "not-a-real-token",
+    guildId: "1471365369813008481",
+    channelId: "1471365370723176550",
+    ownerId: "682201334220324894",
+    includeTypingIntent,
+    hooks: {
+      ClientClass: FakeClient,
+      joinVoice: () => connection,
+      waitReady: async () => {},
+      sodiumReady: Promise.resolve(),
+      waitForDaveReady: async () => true,
+    },
+    voice,
+  });
+  await adapter.close();
+  return captured[0];
+}
 
 const V4_FLAGS = [
   "--auto-reconnect",
@@ -288,6 +350,31 @@ describe("V4_CALL_LOG_EVENTS formatting, redaction, and CLI wiring", () => {
       connectBody: async () => { throw new Error("offline"); },
     });
     assert.equal(fallback, "STATIC_CTX");
+  });
+
+  it("forwards CLI typing mute as includeTypingIntent true and --no-typing-mute as false", async () => {
+    const source = readFileSync(CLI, "utf8");
+    assert.match(source, /includeTypingIntent: resolveDuplexTypingIntent\(v4Options\)/u);
+
+    const defaults = parseCodexDiscordArgs([]);
+    assert.deepEqual(defaults.errors, []);
+    const onValue = resolveDuplexTypingIntent(resolveCallV4Options(defaults.options));
+    assert.equal(onValue, true);
+    const onIntents = await captureCliDuplexIntents(onValue);
+    assert.equal(onIntents.includes(GatewayIntentBits.GuildMessageTyping), true, "default CLI must request GuildMessageTyping");
+    assert.equal(onIntents.length, RECEIVE_INTENTS.length + 1);
+    for (const intent of RECEIVE_INTENTS) assert.equal(onIntents.includes(intent), true);
+
+    const disabled = parseCodexDiscordArgs(["--no-typing-mute"]);
+    assert.deepEqual(disabled.errors, []);
+    const offValue = resolveDuplexTypingIntent(resolveCallV4Options(disabled.options));
+    assert.equal(offValue, false);
+    const offIntents = await captureCliDuplexIntents(offValue);
+    assert.equal(offIntents.includes(GatewayIntentBits.GuildMessageTyping), false);
+    assert.deepEqual([...offIntents], [...RECEIVE_INTENTS]);
+
+    assert.equal(resolveDuplexTypingIntent(undefined), false);
+    assert.equal(resolveDuplexTypingIntent({ typingMute: { enabled: "yes" } }), false);
   });
 
   it("lists every v4 flag in --help without secret-like text", () => {

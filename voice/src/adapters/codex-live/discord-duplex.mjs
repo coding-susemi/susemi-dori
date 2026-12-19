@@ -351,6 +351,7 @@ export async function openDiscordDuplex({
   daveEncryption = true,
   selfMute = false,
   selfDeaf = false,
+  includeTypingIntent = false,
   daveReadyTimeoutMs = 15_000,
   hooks = {},
   voice = discordVoice,
@@ -371,9 +372,11 @@ export async function openDiscordDuplex({
   const reconnectConfig = normalizeReconnectOptions(reconnect, daveReadyTimeoutMs);
   const normalizedTailMs = parseNonNegativeNumber(tailPaddingMs, "tailPaddingMs");
   const normalizedHoldFrames = parsePositiveInt(maxHoldFrames, "maxHoldFrames");
+  const normalizedTypingIntent = includeTypingIntent === true;
   const { waitForDaveReady: waitDave = pollDaveReady, ...sessionHooks } = hooks;
   const session = await openReceiveSession({
-    guildId, channelId, ownerId, token, daveEncryption, selfMute, selfDeaf, hooks: sessionHooks,
+    guildId, channelId, ownerId, token, daveEncryption, selfMute, selfDeaf,
+    includeTypingIntent: normalizedTypingIntent, hooks: sessionHooks,
   });
   let daveReady = false;
   try {
