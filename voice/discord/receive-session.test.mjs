@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { Client, GatewayIntentBits } from 'discord.js';
 import { TOKEN_ENV } from './credentials.mjs';
-import { DEFAULTS, openReceiveSession } from './receive-session.mjs';
+import { ConfigError, DEFAULTS, openReceiveSession } from './receive-session.mjs';
 import { evaluateCaptureNoise, evaluateLiveCaptureOutcome, pcm16Rms } from './receive-live.mjs';
 import { deriveDecryptVerdict } from './dave-observer.mjs';
 import { parseArgs } from './receive.mjs';
@@ -202,4 +202,329 @@ test('evaluateLiveCaptureOutcome enforces strict DAVE hard-gate and sample count
   for (const row of cases) {
     assert.deepEqual(evaluateLiveCaptureOutcome(row.input), row.expected, row.name);
   }
+});
+
+function makeFakeConnection() {
+  const listeners = new Map();
+  return {
+    destroyCalls: 0,
+    on(event, handler) {
+      if (!listeners.has(event)) listeners.set(event, new Set());
+      listeners.get(event).add(handler);
+      return this;
+    },
+    off(event, handler) {
+      listeners.get(event)?.delete(handler);
+      return this;
+    },
+    emit(event, ...args) {
+      for (const handler of listeners.get(event) ?? []) handler(...args);
+    },
+    listenerCount(event) {
+      return listeners.get(event)?.size ?? 0;
+    },
+    destroy() {
+      this.destroyCalls += 1;
+    },
+  };
+}
+
+function makeRejoinHarness({ ready = true, guildId = DEFAULTS.guildId } = {}) {
+  const constructed = [];
+  const joins = [];
+  const connections = [];
+  const state = { ready, destroyed: 0 };
+  class MockClient {
+    constructor(options) {
+      constructed.push(options);
+      this.guilds = { cache: new Map([[guildId, { voiceAdapterCreator: {} }]]) };
+    }
+    async login() {}
+    isReady() { return state.ready; }
+    async destroy() { state.destroyed += 1; }
+  }
+  const joinVoice = (options) => {
+    const connection = makeFakeConnection();
+    joins.push(options);
+    connections.push(connection);
+    return connection;
+  };
+  return {
+    constructed,
+    joins,
+    connections,
+    state,
+    ClientClass: MockClient,
+    joinVoice,
+    hooks: { ClientClass: MockClient, sodiumReady: Promise.resolve(), joinVoice, waitReady: async () => {} },
+  };
+}
+
+function assertNoToken(text, token) {
+  assert.equal(String(text).includes(token), false, 'token must never appear in errors');
+}
+
+test('includeTypingIntent opt-in adds GuildMessageTyping while the default stays at four intents', async () => {
+  const defaultHarness = makeRejoinHarness();
+  const defaultSession = await openReceiveSession({
+    token: 'not-a-real-token',
+    hooks: {
+      ClientClass: defaultHarness.ClientClass,
+      sodiumReady: Promise.resolve(),
+      joinVoice: defaultHarness.joinVoice,
+      waitReady: async () => {},
+    },
+  });
+  const defaultIntents = new Client({ intents: defaultHarness.constructed[0].intents }).options.intents;
+  assert.equal(defaultIntents.has(GatewayIntentBits.GuildMessageTyping), false);
+  for (const name of ['Guilds', 'GuildVoiceStates', 'GuildMessages', 'MessageContent']) {
+    assert.equal(defaultIntents.has(GatewayIntentBits[name]), true, `${name} intent missing`);
+  }
+  assert.equal(defaultIntents.bitfield, new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] }).options.intents.bitfield);
+  await defaultSession.close();
+
+  const explicitFalse = makeRejoinHarness();
+  const falseSession = await openReceiveSession({
+    token: 'not-a-real-token',
+    includeTypingIntent: false,
+    hooks: {
+      ClientClass: explicitFalse.ClientClass,
+      sodiumReady: Promise.resolve(),
+      joinVoice: explicitFalse.joinVoice,
+      waitReady: async () => {},
+    },
+  });
+  const falseIntents = new Client({ intents: explicitFalse.constructed[0].intents }).options.intents;
+  assert.equal(falseIntents.has(GatewayIntentBits.GuildMessageTyping), false);
+  await falseSession.close();
+
+  const typingHarness = makeRejoinHarness();
+  const typingSession = await openReceiveSession({
+    token: 'not-a-real-token',
+    includeTypingIntent: true,
+    hooks: {
+      ClientClass: typingHarness.ClientClass,
+      sodiumReady: Promise.resolve(),
+      joinVoice: typingHarness.joinVoice,
+      waitReady: async () => {},
+    },
+  });
+  const typingIntents = new Client({ intents: typingHarness.constructed[0].intents }).options.intents;
+  assert.equal(typingIntents.has(GatewayIntentBits.GuildMessageTyping), true, 'GuildMessageTyping intent missing');
+  for (const name of ['Guilds', 'GuildVoiceStates', 'GuildMessages', 'MessageContent']) {
+    assert.equal(typingIntents.has(GatewayIntentBits[name]), true, `${name} intent missing`);
+  }
+  assert.deepEqual(typingIntents.toArray().filter((name) => name !== 'None'), [
+    'Guilds',
+    'GuildVoiceStates',
+    'GuildMessages',
+    'GuildMessageTyping',
+    'MessageContent',
+  ]);
+  await typingSession.close();
+});
+
+test('rejoinVoice inherits mute/deaf, destroys the old connection, and rebinds session refs for close()', async () => {
+  const harness = makeRejoinHarness();
+  const session = await openReceiveSession({
+    token: 'not-a-real-token',
+    selfMute: false,
+    selfDeaf: true,
+    hooks: {
+      ClientClass: harness.ClientClass,
+      sodiumReady: Promise.resolve(),
+      joinVoice: harness.joinVoice,
+      waitReady: async () => {},
+    },
+  });
+  const oldConnection = session.connection;
+  const oldCapture = session.debugCapture;
+  oldConnection.emit('debug', '[WS] old line');
+  assert.equal(oldCapture.lines.length, 1);
+
+  const result = await session.rejoinVoice({ channelId: '222222222222222222', guildId: DEFAULTS.guildId });
+  assert.equal(harness.joins.length, 2);
+  assert.equal(harness.joins[1].channelId, '222222222222222222');
+  assert.equal(harness.joins[1].selfMute, false);
+  assert.equal(harness.joins[1].selfDeaf, true);
+  assert.equal(harness.joins[1].daveEncryption, true);
+  assert.equal(oldConnection.destroyCalls, 1);
+  assert.notEqual(session.connection, oldConnection);
+  assert.equal(session.connection, harness.connections[1]);
+  assert.equal(result.connection, harness.connections[1]);
+  assert.equal(session.channelId, '222222222222222222');
+  assert.equal(session.guildId, DEFAULTS.guildId);
+
+  oldConnection.emit('debug', '[WS] stale line after swap');
+  assert.equal(oldCapture.lines.length, 1, 'old debug capture must stop listening after rejoin');
+  session.connection.emit('debug', '[WS] new line');
+  assert.equal(session.debugCapture.lines.length, 1, 'new debug capture must follow the new connection');
+
+  await session.close();
+  assert.equal(harness.connections[1].destroyCalls, 1, 'close() must destroy the new connection');
+  assert.equal(harness.state.destroyed, 1);
+});
+
+test('rejoinVoice refuses DAVE-off before any join and reports typed errors without echoing the token', async () => {
+  const token = 'FAKE_REJOIN_SECRET_TOKEN_456';
+  const harness = makeRejoinHarness();
+  const session = await openReceiveSession({
+    token,
+    hooks: {
+      ClientClass: harness.ClientClass,
+      sodiumReady: Promise.resolve(),
+      joinVoice: harness.joinVoice,
+      waitReady: async () => {},
+    },
+  });
+
+  await assert.rejects(session.rejoinVoice({ daveEncryption: false }), (error) => {
+    assert.equal(error.name, 'ConfigError');
+    assert.equal(error.code, 'DAVE_REQUIRED');
+    assertNoToken(error.message, token);
+    return true;
+  });
+  assert.equal(harness.joins.length, 1, 'DAVE refusal must not call joinVoice');
+  assert.equal(session.connection, harness.connections[0]);
+
+  await assert.rejects(session.rejoinVoice({ guildId: '999999999999999999' }), (error) => {
+    assert.equal(error.name, 'ConfigError');
+    assert.equal(error.code, 'GUILD_NOT_FOUND');
+    assertNoToken(error.message, token);
+    return true;
+  });
+  assert.equal(harness.joins.length, 1, 'missing guild must not call joinVoice');
+
+  harness.state.ready = false;
+  await assert.rejects(session.rejoinVoice(), (error) => {
+    assert.equal(error.name, 'ConfigError');
+    assert.equal(error.code, 'CLIENT_NOT_READY');
+    assertNoToken(error.message, token);
+    return true;
+  });
+  assert.equal(harness.joins.length, 1, 'not-ready client must not call joinVoice');
+  await session.close();
+});
+
+test('rejoinVoice failure during Ready wait tears down the new connection and keeps the old one live', async () => {
+  const harness = makeRejoinHarness();
+  let waitCalls = 0;
+  const session = await openReceiveSession({
+    token: 'not-a-real-token',
+    hooks: {
+      ClientClass: harness.ClientClass,
+      sodiumReady: Promise.resolve(),
+      joinVoice: harness.joinVoice,
+      waitReady: async () => {
+        waitCalls += 1;
+        if (waitCalls === 2) throw new ConfigError('LOGIN_TIMEOUT', 'timeout waiting for Discord Ready');
+      },
+    },
+  });
+  const oldConnection = session.connection;
+  await assert.rejects(session.rejoinVoice(), { name: 'ConfigError', code: 'LOGIN_TIMEOUT' });
+  assert.equal(harness.connections.length, 2);
+  assert.equal(harness.connections[1].destroyCalls, 1);
+  assert.equal(oldConnection.destroyCalls, 0);
+  assert.equal(session.connection, oldConnection);
+  await session.close();
+  assert.equal(oldConnection.destroyCalls, 1);
+});
+
+test('close() during an in-flight rejoin destroys the pending connection once and blocks late publish', async () => {
+  const harness = makeRejoinHarness();
+  let releaseReady;
+  let waitCalls = 0;
+  const session = await openReceiveSession({
+    token: 'not-a-real-token',
+    hooks: {
+      ...harness.hooks,
+      waitReady: () => {
+        waitCalls += 1;
+        if (waitCalls === 1) return Promise.resolve();
+        return new Promise((resolveReady) => {
+          releaseReady = resolveReady;
+        });
+      },
+    },
+  });
+  const oldConnection = session.connection;
+  const oldCapture = session.debugCapture;
+  const rejoinPromise = session.rejoinVoice();
+  assert.equal(harness.connections.length, 2);
+  const pendingConnection = harness.connections[1];
+  await session.close();
+  assert.equal(pendingConnection.destroyCalls, 1, 'close must destroy the pending connection exactly once');
+  assert.equal(pendingConnection.listenerCount('debug'), 0, 'pending capture must be stopped');
+  assert.equal(oldConnection.destroyCalls, 1);
+
+  releaseReady();
+  await assert.rejects(rejoinPromise, { name: 'ConfigError', code: 'SESSION_CLOSED' });
+  assert.equal(session.connection, oldConnection, 'late Ready must not publish the pending connection');
+  assert.equal(session.debugCapture, oldCapture, 'late Ready must not replace the debug capture');
+  assert.equal(pendingConnection.destroyCalls, 1, 'pending connection must still be destroyed exactly once');
+  assert.equal(pendingConnection.listenerCount('debug'), 0);
+  await assert.rejects(session.rejoinVoice(), { name: 'ConfigError', code: 'SESSION_CLOSED' });
+  assert.equal(harness.joins.length, 2, 'closed session must not start another join');
+});
+
+test('rejoinVoice keeps a same-reference connection alive, swaps captures, and destroys it once on close', async () => {
+  const harness = makeRejoinHarness();
+  const sharedConnection = makeFakeConnection();
+  const joins = [];
+  const session = await openReceiveSession({
+    token: 'not-a-real-token',
+    selfMute: false,
+    hooks: {
+      ...harness.hooks,
+      joinVoice: (options) => {
+        joins.push(options);
+        return sharedConnection;
+      },
+    },
+  });
+  const oldCapture = session.debugCapture;
+  sharedConnection.emit('debug', '[WS] before');
+  assert.equal(oldCapture.lines.length, 1);
+
+  await session.rejoinVoice();
+  assert.equal(joins.length, 2);
+  assert.equal(joins[1].selfMute, false);
+  assert.equal(joins[1].daveEncryption, true);
+  assert.equal(sharedConnection.destroyCalls, 0, 'same-reference connection must not be destroyed by rejoin');
+  assert.equal(session.connection, sharedConnection);
+
+  sharedConnection.emit('debug', '[WS] after');
+  assert.equal(oldCapture.lines.length, 1, 'old capture must stop listening after rejoin');
+  assert.equal(session.debugCapture.lines.length, 1, 'new capture must follow the same connection');
+  assert.equal(sharedConnection.listenerCount('debug'), 1, 'only the new capture listener remains');
+
+  await session.close();
+  assert.equal(sharedConnection.destroyCalls, 1, 'close must destroy the shared connection exactly once');
+});
+
+test('failed rejoin with a same-reference connection does not destroy the live connection', async () => {
+  const harness = makeRejoinHarness();
+  const sharedConnection = makeFakeConnection();
+  let waitCalls = 0;
+  const session = await openReceiveSession({
+    token: 'not-a-real-token',
+    hooks: {
+      ...harness.hooks,
+      joinVoice: () => sharedConnection,
+      waitReady: async () => {
+        waitCalls += 1;
+        if (waitCalls === 2) throw new Error('ready timeout');
+      },
+    },
+  });
+  const oldCapture = session.debugCapture;
+  await assert.rejects(session.rejoinVoice(), /ready timeout/);
+  assert.equal(sharedConnection.destroyCalls, 0, 'failed same-reference rejoin must not destroy the live connection');
+  assert.equal(session.connection, sharedConnection);
+  sharedConnection.emit('debug', '[WS] still live');
+  assert.equal(oldCapture.lines.length, 1, 'old capture must remain active after a failed same-reference rejoin');
+  assert.equal(sharedConnection.listenerCount('debug'), 1, 'failed rejoin capture listener must be detached');
+  await session.close();
+  assert.equal(sharedConnection.destroyCalls, 1);
 });

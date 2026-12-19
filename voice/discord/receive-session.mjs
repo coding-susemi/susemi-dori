@@ -1,3 +1,4 @@
+// allow: SIZE_OK — receive session owns auth, intents, and mutable DAVE-gated rejoin lifecycle at one boundary
 // Discord voice receive session: auth resolution, channel join, and speaker subscription.
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
@@ -109,6 +110,7 @@ export async function openReceiveSession({
   daveEncryption = true,
   selfDeaf = false,
   selfMute = true,
+  includeTypingIntent = false,
   readyTimeoutMs = 30000,
   loginTimeoutMs = 30000,
   hooks = {},
@@ -122,7 +124,10 @@ export async function openReceiveSession({
   if (!token) throw new ConfigError('TOKEN_MISSING', 'Discord bot token is required');
   if (daveEncryption !== true) throw new ConfigError('DAVE_REQUIRED', 'DAVE encryption cannot be disabled');
   await sodiumReady;
-  const client = new ClientClass({ intents: RECEIVE_INTENTS });
+  const intents = includeTypingIntent
+    ? Object.freeze([...RECEIVE_INTENTS, GatewayIntentBits.GuildMessageTyping])
+    : RECEIVE_INTENTS;
+  const client = new ClientClass({ intents });
   let connection = null;
   try {
     await client.login(token);
@@ -140,17 +145,95 @@ export async function openReceiveSession({
     });
     const debugCapture = createDebugCapture(connection);
     await waitReady(connection, VoiceConnectionStatus.Ready, readyTimeoutMs);
-    return {
+    let closed = false;
+    let pendingRejoin = null;
+    const cleanupPending = (pending) => {
+      if (pending.cleaned) return;
+      pending.cleaned = true;
+      pending.debugCapture?.stop();
+      // Same-object joins reuse the published connection; only destroy a distinct replacement.
+      if (pending.connection === session.connection) return;
+      try {
+        pending.connection?.destroy();
+      } catch {
+        /* the connection may already be torn down */
+      }
+    };
+    const session = {
       client,
       connection,
       guildId,
       channelId,
       ownerId,
       debugCapture,
-      async close() {
-        debugCapture.stop();
+      async rejoinVoice({
+        channelId: nextChannelId = session.channelId,
+        guildId: nextGuildId = session.guildId,
+        daveEncryption: nextDaveEncryption = true,
+        selfDeaf: nextSelfDeaf = selfDeaf,
+        selfMute: nextSelfMute = selfMute,
+        debug: nextDebug = debug,
+        readyTimeoutMs: nextReadyTimeoutMs = readyTimeoutMs,
+      } = {}) {
+        if (nextDaveEncryption !== true) {
+          throw new ConfigError('DAVE_REQUIRED', 'DAVE encryption cannot be disabled');
+        }
+        if (closed) throw new ConfigError('SESSION_CLOSED', 'receive session is closed');
+        if (!client.isReady()) {
+          throw new ConfigError('CLIENT_NOT_READY', 'Discord client is not ready to rejoin voice');
+        }
+        const nextGuild = client.guilds.cache.get(nextGuildId);
+        if (!nextGuild) throw new ConfigError('GUILD_NOT_FOUND', `guild ${nextGuildId} is not visible to the bot`);
+        const nextConnection = joinVoice({
+          channelId: nextChannelId,
+          guildId: nextGuildId,
+          adapterCreator: nextGuild.voiceAdapterCreator,
+          selfDeaf: nextSelfDeaf,
+          selfMute: nextSelfMute,
+          daveEncryption: nextDaveEncryption,
+          debug: nextDebug,
+        });
+        const nextDebugCapture = createDebugCapture(nextConnection);
+        const pending = { connection: nextConnection, debugCapture: nextDebugCapture, cleaned: false };
+        pendingRejoin = pending;
         try {
-          connection.destroy();
+          await waitReady(nextConnection, VoiceConnectionStatus.Ready, nextReadyTimeoutMs);
+        } catch (error) {
+          cleanupPending(pending);
+          if (pendingRejoin === pending) pendingRejoin = null;
+          throw error;
+        }
+        if (pendingRejoin === pending) pendingRejoin = null;
+        if (closed) {
+          cleanupPending(pending);
+          throw new ConfigError('SESSION_CLOSED', 'receive session was closed during rejoin');
+        }
+        const previousCapture = session.debugCapture;
+        const previousConnection = session.connection;
+        session.connection = nextConnection;
+        session.debugCapture = nextDebugCapture;
+        session.channelId = nextChannelId;
+        session.guildId = nextGuildId;
+        previousCapture?.stop();
+        if (previousConnection !== nextConnection) {
+          try {
+            previousConnection?.destroy();
+          } catch {
+            /* the connection may already be destroyed */
+          }
+        }
+        return { connection: nextConnection, debugCapture: nextDebugCapture };
+      },
+      async close() {
+        if (closed) return;
+        closed = true;
+        if (pendingRejoin) {
+          cleanupPending(pendingRejoin);
+          pendingRejoin = null;
+        }
+        session.debugCapture?.stop();
+        try {
+          session.connection?.destroy();
         } catch {
           /* the connection may already be destroyed */
         }
@@ -161,6 +244,7 @@ export async function openReceiveSession({
         }
       },
     };
+    return session;
   } catch (error) {
     try {
       connection?.destroy();
