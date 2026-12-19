@@ -1,13 +1,35 @@
 // Connects to a terminal control endpoint through the installed SDK's own connect function (EV E30):
 // the pipe-name derivation and the secret handshake stay in the SDK and are not reimplemented here.
+import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { BodyEndpointError } from "./errors.mjs";
 
-export const DEFAULT_SDK_ROOT = join(homedir(), ".bun", "install", "global", "node_modules", "@code-yeongyu", "senpi");
+const SENPI_GLOBAL_REL = join(".bun", "install", "global", "node_modules", "@code-yeongyu", "senpi");
+
+function findDefaultSdkRoot(env = process.env) {
+  const candidates = [];
+  if (env.BUN_INSTALL) candidates.push(join(env.BUN_INSTALL, "install", "global", "node_modules", "@code-yeongyu", "senpi"));
+  let cur = homedir();
+  for (let depth = 0; depth < 5 && cur; depth += 1) {
+    candidates.push(join(cur, SENPI_GLOBAL_REL));
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  if (env.HOMEDRIVE && env.HOMEPATH) {
+    candidates.push(join(`${env.HOMEDRIVE}${env.HOMEPATH}`, SENPI_GLOBAL_REL));
+  }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return join(homedir(), SENPI_GLOBAL_REL);
+}
+
+export const DEFAULT_SDK_ROOT = findDefaultSdkRoot();
 
 const BUNDLE_EXPORT_RE = /\bexport\s*\{[^}]*\bconnectRpcClientSocket\b[^}]*\}/;
 const resolvedCache = new Map();
@@ -15,7 +37,7 @@ const resolvedCache = new Map();
 /** @param {Readonly<Record<string, string | undefined>>} env */
 export function resolveSdkRoot(env) {
   const configured = env.SENPI_SDK_ROOT;
-  return configured === undefined || configured === "" ? DEFAULT_SDK_ROOT : configured;
+  return configured === undefined || configured === "" ? findDefaultSdkRoot(env) : configured;
 }
 
 async function findBundledSocketChunkUrl(sdkRoot) {
