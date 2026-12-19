@@ -48,6 +48,37 @@ const DEFAULT_TIMEOUTS = Object.freeze({
 });
 
 const GATE_CONDITIONS = Object.freeze(["start-ack", "started", "sdp", "peer", "data-channel"]);
+const ALLOWED_TURN_DETECTION_FIELDS = new Set(["turnDetection", "turn_detection"]);
+const ALLOWED_NOISE_REDUCTION_FIELDS = new Set(["noiseReduction", "noise_reduction"]);
+const SPEED_MIN = 0.25;
+const SPEED_MAX = 1.5;
+
+function isPlainRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function applyOptionalAudioParams(params, schemaCapabilities, audioPreferences) {
+  const optionalAudio = schemaCapabilities?.optionalAudio;
+  if (!isPlainRecord(optionalAudio) || !isPlainRecord(audioPreferences)) return;
+  const { turnDetectionField, semanticVadSupported, noiseReductionField, farFieldSupported, speedField } = optionalAudio;
+  if (ALLOWED_TURN_DETECTION_FIELDS.has(turnDetectionField) && semanticVadSupported === true) {
+    const requested = audioPreferences.turnDetection ?? audioPreferences.turn_detection;
+    if (isPlainRecord(requested) && requested.type === "semantic_vad") {
+      params[turnDetectionField] = { ...requested };
+    }
+  }
+  if (ALLOWED_NOISE_REDUCTION_FIELDS.has(noiseReductionField) && farFieldSupported === true) {
+    const requested = audioPreferences.noiseReduction ?? audioPreferences.noise_reduction;
+    if (requested === "far_field") params[noiseReductionField] = "far_field";
+    else if (isPlainRecord(requested) && requested.type === "far_field") params[noiseReductionField] = { ...requested };
+  }
+  if (speedField === "speed") {
+    const requested = audioPreferences.speed;
+    if (typeof requested === "number" && Number.isFinite(requested) && requested >= SPEED_MIN && requested <= SPEED_MAX) {
+      params.speed = requested;
+    }
+  }
+}
 const GATE_CONDITION_STAGE = Object.freeze({
   "start-ack": "start-ack",
   started: "started",
@@ -1000,6 +1031,8 @@ export class CodexAppServer extends EventEmitter {
       realtimeStartInstructions = null,
       initialItems = null,
       model = null,
+      schemaCapabilities = null,
+      audioPreferences = null,
       mediaReady,
       onStage = null,
     } = options;
@@ -1046,6 +1079,7 @@ export class CodexAppServer extends EventEmitter {
     if (realtimeStartInstructions) params.realtimeStartInstructions = realtimeStartInstructions;
     if (Array.isArray(initialItems) && initialItems.length > 0) params.initialItems = initialItems;
     if (model) params.model = model;
+    applyOptionalAudioParams(params, schemaCapabilities, audioPreferences);
     const startPromise = this.request("thread/realtime/start", params, {
       timeoutMs: this.timeouts.sdpMs,
       failureCode: "LIVE_START_FAILED",

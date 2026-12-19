@@ -14,6 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BackingTurnGuard, CodexAppServer, LiveOpenGate } from "../src/adapters/codex-live/app-server.mjs";
+import { analyzeRealtimeSchema } from "../src/adapters/codex-live/preflight.mjs";
 import { LiveError, classifyRealtimeDiagnostic } from "../src/adapters/codex-live/errors.mjs";
 import { describeCallEvent } from "../src/cli/codex-discord.mjs";
 
@@ -1053,5 +1054,134 @@ describe("failure classification", () => {
     const [params] = clientRequests(context.logPath, "thread/realtime/start");
     assert.deepEqual(params.params.initialItems, initialItems);
     await context.app.close();
+  });
+});
+
+describe("optionalAudio schema-gated wire emission", () => {
+  const OPTIONAL_KEYS = ["turnDetection", "turn_detection", "noiseReduction", "noise_reduction", "speed"];
+  const FULL_PREFS = {
+    turnDetection: { type: "semantic_vad", eagerness: "medium" },
+    noiseReduction: { type: "far_field" },
+    speed: 1.1,
+  };
+
+  function assertNoOptionalKeys(params) {
+    for (const key of OPTIONAL_KEYS) {
+      assert.equal(Object.hasOwn(params, key), false, `unexpected optionalAudio wire key ${key}`);
+    }
+  }
+
+  it("fails closed when schemaCapabilities or audioPreferences are omitted or unprobed (0.172.0)", { timeout: 20_000 }, async () => {
+    const context = await bootThread();
+    await openRealtime(context.app);
+    assertNoOptionalKeys(clientRequests(context.logPath, "thread/realtime/start")[0].params);
+    await context.app.close();
+
+    const caps0172 = analyzeRealtimeSchema({
+      definitions: {
+        RealtimeConversationVersion: { enum: ["v1", "v2", "v3"], type: "string" },
+        ThreadRealtimeStartTransport: {
+          oneOf: [{ properties: { type: { enum: ["webrtc"] }, sdp: { type: "string" } }, required: ["type", "sdp"] }],
+        },
+      },
+      properties: {
+        threadId: { type: "string" },
+        outputModality: { type: "string" },
+        transport: { type: "object" },
+        clientManagedHandoffs: { type: ["boolean", "null"] },
+        delegationAckFiller: { type: ["boolean", "null"] },
+      },
+      required: ["threadId", "outputModality"],
+    });
+    const ctx0172 = await bootThread();
+    await openRealtime(ctx0172.app, { schemaCapabilities: caps0172, audioPreferences: FULL_PREFS });
+    assertNoOptionalKeys(clientRequests(ctx0172.logPath, "thread/realtime/start")[0].params);
+    await ctx0172.app.close();
+  });
+
+  it("emits camelCase or snake_case optionalAudio keys only when probed schema proves property and enum", { timeout: 20_000 }, async () => {
+    const camelCaps = analyzeRealtimeSchema({
+      definitions: {
+        TurnDetection: { oneOf: [{ properties: { type: { enum: ["semantic_vad"] } }, type: "object" }] },
+        NoiseReduction: { properties: { type: { enum: ["near_field", "far_field"] } }, type: "object" },
+      },
+      properties: {
+        turnDetection: { anyOf: [{ $ref: "#/definitions/TurnDetection" }, { type: "null" }] },
+        noiseReduction: { anyOf: [{ $ref: "#/definitions/NoiseReduction" }, { type: "null" }] },
+        speed: { anyOf: [{ type: "number" }, { type: "null" }] },
+      },
+    });
+    const camelCtx = await bootThread();
+    await openRealtime(camelCtx.app, { schemaCapabilities: camelCaps, audioPreferences: FULL_PREFS });
+    const camelParams = clientRequests(camelCtx.logPath, "thread/realtime/start")[0].params;
+    assert.deepEqual(camelParams.turnDetection, FULL_PREFS.turnDetection);
+    assert.deepEqual(camelParams.noiseReduction, FULL_PREFS.noiseReduction);
+    assert.equal(camelParams.speed, 1.1);
+    assert.equal(Object.hasOwn(camelParams, "turn_detection"), false);
+    assert.equal(Object.hasOwn(camelParams, "noise_reduction"), false);
+    await camelCtx.app.close();
+
+    const snakeCaps = analyzeRealtimeSchema({
+      properties: {
+        turn_detection: { properties: { type: { const: "semantic_vad" } }, type: "object" },
+        noise_reduction: { enum: ["near_field", "far_field"], type: "string" },
+        speed: { type: "number" },
+      },
+    });
+    const snakeCtx = await bootThread();
+    await openRealtime(snakeCtx.app, {
+      schemaCapabilities: snakeCaps,
+      audioPreferences: {
+        turnDetection: { type: "semantic_vad" },
+        noiseReduction: "far_field",
+        speed: 0.95,
+      },
+    });
+    const snakeParams = clientRequests(snakeCtx.logPath, "thread/realtime/start")[0].params;
+    assert.deepEqual(snakeParams.turn_detection, { type: "semantic_vad" });
+    assert.equal(snakeParams.noise_reduction, "far_field");
+    assert.equal(snakeParams.speed, 0.95);
+    assert.equal(Object.hasOwn(snakeParams, "turnDetection"), false);
+    assert.equal(Object.hasOwn(snakeParams, "noiseReduction"), false);
+    await snakeCtx.app.close();
+  });
+
+  it("drops unprobed enums, spoofed field names, mismatched preferences, and out-of-range speeds", { timeout: 20_000 }, async () => {
+    const partialCaps = analyzeRealtimeSchema({
+      properties: {
+        turnDetection: { properties: { type: { enum: ["server_vad"] } }, type: "object" },
+        noiseReduction: { properties: { type: { enum: ["near_field"] } }, type: "object" },
+        speed: { type: "number" },
+      },
+    });
+    const partialCtx = await bootThread();
+    await openRealtime(partialCtx.app, {
+      schemaCapabilities: partialCaps,
+      audioPreferences: { ...FULL_PREFS, speed: 2.0 },
+    });
+    assertNoOptionalKeys(clientRequests(partialCtx.logPath, "thread/realtime/start")[0].params);
+    await partialCtx.app.close();
+
+    const spoofCtx = await bootThread();
+    await openRealtime(spoofCtx.app, {
+      schemaCapabilities: {
+        optionalAudio: {
+          turnDetectionField: "evilKey",
+          semanticVadSupported: true,
+          noiseReductionField: "constructor",
+          farFieldSupported: true,
+          speedField: "speed",
+        },
+      },
+      audioPreferences: {
+        turnDetection: { type: "semantic_vad" },
+        noiseReduction: { type: "far_field" },
+        speed: Number.NaN,
+      },
+    });
+    const spoofParams = clientRequests(spoofCtx.logPath, "thread/realtime/start")[0].params;
+    assertNoOptionalKeys(spoofParams);
+    assert.equal(Object.hasOwn(spoofParams, "evilKey"), false);
+    await spoofCtx.app.close();
   });
 });

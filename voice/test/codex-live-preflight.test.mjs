@@ -12,7 +12,7 @@ import { PassThrough } from "node:stream";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { readAccount } from "../src/adapters/codex-live/preflight.mjs";
+import { analyzeRealtimeSchema, readAccount } from "../src/adapters/codex-live/preflight.mjs";
 
 const VOICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PREFLIGHT = join(VOICE_ROOT, "src", "adapters", "codex-live", "preflight.mjs");
@@ -398,5 +398,144 @@ describe("account probe exit join", () => {
     );
     assert.equal(child.exited, false);
     assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+  });
+});
+
+describe("optionalAudio schema capability probe", () => {
+  const ALL_OFF = Object.freeze({
+    turnDetectionField: null,
+    semanticVadSupported: false,
+    noiseReductionField: null,
+    farFieldSupported: false,
+    speedField: null,
+  });
+
+  it("dereferences $ref/anyOf/oneOf for camelCase and snake_case optionalAudio properties and enums", () => {
+    const camel = analyzeRealtimeSchema({
+      definitions: {
+        RealtimeConversationVersion: { enum: ["v1", "v2", "v3"], type: "string" },
+        ThreadRealtimeStartTransport: {
+          oneOf: [{ properties: { type: { enum: ["webrtc"] }, sdp: { type: "string" } }, required: ["type", "sdp"] }],
+        },
+        TurnDetection: {
+          oneOf: [
+            { type: "object", properties: { type: { enum: ["server_vad"] } } },
+            { $ref: "#/definitions/SemanticVad" },
+          ],
+        },
+        SemanticVad: { type: "object", properties: { type: { enum: ["semantic_vad"] }, eagerness: { type: "string" } } },
+        NoiseReduction: { type: "object", properties: { type: { $ref: "#/definitions/NoiseReductionType" } } },
+        NoiseReductionType: { type: "string", enum: ["near_field", "far_field"] },
+      },
+      properties: {
+        threadId: { type: "string" },
+        outputModality: { type: "string" },
+        transport: { type: "object" },
+        clientManagedHandoffs: { type: ["boolean", "null"] },
+        delegationAckFiller: { type: ["boolean", "null"] },
+        turnDetection: { anyOf: [{ $ref: "#/definitions/TurnDetection" }, { type: "null" }] },
+        noiseReduction: { anyOf: [{ $ref: "#/definitions/NoiseReduction" }, { type: "null" }] },
+        speed: { anyOf: [{ type: "number", minimum: 0.25, maximum: 1.5 }, { type: "null" }] },
+      },
+      required: ["threadId", "outputModality"],
+    });
+    assert.equal(camel.versionV3, true);
+    assert.equal(camel.clientManagedHandoffs, true);
+    assert.equal(camel.delegationAckFiller, true);
+    assert.equal(camel.webrtcTransport, true);
+    assert.equal(camel.threadIdRequired, true);
+    assert.equal(camel.outputModalityRequired, true);
+    assert.equal(Object.isFrozen(camel.optionalAudio), true);
+    assert.deepEqual(camel.optionalAudio, {
+      turnDetectionField: "turnDetection",
+      semanticVadSupported: true,
+      noiseReductionField: "noiseReduction",
+      farFieldSupported: true,
+      speedField: "speed",
+    });
+
+    const snake = analyzeRealtimeSchema({
+      $defs: {
+        TdSemantic: { allOf: [{ type: "object", properties: { type: { const: "semantic_vad" } } }] },
+        NrType: { enum: ["near_field", "far_field"], type: "string" },
+      },
+      properties: {
+        turn_detection: { anyOf: [{ $ref: "#/$defs/TdSemantic" }, { type: "null" }] },
+        noise_reduction: { anyOf: [{ $ref: "#/$defs/NrType" }, { type: "null" }] },
+        speed: { type: ["number", "null"] },
+      },
+    });
+    assert.deepEqual(snake.optionalAudio, {
+      turnDetectionField: "turn_detection",
+      semanticVadSupported: true,
+      noiseReductionField: "noise_reduction",
+      farFieldSupported: true,
+      speedField: "speed",
+    });
+  });
+
+  it("reports property names without enum flags when semantic_vad or far_field are absent", () => {
+    const partial = analyzeRealtimeSchema({
+      properties: {
+        turnDetection: { type: "object", properties: { type: { enum: ["server_vad"] } } },
+        noiseReduction: { type: "object", properties: { type: { enum: ["near_field"] } } },
+      },
+    });
+    assert.deepEqual(partial.optionalAudio, {
+      turnDetectionField: "turnDetection",
+      semanticVadSupported: false,
+      noiseReductionField: "noiseReduction",
+      farFieldSupported: false,
+      speedField: null,
+    });
+  });
+
+  it("reports all optionalAudio fields null/false on malformed, dangling, cyclic, or empty schemas", () => {
+    const cyclic = { definitions: {}, properties: {} };
+    cyclic.definitions.Loop = { $ref: "#/definitions/Loop" };
+    cyclic.properties.turnDetection = { $ref: "#/definitions/Loop" };
+    const selfObj = {};
+    selfObj.anyOf = [selfObj];
+
+    const cases = [
+      ["null", null],
+      ["undefined", undefined],
+      ["string", "not-a-schema"],
+      ["array", []],
+      ["non-object containers", { properties: null, definitions: 7, required: "bad" }],
+      ["dangling refs and empty combinators", {
+        properties: {
+          turnDetection: { $ref: "#/definitions/Missing" },
+          noiseReduction: { anyOf: [] },
+          speed: { oneOf: [] },
+        },
+      }],
+      ["null and wrong primitive types", {
+        properties: {
+          turnDetection: { type: "null" },
+          noiseReduction: { type: "boolean" },
+          speed: { type: "string" },
+        },
+      }],
+      ["cyclic $ref", cyclic],
+      ["cyclic JS object", { properties: { turnDetection: selfObj } }],
+    ];
+    for (const [label, schema] of cases) {
+      assert.deepEqual(analyzeRealtimeSchema(schema).optionalAudio, ALL_OFF, label);
+    }
+  });
+
+  it("reports all optionalAudio fields null/false through runPreflight on a 0.172.0-shaped schema", {
+    timeout: 120_000,
+    skip: existsSync(VENV_PYTHON) ? false : "voice/.venv-webrtc is not provisioned",
+  }, async () => {
+    const fake = fixture({ FAKE_CODEX_VERSION: "0.172.0", FAKE_FEATURE_STATUS: "removed" });
+    const tempRoot = tempDir("codex-preflight-opt-audio-");
+    const run = await runPreflight({ ...fake.env, TMP: tempRoot, TEMP: tempRoot, TMPDIR: tempRoot });
+    assert.equal(run.code, 0, `stderr: ${run.stderr}`);
+    const body = parseJson(run);
+    assert.deepEqual(body.optionalAudio, ALL_OFF);
+    assert.deepEqual(body.schema.optionalAudio, ALL_OFF);
+    assertNoTokenLeak(run);
   });
 });

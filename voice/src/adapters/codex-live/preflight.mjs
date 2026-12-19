@@ -299,15 +299,151 @@ export function parseFeatureList(text) {
   return features;
 }
 
-export function analyzeRealtimeSchema(schema) {
-  const properties = schema?.properties ?? {};
-  const definitions = schema?.definitions ?? {};
-  const versions = definitions.RealtimeConversationVersion?.enum ?? [];
-  const transports = definitions.ThreadRealtimeStartTransport?.oneOf ?? [];
-  const webrtcTransport = Object.hasOwn(properties, "transport") && transports.some(
-    (transport) => (transport.properties?.type?.enum ?? []).includes("webrtc") && (transport.required ?? []).includes("sdp"),
+const OPTIONAL_AUDIO_TURN_DETECTION_KEYS = Object.freeze(["turnDetection", "turn_detection"]);
+const OPTIONAL_AUDIO_NOISE_REDUCTION_KEYS = Object.freeze(["noiseReduction", "noise_reduction"]);
+const OPTIONAL_AUDIO_SPEED_KEYS = Object.freeze(["speed"]);
+const MAX_SCHEMA_VISITS = 256;
+
+function isSchemaObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function resolveSchemaRef(root, ref) {
+  if (!isSchemaObject(root) || typeof ref !== "string" || !ref.startsWith("#/")) return null;
+  let cursor = root;
+  for (const rawPart of ref.slice(2).split("/")) {
+    if (!isSchemaObject(cursor)) return null;
+    const key = rawPart.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (!Object.hasOwn(cursor, key)) return null;
+    cursor = cursor[key];
+  }
+  return isSchemaObject(cursor) ? cursor : null;
+}
+
+function expandSchemaVariants(root, node) {
+  if (!isSchemaObject(root) || !isSchemaObject(node)) return [];
+  const variants = [];
+  const active = new Set();
+  let visits = 0;
+  const visit = (current) => {
+    if (!isSchemaObject(current) || active.has(current) || visits >= MAX_SCHEMA_VISITS) return;
+    visits += 1;
+    active.add(current);
+    try {
+      variants.push(current);
+      if (typeof current.$ref === "string") visit(resolveSchemaRef(root, current.$ref));
+      for (const keyword of ["anyOf", "oneOf", "allOf"]) {
+        if (!Array.isArray(current[keyword])) continue;
+        for (const branch of current[keyword]) visit(branch);
+      }
+    } finally {
+      active.delete(current);
+    }
+  };
+  visit(node);
+  return variants;
+}
+
+function schemaTypeIncludes(node, target) {
+  return node.type === target || (Array.isArray(node.type) && node.type.includes(target));
+}
+
+function variantsAllowDirectStringValue(variants, expected) {
+  return variants.some(
+    (variant) => (Array.isArray(variant.enum) && variant.enum.includes(expected)) || variant.const === expected,
   );
-  const required = schema?.required ?? [];
+}
+
+function variantsAllowTypePropertyValue(root, variants, expected) {
+  return variants.some((variant) => {
+    const typeNode = isSchemaObject(variant.properties) && Object.hasOwn(variant.properties, "type")
+      ? variant.properties.type
+      : null;
+    return typeNode ? variantsAllowDirectStringValue(expandSchemaVariants(root, typeNode), expected) : false;
+  });
+}
+
+function isObjectField(variants) {
+  return variants.some((variant) => isSchemaObject(variant.properties) || schemaTypeIncludes(variant, "object"));
+}
+
+function isNoiseReductionField(variants) {
+  return isObjectField(variants) || variants.some(
+    (variant) => (Array.isArray(variant.enum) && variant.enum.some((item) => typeof item === "string"))
+      || typeof variant.const === "string"
+      || schemaTypeIncludes(variant, "string"),
+  );
+}
+
+function probeOptionalAudio(schema) {
+  if (!isSchemaObject(schema) || !isSchemaObject(schema.properties)) {
+    return Object.freeze({
+      turnDetectionField: null,
+      semanticVadSupported: false,
+      noiseReductionField: null,
+      farFieldSupported: false,
+      speedField: null,
+    });
+  }
+  const { properties } = schema;
+  let turnDetectionField = null;
+  let semanticVadSupported = false;
+  for (const field of OPTIONAL_AUDIO_TURN_DETECTION_KEYS) {
+    if (!Object.hasOwn(properties, field)) continue;
+    const variants = expandSchemaVariants(schema, properties[field]);
+    if (!isObjectField(variants)) continue;
+    turnDetectionField = field;
+    semanticVadSupported = variantsAllowTypePropertyValue(schema, variants, "semantic_vad");
+    break;
+  }
+  let noiseReductionField = null;
+  let farFieldSupported = false;
+  for (const field of OPTIONAL_AUDIO_NOISE_REDUCTION_KEYS) {
+    if (!Object.hasOwn(properties, field)) continue;
+    const variants = expandSchemaVariants(schema, properties[field]);
+    if (!isNoiseReductionField(variants)) continue;
+    noiseReductionField = field;
+    farFieldSupported = variantsAllowTypePropertyValue(schema, variants, "far_field")
+      || variantsAllowDirectStringValue(variants, "far_field");
+    break;
+  }
+  let speedField = null;
+  for (const field of OPTIONAL_AUDIO_SPEED_KEYS) {
+    if (!Object.hasOwn(properties, field)) continue;
+    const variants = expandSchemaVariants(schema, properties[field]);
+    const numeric = variants.some(
+      (variant) => schemaTypeIncludes(variant, "number")
+        || (Array.isArray(variant.enum) && variant.enum.some((item) => typeof item === "number" && Number.isFinite(item))),
+    );
+    if (!numeric) continue;
+    speedField = field;
+    break;
+  }
+  return Object.freeze({
+    turnDetectionField,
+    semanticVadSupported,
+    noiseReductionField,
+    farFieldSupported,
+    speedField,
+  });
+}
+
+export function analyzeRealtimeSchema(schema) {
+  const root = isSchemaObject(schema) ? schema : {};
+  const properties = isSchemaObject(root.properties) ? root.properties : {};
+  const definitions = isSchemaObject(root.definitions) ? root.definitions : {};
+  const versions = Array.isArray(definitions.RealtimeConversationVersion?.enum)
+    ? definitions.RealtimeConversationVersion.enum
+    : [];
+  const transports = Array.isArray(definitions.ThreadRealtimeStartTransport?.oneOf)
+    ? definitions.ThreadRealtimeStartTransport.oneOf
+    : [];
+  const webrtcTransport = Object.hasOwn(properties, "transport") && transports.some(
+    (transport) => isSchemaObject(transport)
+      && (Array.isArray(transport.properties?.type?.enum) ? transport.properties.type.enum : []).includes("webrtc")
+      && (Array.isArray(transport.required) ? transport.required : []).includes("sdp"),
+  );
+  const required = Array.isArray(root.required) ? root.required : [];
   return {
     versionV3: versions.includes("v3"),
     clientManagedHandoffs: Object.hasOwn(properties, "clientManagedHandoffs"),
@@ -315,6 +451,7 @@ export function analyzeRealtimeSchema(schema) {
     webrtcTransport,
     threadIdRequired: required.includes("threadId"),
     outputModalityRequired: required.includes("outputModality"),
+    optionalAudio: probeOptionalAudio(root),
   };
 }
 
@@ -420,6 +557,7 @@ export async function runPreflight(env = process.env) {
     clientManagedHandoffsSupported: capabilities.clientManagedHandoffs,
     delegationAckFillerSupported: capabilities.delegationAckFiller,
     webrtcTransportSupported: capabilities.webrtcTransport,
+    optionalAudio: capabilities.optionalAudio,
     aiortcReady: true,
     webrtc,
     limits: { realtimeCallStarted: false, realtimeAvailabilityObservedIn: "F3 live call" },
