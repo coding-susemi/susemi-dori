@@ -17,11 +17,27 @@ import { CALL_STATES, DISPOSITIONS, TURN_STATUSES, safeCode as codeField, safeEn
 import { DEFAULT_IDLE_TIMEOUT_MS } from "../../resources/gpu-guard.mjs";
 import { TTS_ENGINES, TTS_VOICE_STYLES } from "../../tts/engine-config.mjs";
 import { NOISE_GUARD_DEFAULTS } from "../core/noise-guard.mjs";
+import {
+  BODY_CONTEXT_DEFAULTS,
+  combineVoiceContext,
+  loadBodyContextSummary,
+  redactSecrets,
+} from "../front/body-context-summary.mjs";
 import { createCodexDiscordCall } from "../front/codex-discord-call.mjs";
+import { RECONNECT_DEFAULTS } from "../front/reconnect-policy.mjs";
 import { SPEECH_DRAIN_DEFAULTS } from "../front/speech-drain.mjs";
+import { MAX_QUIET_WINDOW_MS, MIN_QUIET_WINDOW_MS, TYPING_MUTE_DEFAULTS } from "../front/typing-mute.mjs";
 
 const VOICE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const DEFAULT_CONTEXT_FILE = join(VOICE_DIR, "docs", "voice-piomo-context.md");
+const DEFAULT_OPUS_TAIL_MS = 250;
+const RECONNECT_MAX_ATTEMPTS_MIN = 1;
+const RECONNECT_MAX_ATTEMPTS_MAX = 20;
+const RECONNECT_MAX_MS_MIN = 5_000;
+const RECONNECT_MAX_MS_MAX = 300_000;
+const OPUS_TAIL_MS_MIN = 0;
+const OPUS_TAIL_MS_MAX = 1_000;
+const RECONNECT_INSTRUCTIONS_TIMEOUT_MS = Math.min(BODY_CONTEXT_DEFAULTS.timeoutMs, 1_500);
 
 export const CLI_USAGE = `usage: node voice/src/cli/codex-discord.mjs [options]
 
@@ -35,7 +51,10 @@ export const CLI_USAGE = `usage: node voice/src/cli/codex-discord.mjs [options]
   --codex-agent-model <model>  Backing Codex model; omitted keeps the app-server default
   --context-file <path>        Minimal Korean project context file for the voice model
                                (default: voice/docs/voice-piomo-context.md if present)
-  --no-context                 Start without loading the default project context file
+  --no-context                 Start without loading static or body startup context
+  --body-context               Inject bounded fail-open recent body summary on startup (default: on)
+  --no-body-context            Disable startup body recent-context summary injection
+  --work-queue-file <path>     Optional work-queue.json path to include sanitized active lane titles
   --fallback-tts-engine <name> cosyvoice3 | supertonic3 | fish | xtts
                                (omitted preserves the owner-confirmed default)
   --fallback-tts-style <style> Supertonic 3 preset F1 | F2 | F3 | F4 | F5
@@ -52,6 +71,26 @@ export const CLI_USAGE = `usage: node voice/src/cli/codex-discord.mjs [options]
   --no-speech-drain            Disable sequential speech drain wait before queued running notice
   --playback-drain-timeout-ms <ms> Max wait for playbackDrained before fallback (default: ${SPEECH_DRAIN_DEFAULTS.drainTimeoutMs})
   --playback-start-grace-ms <ms>   Grace window waiting for completed answer playback start (default: ${SPEECH_DRAIN_DEFAULTS.startGraceMs})
+  --auto-reconnect             Auto-reconnect on transport drops only (default: on; OWNER_ABSENT closes immediately)
+  --no-auto-reconnect          Disable automatic transport reconnect
+  --reconnect-max-attempts <n> Max reconnect attempts in [${RECONNECT_MAX_ATTEMPTS_MIN}, ${RECONNECT_MAX_ATTEMPTS_MAX}] (default: ${RECONNECT_DEFAULTS.maxAttempts})
+  --reconnect-max-ms <ms>      Max total reconnect budget in [${RECONNECT_MAX_MS_MIN}, ${RECONNECT_MAX_MS_MAX}] ms (default: ${RECONNECT_DEFAULTS.maxTotalMs})
+  --adaptive-barge-in          Enable outbound-adaptive echo and noise-floor barge-in (default: on)
+  --no-adaptive-barge-in       Disable outbound-adaptive echo and noise-floor barge-in
+  --pause-first-barge-in       Pause playback before hard-cutting on barge-in (default: on)
+  --no-pause-first-barge-in    Hard-cut immediately when sustained barge-in fires
+  --opus-tail-ms <ms>          Opus end-of-turn tail padding in [${OPUS_TAIL_MS_MIN}, ${OPUS_TAIL_MS_MAX}] ms; 0 off (default: ${DEFAULT_OPUS_TAIL_MS} -> 13x20ms=260ms)
+  --neural-vad                 Enable fail-open Silero neural VAD assist (default: on)
+  --no-neural-vad              Disable neural VAD (use HPF-only barge-in)
+  --neural-vad-soft-gate       Attenuate non-speech frames when neural VAD is ready (default: off)
+  --no-neural-vad-soft-gate    Disable neural VAD soft noise gate
+  --voice-filter               Filter routine/noisy progress text before speaking (default: on)
+  --no-voice-filter            Disable voice text filtering and coalescing
+  --typing-mute                Auto-mute routine voice output while owner is typing (default: on)
+  --no-typing-mute             Disable typing auto-mute
+  --typing-mute-window-ms <ms> Typing quiet window in [${MIN_QUIET_WINDOW_MS}, ${MAX_QUIET_WINDOW_MS}] ms (default: ${TYPING_MUTE_DEFAULTS.quietWindowMs})
+  --typing-channel-id <id>     Channel id observed for owner typing auto-mute (default: confirm channel)
+  --typing-guild-scope         Observe owner typing across the whole guild (default: off)
   --ops-log <path>             Append-only operational log (never contains auth material)
   --out <json>                 Evidence JSON summary, written without auth material
   --offline-check              Run the Codex/Realtime/aiortc preflight; never contacts Discord
@@ -66,6 +105,7 @@ const VALUE_FLAGS = Object.freeze({
   "--voice": "voice",
   "--codex-agent-model": "codexAgentModel",
   "--context-file": "contextFile",
+  "--work-queue-file": "workQueueFile",
   "--fallback-tts-engine": "fallbackTtsEngine",
   "--fallback-tts-style": "fallbackTtsStyle",
   "--idle-timeout-ms": "idleTimeoutMs",
@@ -75,9 +115,47 @@ const VALUE_FLAGS = Object.freeze({
   "--echo-tail-grace-ms": "echoTailGraceMs",
   "--playback-drain-timeout-ms": "playbackDrainTimeoutMs",
   "--playback-start-grace-ms": "playbackStartGraceMs",
+  "--reconnect-max-attempts": "reconnectMaxAttempts",
+  "--reconnect-max-ms": "reconnectMaxMs",
+  "--opus-tail-ms": "opusTailMs",
+  "--typing-mute-window-ms": "typingMuteWindowMs",
+  "--typing-channel-id": "typingChannelId",
   "--ops-log": "opsLogPath",
   "--out": "outPath",
 });
+
+const V4_BOOL_FLAGS = Object.freeze({
+  "--auto-reconnect": ["autoReconnect", true],
+  "--no-auto-reconnect": ["autoReconnect", false],
+  "--adaptive-barge-in": ["adaptiveBargeIn", true],
+  "--no-adaptive-barge-in": ["adaptiveBargeIn", false],
+  "--pause-first-barge-in": ["pauseFirstBargeIn", true],
+  "--no-pause-first-barge-in": ["pauseFirstBargeIn", false],
+  "--neural-vad": ["neuralVad", true],
+  "--no-neural-vad": ["neuralVad", false],
+  "--neural-vad-soft-gate": ["neuralVadSoftGate", true],
+  "--no-neural-vad-soft-gate": ["neuralVadSoftGate", false],
+  "--voice-filter": ["voiceFilter", true],
+  "--no-voice-filter": ["voiceFilter", false],
+  "--typing-mute": ["typingMute", true],
+  "--no-typing-mute": ["typingMute", false],
+  "--typing-guild-scope": ["typingGuildScope", true],
+});
+
+const BOUNDED_INT_FLAGS = Object.freeze({
+  "--reconnect-max-attempts": ["reconnectMaxAttempts", RECONNECT_MAX_ATTEMPTS_MIN, RECONNECT_MAX_ATTEMPTS_MAX],
+  "--reconnect-max-ms": ["reconnectMaxMs", RECONNECT_MAX_MS_MIN, RECONNECT_MAX_MS_MAX],
+  "--opus-tail-ms": ["opusTailMs", OPUS_TAIL_MS_MIN, OPUS_TAIL_MS_MAX],
+  "--typing-mute-window-ms": ["typingMuteWindowMs", MIN_QUIET_WINDOW_MS, MAX_QUIET_WINDOW_MS],
+});
+
+function parseBoundedInt(value, min, max) {
+  const trimmed = value.trim();
+  if (trimmed === "" || !/^-?\d+$/u.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) return null;
+  return parsed;
+}
 
 function baseOptions() {
   return {
@@ -90,6 +168,8 @@ function baseOptions() {
     codexAgentModel: null,
     contextFile: null,
     noContext: false,
+    bodyContext: true,
+    workQueueFile: null,
     fallbackTtsEngine: null,
     fallbackTtsStyle: null,
     idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
@@ -102,6 +182,19 @@ function baseOptions() {
     speechDrain: true,
     playbackDrainTimeoutMs: SPEECH_DRAIN_DEFAULTS.drainTimeoutMs,
     playbackStartGraceMs: SPEECH_DRAIN_DEFAULTS.startGraceMs,
+    autoReconnect: true,
+    reconnectMaxAttempts: RECONNECT_DEFAULTS.maxAttempts,
+    reconnectMaxMs: RECONNECT_DEFAULTS.maxTotalMs,
+    adaptiveBargeIn: true,
+    pauseFirstBargeIn: true,
+    opusTailMs: DEFAULT_OPUS_TAIL_MS,
+    neuralVad: true,
+    neuralVadSoftGate: false,
+    voiceFilter: true,
+    typingMute: true,
+    typingMuteWindowMs: TYPING_MUTE_DEFAULTS.quietWindowMs,
+    typingChannelId: null,
+    typingGuildScope: false,
     opsLogPath: null,
     outPath: null,
     offlineCheck: false,
@@ -125,6 +218,14 @@ export function parseCodexDiscordArgs(argv) {
     }
     if (flag === "--no-context") {
       options.noContext = true;
+      continue;
+    }
+    if (flag === "--body-context") {
+      options.bodyContext = true;
+      continue;
+    }
+    if (flag === "--no-body-context") {
+      options.bodyContext = false;
       continue;
     }
     if (flag === "--noise-guard") {
@@ -151,15 +252,45 @@ export function parseCodexDiscordArgs(argv) {
       options.speechDrain = false;
       continue;
     }
+    if (Object.hasOwn(V4_BOOL_FLAGS, flag)) {
+      const [boolKey, boolValue] = V4_BOOL_FLAGS[flag];
+      options[boolKey] = boolValue;
+      continue;
+    }
     const key = VALUE_FLAGS[flag];
     if (key === undefined) {
-      errors.push({ code: "CLI_UNKNOWN_FLAG", message: `unknown argument: ${flag}` });
+      errors.push({ code: "CLI_UNKNOWN_FLAG", message: `unknown argument: ${redactSecrets(flag)}` });
       continue;
     }
     const value = argv[index + 1];
     index += 1;
     if (value === undefined || value.startsWith("--")) {
       errors.push({ code: "CLI_MISSING_VALUE", message: `${flag} requires a value` });
+      continue;
+    }
+    if (Object.hasOwn(BOUNDED_INT_FLAGS, flag)) {
+      const [boundKey, min, max] = BOUNDED_INT_FLAGS[flag];
+      const parsed = parseBoundedInt(value, min, max);
+      if (parsed === null) {
+        errors.push({
+          code: "CLI_INVALID_VALUE",
+          message: `${flag} requires an integer in [${min}, ${max}], got ${redactSecrets(value)}`,
+        });
+      } else {
+        options[boundKey] = parsed;
+      }
+      continue;
+    }
+    if (flag === "--typing-channel-id") {
+      const trimmed = value.trim();
+      if (trimmed === "" || /[\s\0]/u.test(trimmed)) {
+        errors.push({
+          code: "CLI_INVALID_VALUE",
+          message: `${flag} requires a non-empty channel id without whitespace`,
+        });
+      } else {
+        options.typingChannelId = trimmed;
+      }
       continue;
     }
     if (flag === "--idle-timeout-ms" || flag === "--playback-drain-timeout-ms") {
@@ -320,7 +451,14 @@ async function runOfflineCheck(options, io) {
   }
 }
 
-async function createAdapters({ options, io, controller, opsLog }) {
+async function createAdapters({
+  options,
+  io,
+  controller,
+  opsLog,
+  staticContext,
+  v4Options = resolveCallV4Options(options),
+}) {
   const { openDiscordDuplex } = await import("../adapters/codex-live/discord-duplex.mjs");
   const { CodexAppServer } = await import("../adapters/codex-live/app-server.mjs");
   const { spawnRtcPeer } = await import("../adapters/codex-live/rtc-client.mjs");
@@ -340,13 +478,14 @@ async function createAdapters({ options, io, controller, opsLog }) {
     return session.client.channels.fetch(options.confirmChannelId);
   }
 
-  async function connectBody({ bodySession }) {
+  async function connectBody({ bodySession, timeoutMs }) {
     const { discoverBodyEndpoint } = await import("../adapters/body-endpoint/discover.mjs");
     const { connectEndpoint } = await import("../adapters/body-endpoint/connect.mjs");
     let socket = null;
     const discovered = await discoverBodyEndpoint({
       bodySession,
       agentDir,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
       connect: async (path) => {
         socket = await connectEndpoint(path);
         return socket;
@@ -385,7 +524,13 @@ async function createAdapters({ options, io, controller, opsLog }) {
 
   const adapters = {
     async openDuplex(target) {
-      const duplex = await openDiscordDuplex({ ...target, token: auth.token, opsLog });
+      const duplex = await openDiscordDuplex({
+        ...target,
+        token: auth.token,
+        opsLog,
+        reconnect: target?.reconnect ?? v4Options.reconnect,
+        tailPaddingMs: target?.tailPaddingMs ?? v4Options.tailPaddingMs,
+      });
       try {
         const channel = await duplex.session.client.channels.fetch(options.confirmChannelId);
         confirmMetadata = channelMetadataOf(channel);
@@ -395,6 +540,17 @@ async function createAdapters({ options, io, controller, opsLog }) {
       }
       session = duplex.session;
       return duplex;
+    },
+    resolveAgentInstructions: () => resolveStartupVoiceContext({
+      options,
+      staticContext,
+      connectBody,
+      opsLog,
+      timeoutMs: RECONNECT_INSTRUCTIONS_TIMEOUT_MS,
+    }),
+    createVadScorer: async () => {
+      const { createSileroVadScorer } = await import("../adapters/codex-live/silero-vad-runtime.mjs");
+      return createSileroVadScorer({ env: io.env });
     },
     createAppServer: () => new CodexAppServer(),
     createRtcClient: () => {
@@ -528,6 +684,45 @@ export function loadVoiceContext(options, { exists = existsSync, read = (filePat
   return text === "" ? null : text;
 }
 
+/**
+ * Resolves the full startup voice prompt context: static PiOMO notes plus a bounded, fail-open
+ * read-only body context summary (unless disabled via `--no-context` or `--no-body-context`).
+ */
+export async function resolveStartupVoiceContext({
+  options,
+  staticContext,
+  connectBody = null,
+  opsLog = null,
+  tail = BODY_CONTEXT_DEFAULTS.tail,
+  timeoutMs = BODY_CONTEXT_DEFAULTS.timeoutMs,
+  maxChars = BODY_CONTEXT_DEFAULTS.maxChars,
+  readFile,
+} = {}) {
+  if (options?.noContext) {
+    opsLog?.line("call: body-context status=disabled reason=no_context");
+    return null;
+  }
+  const baseContext = staticContext !== undefined ? staticContext : loadVoiceContext(options);
+  if (options?.bodyContext === false) {
+    opsLog?.line("call: body-context status=disabled reason=opt_out");
+    return baseContext;
+  }
+  const snapshot = await loadBodyContextSummary({
+    bodySession: options?.bodySession ?? null,
+    connectBody,
+    enabled: true,
+    tail,
+    timeoutMs,
+    maxChars,
+    workQueuePath: options?.workQueueFile ?? null,
+    ...(readFile === undefined ? {} : { readFile }),
+  });
+  opsLog?.line(
+    `call: body-context status=${snapshot.status} turns=${snapshot.turnCount} lanes=${snapshot.laneCount} chars=${snapshot.chars}`,
+  );
+  return combineVoiceContext(baseContext, snapshot.summary);
+}
+
 async function runCall(options, io) {
   const opsLog = createOpsLog(options.opsLogPath, io.stderr);
   const controller = new AbortController();
@@ -540,8 +735,19 @@ async function runCall(options, io) {
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
   try {
-    const agentInstructions = loadVoiceContext(options);
-    const wired = await createAdapters({ options, io, controller, opsLog });
+    const staticContext = loadVoiceContext(options);
+    const v4Options = resolveCallV4Options(options);
+    const wired = await createAdapters({ options, io, controller, opsLog, staticContext, v4Options });
+    const agentInstructions = await resolveStartupVoiceContext({
+      options,
+      staticContext,
+      connectBody: wired.adapters.connectBody,
+      opsLog,
+    });
+    const noiseOptions = resolveCallNoiseOptions(options);
+    const noiseGuard = noiseOptions.noiseGuard.enabled !== false && v4Options.noiseGuard.enabled !== false
+      ? { ...noiseOptions.noiseGuard, ...v4Options.noiseGuard }
+      : noiseOptions.noiseGuard;
     opsLog.line(`call: auth-source=${wired.authSource} guild=${options.guildId} channel=${options.channelId}`);
     call = createCodexDiscordCall({
       call: {
@@ -554,7 +760,14 @@ async function runCall(options, io) {
         codexAgentModel: options.codexAgentModel,
         agentInstructions,
         idleTimeoutMs: options.idleTimeoutMs,
-        ...resolveCallNoiseOptions(options),
+        noiseGuard,
+        speechDrain: noiseOptions.speechDrain,
+        reconnect: v4Options.reconnect,
+        tailPaddingMs: v4Options.tailPaddingMs,
+        neuralVad: v4Options.neuralVad,
+        voiceFilter: v4Options.voiceFilter,
+        typingMute: v4Options.typingMute,
+        ...(v4Options.typingChannelId !== null ? { typingChannelId: v4Options.typingChannelId } : {}),
       },
       adapters: wired.adapters,
       fallback: {
@@ -666,38 +879,79 @@ export const CALL_LOG_EVENTS = Object.freeze([
   "backing-turn-completed",
 ]);
 
-function looksLikeDiscordToken(word) {
-  const parts = word.split(".");
-  if (parts.length !== 3) return false;
-  const ok = (part, min) => part.length >= min && /^[A-Za-z0-9_-]+$/u.test(part);
-  return ok(parts[0], 6) && ok(parts[1], 6) && ok(parts[2], 20);
+/** V4 reconnect, barge-in pause/resume, neural VAD mode, and typing-mute events mirrored to ops logs. */
+export const V4_CALL_LOG_EVENTS = Object.freeze([
+  "reconnecting",
+  "reconnected",
+  "barge-in-paused",
+  "barge-in-resumed",
+  "vad-mode",
+  "typing-mute",
+]);
+
+/** Build v4 call options from parsed CLI flags; keeps v4 noise off when noiseGuard is disabled. */
+export function resolveCallV4Options(options) {
+  const autoReconnect = options?.autoReconnect !== false;
+  const reconnect = autoReconnect
+    ? {
+      ...RECONNECT_DEFAULTS,
+      enabled: true,
+      maxAttempts: options?.reconnectMaxAttempts ?? RECONNECT_DEFAULTS.maxAttempts,
+      maxTotalMs: options?.reconnectMaxMs ?? RECONNECT_DEFAULTS.maxTotalMs,
+    }
+    : { enabled: false };
+  const adaptiveEnabled = options?.adaptiveBargeIn !== false;
+  const noiseGuard = options?.noiseGuard === false
+    ? { enabled: false }
+    : {
+      enabled: true,
+      adaptiveEcho: adaptiveEnabled,
+      noiseFloorAdaptation: adaptiveEnabled,
+      pauseFirst: options?.pauseFirstBargeIn !== false,
+    };
+  const tailPaddingMs = options?.opusTailMs ?? DEFAULT_OPUS_TAIL_MS;
+  const neuralVadEnabled = options?.neuralVad !== false;
+  const neuralVad = neuralVadEnabled
+    ? { enabled: true, softGateEnabled: options?.neuralVadSoftGate === true }
+    : { enabled: false, softGateEnabled: false };
+  const voiceFilter = { enabled: options?.voiceFilter !== false };
+  const typingMuteEnabled = options?.typingMute !== false;
+  const typingMute = typingMuteEnabled
+    ? {
+      enabled: true,
+      quietWindowMs: options?.typingMuteWindowMs ?? TYPING_MUTE_DEFAULTS.quietWindowMs,
+      guildScope: options?.typingGuildScope === true,
+    }
+    : { enabled: false };
+  const rawTypingChannelId = typeof options?.typingChannelId === "string" ? options.typingChannelId.trim() : "";
+  const typingChannelId = rawTypingChannelId !== "" ? rawTypingChannelId : null;
+  return { reconnect, noiseGuard, tailPaddingMs, neuralVad, voiceFilter, typingMute, typingChannelId };
 }
 
-function redactSecrets(value) {
-  const text = String(value ?? "");
-  const withTokens = text
-    .split(/\s+/u)
-    .map((word) => {
-      const stripped = word.replace(/^[^\w.-]+|[^\w.-]+$/gu, "");
-      if (looksLikeDiscordToken(stripped) || /^mfa\.[A-Za-z0-9_-]{10,}$/u.test(stripped)) {
-        return word.replace(stripped, "[REDACTED-TOKEN]");
-      }
-      return word;
-    })
-    .join(" ");
-  return withTokens
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/giu, "Bearer [REDACTED]")
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}/gu, "sk-[REDACTED]")
-    .replace(/\b(token|api[_-]?key|password|secret)\s*[=:]\s*\S+/giu, "$1=[REDACTED]");
+const RECONNECT_SOURCES = new Set(["duplex", "appServer", "rtc"]);
+const RECONNECT_MODES = new Set(["same_session", "respawn"]);
+const BARGE_IN_RESUME_REASONS = new Set(["silence", "backchannel", "timeout"]);
+const VAD_MODES = new Set(["neural_vad", "hpf_only"]);
+const VAD_MODE_REASONS = new Set([
+  "ready", "disabled", "scorer_missing", "scorer_unavailable", "degraded", "unavailable",
+  "uninitialized", "invalid_config", "python_missing", "spawn_failed", "protocol_error",
+  "worker_error", "worker_exited", "startup_timeout", "score_timeout", "model_missing",
+  "ort_missing", "onnxruntime_missing", "schema_mismatch", "invalid_argument", "load_failed",
+  "invalid_payload", "unknown_op", "invalid_output", "invalid_json", "inference_failed",
+  "closed",
+]);
+const TYPING_MUTE_SOURCES = new Set([
+  "typingStart", "messageCreate", "idle_speech_onset", "input_transcript.added",
+]);
+
+function nonNegIntOrQ(value) {
+  return Number.isInteger(value) && value >= 0 ? String(value) : "?";
 }
 
 function clipEventText(value, max = 200) {
   const text = redactSecrets(value).replace(/\s+/gu, " ").trim();
   return text.length > max ? `${text.slice(0, max)}...` : text;
 }
-
-
-
 
 function boundedQueueSlot(value) {
   return Number.isInteger(value) && value >= 0 && value <= 8 ? String(value) : "?";
@@ -748,8 +1002,59 @@ export function describeCallEvent(event, payload, { includeText = false } = {}) 
       return `backing-turn started id=${refField(payload?.turnId)}`;
     case "backing-turn-completed":
       return `backing-turn completed id=${refField(payload?.turnId)} status=${enumField(payload?.status, TURN_STATUSES)} items=${Number.isInteger(payload?.items) ? payload.items : "?"}`;
+    case "reconnecting": {
+      const parts = [
+        `reconnecting code=${codeField(payload?.code, "RECONNECTING")}`,
+        `source=${enumField(payload?.source, RECONNECT_SOURCES, "transport")}`,
+        `discord=${payload?.needsDiscord === true ? "true" : "false"}`,
+      ];
+      if (includeText && payload?.reason !== undefined && payload?.reason !== null && String(payload.reason).trim() !== "") {
+        parts.push(`reason="${clipEventText(payload.reason)}"`);
+      }
+      return parts.join(" ");
+    }
+    case "reconnected":
+      return `reconnected mode=${enumField(payload?.mode, RECONNECT_MODES, "recovery")} attempts=${nonNegIntOrQ(payload?.attempts)} epoch=${nonNegIntOrQ(payload?.epoch)}`;
+    case "barge-in-paused":
+      return `barge-in paused gen=${Number.isInteger(payload?.gen) ? payload.gen : "?"}`;
+    case "barge-in-resumed": {
+      const reason = enumField(payload?.reason, BARGE_IN_RESUME_REASONS, "");
+      const parts = [
+        `barge-in resumed gen=${Number.isInteger(payload?.gen) ? payload.gen : "?"}`,
+        `resumed=${payload?.resumed === true ? "true" : "false"}`,
+      ];
+      if (reason !== "") parts.push(`reason=${reason}`);
+      else if (includeText && payload?.reason !== undefined && payload?.reason !== null && String(payload.reason).trim() !== "") {
+        parts.push(`reason="${clipEventText(payload.reason)}"`);
+      }
+      return parts.join(" ");
+    }
+    case "vad-mode": {
+      const parts = [`vad-mode mode=${enumField(payload?.mode, VAD_MODES, "hpf_only")}`];
+      const vadCode = typeof payload?.code === "string" ? codeField(payload.code, "") : "";
+      if (vadCode !== "") parts.push(`code=${vadCode}`);
+      const reason = enumField(payload?.reason, VAD_MODE_REASONS, "");
+      if (reason !== "") parts.push(`reason=${reason}`);
+      else if (includeText && payload?.reason !== undefined && payload?.reason !== null && String(payload.reason).trim() !== "") {
+        parts.push(`reason="${clipEventText(payload.reason)}"`);
+      }
+      return parts.join(" ");
+    }
+    case "typing-mute": {
+      const parts = [
+        `typing-mute active=${payload?.active === true ? "true" : "false"}`,
+        `source=${enumField(payload?.source, TYPING_MUTE_SOURCES, "activity")}`,
+      ];
+      if (Number.isInteger(payload?.flushedCount) && payload.flushedCount >= 0) {
+        parts.push(`flushed=${payload.flushedCount}`);
+      }
+      if (Number.isFinite(payload?.expiresAt) && payload.expiresAt >= 0) {
+        parts.push(`expiresAt=${Math.trunc(payload.expiresAt)}`);
+      }
+      return parts.join(" ");
+    }
     default:
-      return enumField(event, new Set(CALL_LOG_EVENTS), "event");
+      return enumField(event, new Set([...CALL_LOG_EVENTS, ...V4_CALL_LOG_EVENTS]), "event");
   }
 }
 
@@ -760,7 +1065,7 @@ export function describeCallEvent(event, payload, { includeText = false } = {}) 
  * (SUSEMI_VOICE_LOG_TRANSCRIPTS=1) and even then it is redacted and clipped.
  */
 export function registerCallLogging(call, opsLog, { includeText = false } = {}) {
-  for (const event of CALL_LOG_EVENTS) {
+  for (const event of [...CALL_LOG_EVENTS, ...V4_CALL_LOG_EVENTS]) {
     call.on(event, (payload) => opsLog.line(`call: ${describeCallEvent(event, payload, { includeText })}`));
   }
 }

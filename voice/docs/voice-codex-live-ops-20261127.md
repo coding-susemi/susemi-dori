@@ -449,3 +449,64 @@ USAGE_UNKNOWN_FLAG, VALUE_FLAGS, VOICE_DIR, VOICE_ROOT, VOICE_SEND_LOG_DIR, WAV_
 ```text
 ABC12, CHANNEL_ID, FAKE_LEAK_TOKEN_999, FAKE_SEND_SECRET_999, GUILD_ID, INSTALLED_VOICE_VERSION, PCM16
 ```
+
+---
+
+## 12. v4 운영 설정 (`resolveCallV4Options` / `V4_CALL_LOG_EVENTS`)
+
+저수준 라이브러리 기본값은 모두 꺼짐(`enabled: false`, `tailPaddingMs: 0`)을 유지한다. CLI(`voice/src/cli/codex-discord.mjs`)에서만 `resolveCallV4Options`로 v4 기본값을 활성화하며, 기존 `resolveCallNoiseOptions`와 `CALL_LOG_EVENTS`는 변경하지 않는다.
+
+### 12.1 CLI 플래그와 범위
+
+| 플래그 | 기본값 | 허용 범위 / 동작 |
+| --- | --- | --- |
+| `--auto-reconnect` / `--no-auto-reconnect` | 켜짐 | 전송 드롭에만 재연결. `OWNER_ABSENT`·`ROOM_NOT_EXCLUSIVE`·`OWNER_IS_BOT`·`DAVE_DECRYPT_BLOCKED`·`LIVE_UNSAFE`는 유예·폴백 없이 즉시 종료 |
+| `--reconnect-max-attempts <n>` | `5` | 정수 `[1, 20]` |
+| `--reconnect-max-ms <ms>` | `60000` | 정수 `[5000, 300000]` |
+| `--adaptive-barge-in` / `--no-adaptive-barge-in` | 켜짐 | 송신 에코 연동 임계값·바닥 잡음 적응. `--no-noise-guard`면 v4 잡음 옵션도 꺼짐 |
+| `--pause-first-barge-in` / `--no-pause-first-barge-in` | 켜짐 | 즉시 절단 대신 일시 정지 후 확정 절단/복귀 |
+| `--opus-tail-ms <ms>` | `250` | 정수 `[0, 1000]`, `0`은 끔. 20ms 프레임 올림으로 기본 `13x20ms=260ms` tail 적용 |
+| `--neural-vad` / `--no-neural-vad` | 켜짐 | fail-open Silero VAD 보조 판정. 사용 불가 시 HPF 전용(`VAD_FALLBACK_HPF`)으로 전환 |
+| `--neural-vad-soft-gate` / `--no-neural-vad-soft-gate` | 꺼짐 | 신경망 VAD가 정상 준비된 경우에만 비발화 프레임 감쇠 |
+| `--voice-filter` / `--no-voice-filter` | 켜짐 | 잡음·도구 로그 필터링, 비밀값 마스킹, 진행 알림 묶음 전송 |
+| `--typing-mute` / `--no-typing-mute` | 켜짐 | 소유자 타이핑 중 일반 알림 자동 음소거(긴급·확인·보안 알림은 통과) |
+| `--typing-mute-window-ms <ms>` | `90000` | 정수 `[10000, 300000]` |
+| `--typing-channel-id <id>` | 확인 채널 | 공백 없는 채널 ID. 소유자 타이핑 감시 채널 지정 |
+| `--typing-guild-scope` | 꺼짐 | 지정 시 같은 길드 전체 채널의 소유자 타이핑 감시 |
+
+범위 밖 숫자나 공백·누락 값은 `CLI_INVALID_VALUE` / `CLI_MISSING_VALUE` 오류로 실패한다(기본값으로 조용히 되돌아가지 않음).
+
+### 12.2 Silero VAD 실행 환경 (`TALK_VAD_PYTHON`)
+
+- `createSileroVadScorer`는 다음 우선순위로 Python 실행 파일을 찾는다: 명시 옵션 → `TALK_VAD_PYTHON` → `TALK_WEBRTC_PYTHON` → `voice/.venv-webrtc`.
+- Python·모델·`onnxruntime`이 없거나 시작 시간 초과·크래시가 나도 통화는 실패하지 않고 HPF 전용으로 fail-open 전환한다(`vad-mode`, 코드 `VAD_FALLBACK_HPF`).
+- 자식 프로세스 환경에서는 Discord/OpenAI 토큰·API 키 환경 변수를 제거하고 `PYTHONUNBUFFERED=1`만 설정한다.
+
+### 12.3 재연결 시 맥락 재사용과 Opus tail
+
+- 기동 시 및 재연결 시 `adapters.resolveAgentInstructions`가 `resolveStartupVoiceContext`를 읽기 전용(`get_entries`)으로 호출한다.
+- 재연결 시 제한 시간은 `1500ms` 이하(`Math.min(BODY_CONTEXT_DEFAULTS.timeoutMs, 1500)`)로 묶이며, 본체 연결 실패·지연 시 정적 컨텍스트로 fail-open 된다(`--no-body-context`, `--no-context` 존중).
+- 발화 끝 잘림 방지를 위해 `openDiscordDuplex`에 `tailPaddingMs`가 전달된다. 기본 `--opus-tail-ms 250`은 `Math.ceil(250 / 20) = 13`프레임, 즉 `13x20ms=260ms` tail을 붙인다(`0`이면 tail 없음).
+
+### 12.4 v4 로그 이벤트와 코드 (`V4_CALL_LOG_EVENTS`)
+
+`registerCallLogging`은 기존 `CALL_LOG_EVENTS`에 더해 아래 6개 v4 이벤트를 등록한다.
+
+```text
+reconnecting, reconnected, barge-in-paused, barge-in-resumed, vad-mode, typing-mute
+```
+
+- 기본 로그에는 허용 목록 코드·상태·숫자만 기록하며 자유 텍스트는 남기지 않는다. `SUSEMI_VOICE_LOG_TRANSCRIPTS=1` opt-in 시에도 `redactSecrets`로 비밀 패턴을 가리고 길이를 자른다.
+- v4 코드(`RECONNECTING`, `RECONNECT_EXHAUSTED`, `DISCORD_DISCONNECTED`, `DAVE_RECONNECT_NOT_READY`, `VAD_FALLBACK_HPF`)와 `RECONNECTING` 상태는 `log-safety.mjs` 허용 목록에 포함되어 `describeCallEvent`·`describeCallClose`에서 그대로 표시된다.
+
+### 12.5 알려진 제약 및 오프라인 검증
+
+- 현재 `openDiscordDuplex`는 `openReceiveSession`에 `includeTypingIntent`를 아직 전달하지 않는다. 따라서 기존 `GuildMessages` 의도 기반 `messageCreate` 신호는 동작하지만, 실시간 `typingStart` 수신에는 후속으로 `discord-duplex.mjs`의 `includeTypingIntent` 전달이 필요하다.
+- 오프라인 검증 명령:
+
+```bash
+node --test voice/test/codex-live-v4-cli.test.mjs voice/test/codex-live-call.test.mjs voice/test/codex-live-noise-cutoff.test.mjs voice/test/codex-live-context-summary.test.mjs
+node voice/src/cli/codex-discord.mjs --help
+node voice/src/cli/codex-discord.mjs --offline-check
+```
+
