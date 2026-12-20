@@ -83,20 +83,38 @@ export class Conversation {
   #childClosed;
   #child;
   #waiting;
+  #handoff = null;
   #timer;
   #closed;
   #active = false;
   #config;
   #profile;
   #agyBin;
-  constructor(tools, trace, {profile, agyBin}) {
+  #now;
+  #cascadeMinAgeMs;
+  #expiredReason = null;
+  constructor(tools, trace, {profile, agyBin, now = Date.now, cascadeMinAgeMs = 30000}) {
     this.#profile = profile;
     this.#agyBin = agyBin;
+    this.#now = now;
+    this.#cascadeMinAgeMs = cascadeMinAgeMs;
     this.updateTools(tools);
     this.trace = trace;
   }
   updateTools(tools) {
     this.catalog = catalog(tools);
+  }
+  get closed() {
+    return Boolean(this.#closed);
+  }
+  get closeReason() {
+    return this.#expiredReason ?? this.#closed?.message ?? null;
+  }
+  hasPendingCall(id) {
+    return !this.#closed && this.#calls.has(id);
+  }
+  get pendingCallCount() {
+    return this.#closed ? 0 : this.#calls.size;
   }
   get toolsReady() {
     return !this.#closed && [...this.#listed].some(socket=>socket.writable && !socket.destroyed);
@@ -116,7 +134,7 @@ export class Conversation {
     const child = this.#child = spawn(this.#agyBin,
       ['acp', '--agent', agent, '--gemini-dir', gemini],
       { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
-    if (noTools) this.#childClosed = new Promise(resolve => {
+    this.#childClosed = new Promise(resolve => {
       // On Windows the child emits close before libuv releases its process and
       // pipe handles. Cross a full close-callback phase before reporting disposal.
       child.once('close', () => setImmediate(() => setImmediate(resolve)));
@@ -190,6 +208,10 @@ export class Conversation {
         this.#child.stdin.write(encode({ id, error: { code: -32601, message: 'Not supported' } }));
         return;
       }
+      if (this.#handoff) {
+        this.#child.stdin.write(encode({ id, result: { outcome: { outcome: 'cancelled' } } }));
+        return;
+      }
       // Only the Dori stdio bridge can receive permission to *request* a tool.
       // Senpi still decides whether to run it.
       const call = params.toolCall;
@@ -199,6 +221,19 @@ export class Conversation {
         ? input.ToolName : name?.match(/^mcp_dori_(.+)$/)?.[1];
       const known = !this.#noTools && this.catalog.exposed.some(t => t.name === tool);
       const same = params.sessionId === this.id && this.#active;
+      const stale = same ? this.#oldestPendingCall() : null;
+      if (stale && (this.#now() - stale.startedAt) >= this.#cascadeMinAgeMs) {
+        this.trace('permission', { name, tool, allowed: false, reason: 'stale_pending_call' });
+        this.#child.stdin.write(encode({ id, result: { outcome: { outcome: 'cancelled' } } }));
+        this.#expireCalls('ghost_permission_cascade', {
+          id: stale.id,
+          name: stale.name,
+          requestId: stale.requestId,
+          ghostTool: tool ?? name,
+          elapsedMs: this.#now() - stale.startedAt,
+        });
+        return;
+      }
       const option = same && known && params.options.find(o => o.kind === 'allow_once');
       const reason = !same ? 'inactive' : !known ? 'unavailable' : !option ? 'no-allow-once' : undefined;
       if (same && tool && !known) this.#unavailable = true;
@@ -208,6 +243,7 @@ export class Conversation {
       return;
     }
     if (method !== 'session/update' || params.sessionId !== this.id) return;
+    if (this.#handoff) return;
     const u = params.update;
     const chunk = sessionUpdateToEvent(u);
     if (chunk)
@@ -216,7 +252,47 @@ export class Conversation {
       const usage = u._meta?.antigravity?.turnUsage ?? u.turnUsage ?? u.usage ?? null;
       this.#lastUsage = { usage, used: u.used, size: u.size };
       this.trace('usage', { session: this.id, used: u.used, size: u.size, ...(usage || {}) });
+      const stale = this.#oldestPendingCall();
+      if (stale && (this.#now() - stale.startedAt) >= this.#cascadeMinAgeMs) {
+        this.#expireCalls('post_timeout_turn_cascade', {
+          id: stale.id,
+          name: stale.name,
+          requestId: stale.requestId,
+          elapsedMs: this.#now() - stale.startedAt,
+        });
+        return;
+      }
       this.#emit({ type: 'usage', usage, used: u.used, size: u.size });
+    }
+  }
+  #oldestPendingCall() {
+    const first = this.#calls.entries().next();
+    if (first.done) return null;
+    const [id, entry] = first.value;
+    return { id, ...entry };
+  }
+  #expireCalls(reason, details = {}) {
+    if (this.#closed) return;
+    this.#expiredReason = reason;
+    this.trace('mcp_call_expired', { session: this.id, reason, ...details });
+    this.close(Error(`MCP call expired (${reason})`));
+  }
+  #handleCancelled(socket, params) {
+    const requestId = params?.requestId;
+    if (requestId === undefined || requestId === null) return;
+    if (this.#handoff && this.#handoff.requestId === requestId) return;
+    for (const [callId, entry] of this.#calls) {
+      if (entry.socket !== socket || entry.requestId !== requestId) continue;
+      const cancelReason = typeof params?.reason === 'string' && params.reason.trim()
+        ? params.reason.trim() : 'cancelled';
+      this.#expireCalls(`mcp_cancelled:${cancelReason}`, {
+        id: callId,
+        name: entry.name,
+        requestId,
+        cancelReason,
+        elapsedMs: this.#now() - entry.startedAt,
+      });
+      return;
     }
   }
   #mcp(socket) {
@@ -226,7 +302,16 @@ export class Conversation {
     socket.on('close', () => {
       this.#sockets.delete(socket);
       this.#listed.delete(socket);
-      if ([...this.#calls.values()].some(c => c.socket === socket)) this.close(Error('MCP disconnected during tool execution'));
+      const lost = [...this.#calls.entries()].find(([, c]) => c.socket === socket);
+      if (lost) {
+        const [id, entry] = lost;
+        this.#expireCalls('mcp_disconnected', {
+          id,
+          name: entry.name,
+          requestId: entry.requestId,
+          elapsedMs: this.#now() - entry.startedAt,
+        });
+      }
     });
     createInterface({ input: socket }).on('line', line => {
       if (!authenticated) {
@@ -236,7 +321,10 @@ export class Conversation {
       }
       try {
         const { id, method, params } = JSON.parse(line);
-        if (id == null) return;
+        if (id == null) {
+          if (method === 'notifications/cancelled') this.#handleCancelled(socket, params);
+          return;
+        }
         const reply = result => socket.write(encode({ id, result }));
         if (method === 'initialize') return reply({ protocolVersion: params.protocolVersion,
           capabilities: { tools: {} }, serverInfo: { name: 'dori', version: '1.0.0' } });
@@ -248,7 +336,20 @@ export class Conversation {
           return;
         }
         if (method !== 'tools/call') return socket.write(encode({ id, error: { code: -32601, message: 'Unknown method' } }));
+        if (this.#handoff) return reply(toolResult('Turn cancelled for inline image delivery', true));
         if (!this.#active) return reply(toolResult('Unavailable', true));
+        const stale = this.#oldestPendingCall();
+        if (stale && (this.#now() - stale.startedAt) >= this.#cascadeMinAgeMs) {
+          reply(toolResult('MCP session expired after prior tool timeout', true));
+          this.#expireCalls('ghost_tool_cascade', {
+            id: stale.id,
+            name: stale.name,
+            requestId: stale.requestId,
+            ghostTool: params?.name,
+            elapsedMs: this.#now() - stale.startedAt,
+          });
+          return;
+        }
         const resolved = this.catalog.resolve(params.name, params.arguments ?? {});
         if (resolved.error) return reply(toolResult(resolved.error,true));
         if (resolved.listing) {
@@ -257,7 +358,13 @@ export class Conversation {
         }
         if (params.name!==resolved.name) this.trace('routed',{from:params.name,to:resolved.name});
         const call = { type: 'toolCall', id: `dori_${randomUUID()}`, ...resolved };
-        this.#calls.set(call.id, { reply, socket });
+        this.#calls.set(call.id, {
+          reply,
+          socket,
+          requestId: id,
+          name: call.name,
+          startedAt: this.#now(),
+        });
         this.trace('tool', { name: call.name, id: call.id });
         this.#emit(call);
       } catch (err) { this.close(err); }
@@ -282,7 +389,39 @@ export class Conversation {
       {type:'text',text:`<system-reminder>PiOMO tools on MCP server dori (required arguments): ${this.catalog.help}. Use only these exact names via call_mcp_tool. Do not guess tool names. For an unavailable operation, report the blocker using existing evidence.</system-reminder>`}];
     this.#rpc('session/prompt', { sessionId: this.id, prompt:input }).then(result => {
       this.#active = false;
-      if (this.#calls.size || result.stopReason !== 'end_turn') return this.close(Error(`ACP terminated: ${result.stopReason}`));
+      if (this.#handoff) {
+        const handoff = this.#handoff;
+        this.#handoff = null;
+        clearTimeout(handoff.timer);
+        this.#events.length = 0;
+        if (this.#calls.size) {
+          const err = Error('Unexpected pending MCP calls after continuation cancel');
+          handoff.reject(err);
+          this.close(err);
+          return;
+        }
+        if (result.stopReason !== 'cancelled' && result.stopReason !== 'end_turn') {
+          const err = Error(`ACP continuation cancel terminated: ${result.stopReason}`);
+          handoff.reject(err);
+          this.close(err);
+          return;
+        }
+        handoff.resolve({ stopReason: result.stopReason });
+        return;
+      }
+      if (this.#calls.size) {
+        const pending = [...this.#calls.entries()].map(([id, c]) => ({
+          id,
+          name: c.name,
+          elapsedMs: this.#now() - c.startedAt,
+        }));
+        this.#expireCalls(`acp_turn_ended:${result.stopReason}`, {
+          stopReason: result.stopReason,
+          pending,
+        });
+        return;
+      }
+      if (result.stopReason !== 'end_turn') return this.close(Error(`ACP terminated: ${result.stopReason}`));
       const usage = result.usage ?? this.#lastUsage?.usage ?? null;
       const used = this.#lastUsage?.used;
       this.trace('end', { session: this.id, ...(usage ? { usage } : {}) });
@@ -296,6 +435,34 @@ export class Conversation {
     this.trace('result', { id, isError });
     call.reply({ content, isError });
   }
+  async cancelForContinuation(id, timeoutMs = 10000) {
+    if (this.#closed) throw this.#closed;
+    const call = this.#calls.get(id);
+    if (!call) throw Error('No matching pending MCP tool. Not replaying it.');
+    if (this.#calls.size !== 1) throw Error('Cannot cancel turn while other MCP tool calls are pending');
+    if (!this.#active || this.#handoff) throw Error('ACP session not ready for continuation cancel');
+    if (!this.#child?.stdin?.writable) throw Error('ACP stdin not writable');
+    this.#calls.delete(id);
+    const deferred = Promise.withResolvers();
+    const handoff = {
+      requestId: call.requestId,
+      resolve: deferred.resolve,
+      reject: deferred.reject,
+      timer: null,
+    };
+    handoff.timer = setTimeout(() => {
+      if (this.#handoff !== handoff) return;
+      this.#handoff = null;
+      const err = Error('ACP continuation cancel timeout');
+      deferred.reject(err);
+      this.close(err);
+    }, timeoutMs);
+    handoff.timer.unref?.();
+    this.#handoff = handoff;
+    this.trace('image_handoff_cancel', { session: this.id, id, name: call.name, requestId: call.requestId });
+    this.#child.stdin.write(encode({ method: 'session/cancel', params: { sessionId: this.id } }));
+    return deferred.promise;
+  }
   async next() {
     if (this.#closed) throw this.#closed;
     if (this.#events.length) return this.#events.shift();
@@ -306,6 +473,12 @@ export class Conversation {
   close(err = Error('ACP session closed')) {
     if (this.#closed) return this.#childClosed;
     this.#closed = err;
+    if (this.#handoff) {
+      const handoff = this.#handoff;
+      this.#handoff = null;
+      clearTimeout(handoff.timer);
+      handoff.reject(err);
+    }
     this.#waiting?.reject(err);
     for (const request of this.#pending.values()) {
       clearTimeout(request.timer);
@@ -321,11 +494,12 @@ export class Conversation {
       if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill();
       return this.#childClosed;
     }
-    if (!child || child.exitCode !== null) return;
+    if (!child || child.exitCode !== null) return this.#childClosed;
     if (this.#active && child.stdin.writable) child.stdin.write(encode({ method: 'session/cancel', params: { sessionId: this.id } }));
     child.stdin.end();
     this.#timer = setTimeout(() => child.kill(), 2500);
     this.#timer.unref();
     child.once('exit', () => clearTimeout(this.#timer));
+    return this.#childClosed;
   }
 }

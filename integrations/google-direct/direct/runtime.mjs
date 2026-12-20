@@ -38,6 +38,8 @@ export async function loadRuntime() {
   const { Conversation } = session.module;
   const { Inbox } = inbox.module;
   if (typeof Conversation?.prototype?.select !== 'function' ||
+      typeof Conversation?.prototype?.hasPendingCall !== 'function' ||
+      typeof Conversation?.prototype?.cancelForContinuation !== 'function' ||
       typeof Inbox?.prototype?.reply !== 'function' || typeof Inbox?.prototype?.receiveConverted !== 'function')
     throw new Error('Dori ACP: incompatible session or inbox module');
   return { Conversation, Inbox, revision:session.revision, inboxRevision:inbox.revision };

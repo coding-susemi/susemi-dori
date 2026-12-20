@@ -56,6 +56,13 @@ If an unavailable tool ends a turn without text, the provider can ask once for a
 
 For a live check, correlate `discord_received` with `discord_receipt` (`verified: true`) in the running Dori host, then check that the matching request reached `replied`. A reaction or terminal response alone does not establish delivery. Keep simulated receipts separate and confirm arrival with the recipient.
 
+## Long-tool recovery and inline vision
+
+`agy` enforces a fixed 180-second timeout per MCP tool call and drops inline MCP `ImageContent` payloads above its 10 KiB `McpToolConfig.MaxOutputBytes` cap (replacing them with a one-line offload path).
+
+- **Long-tool recovery (`recovery.mjs` + `session.mjs`)**: When a host tool runs longer than 180 seconds, `agy` emits `notifications/cancelled`. The bridge isolates that cancellation from unrelated in-flight calls and replays the completed host tool result cleanly into a fresh ACP session without re-invoking the tool.
+- **Same-session inline vision (`vision.mjs` + `session.mjs` + `provider.js`)**: Text-only tool results take the unchanged MCP fast path. When a tool result contains validated image blocks (up to 19 MiB per image / 28 MiB per prompt), `Conversation.cancelForContinuation()` cancels only the pending MCP turn locally (~2 ms) and sends the completed tool result plus native ACP `{ type: "image" }` blocks on the same KV-cached ACP session (falling back to `buildRecoveryPrompt` with images preserved if cancellation fails). `dori-host.md` `tools: []` and native tool / foreign MCP blocking remain unchanged.
+
 ## Offline checks
 
 From the repository root, run:

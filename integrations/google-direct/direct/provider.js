@@ -5,6 +5,14 @@ import { readFileSync } from 'node:fs';
 import { createDiscordTransport, createTrace } from './config.mjs';
 import { Type } from 'typebox';
 import { geminiPreset, loadRuntime } from './runtime.mjs';
+import { buildRecoveryPrompt } from './recovery.mjs';
+import {
+  buildDeferredImagePlaceholder,
+  buildInlineImagePrompt,
+  decodedBase64Bytes,
+  extractToolImages,
+  formatSkippedImages,
+} from './vision.mjs';
 import { parts } from './wire.mjs';
 
 const provider = 'dori-google';
@@ -132,6 +140,7 @@ export default async function register(pi, config, {transport=createDiscordTrans
     session: undefined,
     sessionModel: undefined,
     awaiting: undefined,
+    pendingImages: [],
     idle: undefined,
     recovering: false,
     busy: false,
@@ -180,6 +189,7 @@ export default async function register(pi, config, {transport=createDiscordTrans
       pendingToolCalls.delete(slot.awaiting.id);
       slot.awaiting = undefined;
     }
+    slot.pendingImages.length = 0;
     const closed = slot.session?.close();
     slot.session = slot.sessionModel = undefined;
     slot.recovering = false;
@@ -268,17 +278,199 @@ export default async function register(pi, config, {transport=createDiscordTrans
         'Use phase final for the result or precise blocker; a simple ping needs only final. ' +
         'Do not use bash or agent-discordbot, query the CLI, or search for setup instructions. ' +
         'If delegation was requested, verify actual launch and goal, not help output.' }] : [];
+      const openSession = async (sessionTools) => {
+        const boot = isMain && bootBrief ? readFileSync(bootBrief, 'utf8') : '';
+        const system = (!isPeerSide && getCurrentSystemPrompt(messages)) ||
+          (typeof context.systemPrompt === 'string' ? context.systemPrompt : '');
+        const instructions = isMain ? (bootBrief ? `${system}\n${boot}\n` +
+          `PiOMO root: ${profile}/.omo. The agent directory is ${profile}/.omo/agent. ` +
+          'Use the dori MCP tools. Discord replies use dori_reply; periodic (30m) and completion reports without an open request use dori_report instead of CLI instructions above. ' +
+          'There is no direct bash tool. Only act on the current request. Never restart watchers on reconnect. ' +
+          'Do not execute the boot instructions during normal requests. Work through the host tool results.'
+          : `${system}\nUse only the host tools provided by the dori MCP server.`) : system;
+        for (let attempt = 0; ; attempt++) {
+          options.signal?.throwIfAborted();
+          if (!slot.isMain) slots.add(slot);
+          slot.session = new Conversation(sessionTools, trace, { profile, agyBin });
+          try {
+            await slot.session.open(instructions, id, effort, { noTools: isPeerSide });
+            slot.sessionModel = id;
+            break;
+          } catch (error) {
+            if (isPeerSide || attempt || error.code !== 'DORI_MCP_NOT_READY') throw error;
+            trace('preload_failed', { promptSent: false });
+            disposeSlot(slot);
+          }
+        }
+      };
       if (slot.awaiting) {
-        const result = messages.findLast(m => m.role === 'toolResult' && m.toolCallId === slot.awaiting.id);
+        const awaiting = slot.awaiting;
+        const result = messages.findLast(m => m.role === 'toolResult' && m.toolCallId === awaiting.id);
         if (!result) throw Error('Missing Senpi result; ACP cancelled without replay.');
-        if (isMain) inbox.observe(slot.awaiting,result);
-        slot.session.updateTools(isMain && (slot.recovering || inbox.limit) ? replies() : tools);
-        const returned = parts(result);
-        returned.push(...owner);
-        slot.session.respond(slot.awaiting.id, returned, result.isError === true);
-        slot.awaiting = undefined;
+        if (isMain) inbox.observe(awaiting, result);
+        const sessionTools = isMain && (slot.recovering || inbox.limit) ? replies() : tools;
+        const extracted = extractToolImages(result);
+        const sessionLost = !slot.session ||
+          slot.session.closed === true ||
+          (typeof slot.session.hasPendingCall === 'function' && !slot.session.hasPendingCall(awaiting.id));
+        if (!sessionLost) {
+          slot.session.updateTools(sessionTools);
+          const hasQueuedImages = slot.pendingImages.length > 0;
+          const needsInlineHandoff = (extracted.inlineImages.length > 0 || hasQueuedImages) &&
+            typeof slot.session.cancelForContinuation === 'function';
+          const remainingCalls = typeof slot.session.pendingCallCount === 'number'
+            ? slot.session.pendingCallCount : 1;
+
+          if (!needsInlineHandoff) {
+            const returned = extracted.skippedImages.length > 0 && extracted.inlineImages.length === 0
+              ? [...extracted.textBlocks, { type: 'text', text: formatSkippedImages(extracted.skippedImages) }]
+              : parts(result);
+            returned.push(...owner);
+            slot.session.respond(awaiting.id, returned, result.isError === true);
+            slot.awaiting = undefined;
+          } else if (remainingCalls > 1) {
+            if (extracted.inlineImages.length > 0 || extracted.skippedImages.length > 0) {
+              slot.pendingImages.push({
+                awaiting,
+                textBlocks: extracted.textBlocks,
+                inlineImages: extracted.inlineImages,
+                skippedImages: extracted.skippedImages,
+                isError: result.isError === true,
+                deferred: true,
+              });
+            }
+            const placeholder = extracted.inlineImages.length > 0
+              ? buildDeferredImagePlaceholder(awaiting, extracted.textBlocks, extracted.inlineImages, extracted.skippedImages)
+              : extracted.skippedImages.length > 0
+                ? [...extracted.textBlocks, { type: 'text', text: formatSkippedImages(extracted.skippedImages) }]
+                : parts(result);
+            placeholder.push(...owner);
+            slot.session.respond(awaiting.id, placeholder, result.isError === true);
+            slot.awaiting = undefined;
+          } else {
+            const entries = [
+              ...slot.pendingImages.splice(0),
+              {
+                awaiting,
+                textBlocks: extracted.textBlocks,
+                inlineImages: extracted.inlineImages,
+                skippedImages: extracted.skippedImages,
+                isError: result.isError === true,
+                deferred: false,
+              },
+            ];
+            const { promptParts, deliveredCount, deliveredBytes, skippedCount } = buildInlineImagePrompt({
+              entries,
+              owner,
+              openGroups: isMain && inbox.open.length ? inbox.groups : [],
+            });
+            try {
+              await slot.session.cancelForContinuation(awaiting.id);
+              slot.awaiting = undefined;
+              slot.session.prompt(promptParts);
+              trace('image_inline_delivered', {
+                isMain,
+                session: slot.session.id,
+                tool: awaiting.name,
+                id: awaiting.id,
+                count: deliveredCount,
+                bytes: deliveredBytes,
+                skipped: skippedCount,
+                batchTools: entries.length,
+                mechanism: 'acp_cancel_prompt_inline',
+              });
+            } catch (handoffErr) {
+              options.signal?.throwIfAborted();
+              const previousSession = slot.session?.id;
+              const wasRecovering = slot.recovering;
+              disposeSlot(slot);
+              await openSession(sessionTools);
+              slot.recovering = wasRecovering;
+              trace('long_tool_session_recovered', {
+                isMain,
+                previousSession,
+                session: slot.session.id,
+                tool: awaiting.name,
+                id: awaiting.id,
+                isError: result.isError === true,
+                reason: `image_handoff_fallback:${handoffErr?.message || 'failed'}`,
+                recoveredFreshSession: true,
+                ownerMessages: received.length,
+              });
+              const continuation = buildRecoveryPrompt({
+                messages,
+                awaiting,
+                result,
+                extraImageEntries: entries.filter(e => e.deferred),
+                owner,
+                openGroups: isMain && inbox.open.length ? inbox.groups : [],
+                monitorHeader: monitorHeader || '',
+              });
+              slot.session.prompt(continuation);
+              const recoveredImages = continuation.filter(b => b.type === 'image');
+              if (recoveredImages.length > 0) {
+                trace('image_inline_delivered', {
+                  isMain,
+                  session: slot.session.id,
+                  tool: awaiting.name,
+                  id: awaiting.id,
+                  count: recoveredImages.length,
+                  bytes: recoveredImages.reduce((sum, b) => sum + Math.max(0, decodedBase64Bytes(b.data)), 0),
+                  skipped: skippedCount,
+                  batchTools: entries.length,
+                  mechanism: 'recovery_prompt_inline',
+                });
+              }
+            }
+          }
+        } else {
+          const previousSession = slot.session?.id;
+          const reason = slot.session?.closeReason ||
+            (slot.session?.closed ? 'acp_session_closed' : 'missing_pending_mcp_call');
+          const wasRecovering = slot.recovering;
+          const deferredEntries = slot.pendingImages.splice(0);
+          disposeSlot(slot);
+          await openSession(sessionTools);
+          slot.recovering = wasRecovering;
+          trace('long_tool_session_recovered', {
+            isMain,
+            previousSession,
+            session: slot.session.id,
+            tool: awaiting.name,
+            id: awaiting.id,
+            isError: result.isError === true,
+            reason,
+            recoveredFreshSession: true,
+            ownerMessages: received.length,
+          });
+          const continuation = buildRecoveryPrompt({
+            messages,
+            awaiting,
+            result,
+            extraImageEntries: deferredEntries,
+            owner,
+            openGroups: isMain && inbox.open.length ? inbox.groups : [],
+            monitorHeader: monitorHeader || '',
+          });
+          slot.session.prompt(continuation);
+          const recoveredImages = continuation.filter(b => b.type === 'image');
+          if (recoveredImages.length > 0) {
+            trace('image_inline_delivered', {
+              isMain,
+              session: slot.session.id,
+              tool: awaiting.name,
+              id: awaiting.id,
+              count: recoveredImages.length,
+              bytes: recoveredImages.reduce((sum, b) => sum + Math.max(0, decodedBase64Bytes(b.data)), 0),
+              skipped: extracted.skippedImages.length,
+              batchTools: deferredEntries.length + 1,
+              mechanism: 'recovery_prompt_inline',
+            });
+          }
+        }
       } else {
         slot.recovering = false;
+        slot.pendingImages.length = 0;
         const fresh = isMain ? inputs.filter(b=> !notices.includes(b)) : inputs;
         if (isMain && notices.length && !owner.length && !fresh.length) throw Error('No fresh verified Discord message; not replaying.');
         fresh.push(...owner);
@@ -286,28 +478,7 @@ export default async function register(pi, config, {transport=createDiscordTrans
         // ACP accepts the system prompt only at session/new, not when selecting a model.
         if (slot.session && (!slot.session.toolsReady || slot.sessionModel !== id)) disposeSlot(slot);
         if (!slot.session) {
-          const boot = isMain && bootBrief ? readFileSync(bootBrief, 'utf8') : '';
-          const system = (!isPeerSide && getCurrentSystemPrompt(messages)) ||
-            (typeof context.systemPrompt === 'string' ? context.systemPrompt : '');
-          const instructions = isMain ? (bootBrief ? `${system}\n${boot}\n` +
-            `PiOMO root: ${profile}/.omo. The agent directory is ${profile}/.omo/agent. ` +
-            'Use the dori MCP tools. Discord replies use dori_reply; periodic (30m) and completion reports without an open request use dori_report instead of CLI instructions above. ' +
-            'There is no direct bash tool. Only act on the current request. Never restart watchers on reconnect. ' +
-            'Do not execute the boot instructions during normal requests. Work through the host tool results.'
-            : `${system}\nUse only the host tools provided by the dori MCP server.`) : system;
-          for (let attempt=0; ; attempt++) {
-            options.signal?.throwIfAborted();
-            slot.session = new Conversation(tools, trace, {profile, agyBin});
-            try {
-              await slot.session.open(instructions,id,effort,{noTools:isPeerSide});
-              slot.sessionModel = id;
-              break;
-            } catch (error) {
-              if (isPeerSide || attempt || error.code!=='DORI_MCP_NOT_READY') throw error;
-              trace('preload_failed',{promptSent:false});
-              disposeSlot(slot);
-            }
-          }
+          await openSession(tools);
         } else {
           slot.session.updateTools(tools);
           await slot.session.select(id, effort);
