@@ -35,6 +35,19 @@ function schema(value) {
   return copy;
 }
 
+// A new ACP session has no history. Keep the visible snapshot as data, never
+// replay tool calls or use an embedded system message as the side instructions.
+function peerInput(messages) {
+  const history = messages.slice(0, -1).flatMap(message => {
+    if (!['user','assistant','toolResult'].includes(message.role)) return [];
+    const blocks = parts(message);
+    return blocks.length ? [{type:'text', text:`${message.role}:\n`}, ...blocks] : [];
+  });
+  const question = messages.at(-1);
+  if (question?.role !== 'user') throw Error('Missing peer question');
+  return [...history, ...parts(question)];
+}
+
 export function mapAcpUsage(raw, used) {
   const num = v => (typeof v === 'number' && Number.isFinite(v) && v >= 0) ? v : 0;
   const usedNum = num(used);
@@ -127,10 +140,11 @@ export default async function register(pi, config, {transport=createDiscordTrans
       pendingToolCalls.delete(slot.awaiting.id);
       slot.awaiting = undefined;
     }
-    slot.session?.close();
+    const closed = slot.session?.close();
     slot.session = slot.sessionModel = undefined;
     slot.recovering = false;
     if (!slot.isMain) slots.delete(slot);
+    return closed;
   };
   let compacting = false;
   pi.on('session_before_compact', () => { compacting = true; });
@@ -160,12 +174,14 @@ export default async function register(pi, config, {transport=createDiscordTrans
         cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}
     };
     const messages = context.messages;
-    const resumedCall = messages.findLast(m => m.role === 'toolResult' && pendingToolCalls.has(m.toolCallId));
+    const isPeerSide = options.toolChoice === 'none' ||
+      (typeof options.sessionId === 'string' && options.sessionId.includes(':peer:'));
+    const resumedCall = !isPeerSide && messages.findLast(m => m.role === 'toolResult' && pendingToolCalls.has(m.toolCallId));
     let slot;
     if (resumedCall) {
       slot = pendingToolCalls.get(resumedCall.toolCallId);
       pendingToolCalls.delete(resumedCall.toolCallId);
-    } else if (!main.busy && !main.awaiting) {
+    } else if (!isPeerSide && !main.busy && !main.awaiting) {
       slot = main;
     } else {
       slot = createSlot(false);
@@ -182,12 +198,12 @@ export default async function register(pi, config, {transport=createDiscordTrans
       stream.push({type:'start', partial:output});
       options.signal?.throwIfAborted();
       options.signal?.addEventListener('abort', abort, {once:true});
-      const tools = getCurrentTools(messages).map(t => ({
+      const tools = isPeerSide ? [] : getCurrentTools(messages).map(t => ({
         name:t.name, description:t.description, inputSchema:schema(t.parameters)
       }));
       const replies = () => tools.filter(t=>t.name==='dori_reply' && inbox.open.length);
-      const current = messages.slice(messages.findLastIndex(m=>m.role==='assistant') + 1);
-      const inputs = current.filter(m=>m.role==='user').flatMap(parts);
+      const inputs = isPeerSide ? peerInput(messages) : messages.slice(messages.findLastIndex(m=>m.role==='assistant') + 1)
+        .filter(m=>m.role==='user').flatMap(parts);
       const notices = isMain && monitorHeader ? inputs.filter(b=>b.text?.startsWith('<system-reminder>') && b.text?.includes(monitorHeader) && b.text?.includes('INBOUND_MSG m=')) : [];
       if (isMain && !arrivals.length && notices.length)
         arrivals.push(...await inbox.receiveConverted(notices.map(n=>n.text).join('\n'),ownerName,transport,options.signal));
@@ -226,7 +242,8 @@ export default async function register(pi, config, {transport=createDiscordTrans
         if (slot.session && (!slot.session.toolsReady || slot.sessionModel !== id)) disposeSlot(slot);
         if (!slot.session) {
           const boot = isMain && bootBrief ? readFileSync(bootBrief, 'utf8') : '';
-          const system = getCurrentSystemPrompt(messages) || (typeof context.systemPrompt === 'string' ? context.systemPrompt : '');
+          const system = (!isPeerSide && getCurrentSystemPrompt(messages)) ||
+            (typeof context.systemPrompt === 'string' ? context.systemPrompt : '');
           const instructions = isMain ? (bootBrief ? `${system}\n${boot}\n` +
             `PiOMO root: ${profile}/.omo. The agent directory is ${profile}/.omo/agent. ` +
             'Use the dori MCP tools. Discord replies use dori_reply; periodic (30m) and completion reports without an open request use dori_report instead of CLI instructions above. ' +
@@ -237,11 +254,11 @@ export default async function register(pi, config, {transport=createDiscordTrans
             options.signal?.throwIfAborted();
             slot.session = new Conversation(tools, trace, {profile, agyBin});
             try {
-              await slot.session.open(instructions,id,effort);
+              await slot.session.open(instructions,id,effort,{noTools:isPeerSide});
               slot.sessionModel = id;
               break;
             } catch (error) {
-              if (attempt || error.code!=='DORI_MCP_NOT_READY') throw error;
+              if (isPeerSide || attempt || error.code!=='DORI_MCP_NOT_READY') throw error;
               trace('preload_failed',{promptSent:false});
               disposeSlot(slot);
             }
@@ -347,6 +364,7 @@ export default async function register(pi, config, {transport=createDiscordTrans
           // tools. Never resubmit a previous prompt or an uncertain send.
           const needsReply = isMain && inbox.open.length && replies().length &&
             !inbox.awaitingNewer && !inbox.allAcknowledged;
+          if (isPeerSide && !text.trim()) throw Error('Empty ACP peer reply');
           if (!slot.recovering && (needsReply || (!text.trim() && ev.unavailable && (!isMain || !inbox.active)))) {
             options.signal?.throwIfAborted();
             endThinking();
@@ -378,24 +396,31 @@ export default async function register(pi, config, {transport=createDiscordTrans
           if (isMain) {
             slot.idle = setTimeout(() => disposeSlot(slot), 30 * 60 * 1000);
             slot.idle.unref();
-          } else {
+          } else if (!isPeerSide) {
             disposeSlot(slot);
           }
         }
         slot.busy = false;
-        stream.push({type:'done',reason:output.stopReason,message:output});
+        if (!isPeerSide) stream.push({type:'done',reason:output.stopReason,message:output});
         break;
       }
     }
     const turn = run().catch(err => {
       trace('provider_error', { isMain: slot.isMain, session: slot.session?.id, aborted: Boolean(options.signal?.aborted), error: err?.message });
-      disposeSlot(slot);
+      if (!isPeerSide) disposeSlot(slot);
       output.stopReason = options.signal?.aborted ? 'aborted' : 'error';
       output.errorMessage = err.message;
-      stream.push({type:'error',reason:output.stopReason,error:output});
-    }).finally(() => {
+      if (!isPeerSide) stream.push({type:'error',reason:output.stopReason,error:output});
+    }).finally(async () => {
       slot.busy = false;
       options.signal?.removeEventListener('abort',abort);
+      if (isPeerSide) {
+        await disposeSlot(slot);
+        trace('peer_disposed', {slots:slots.size});
+        stream.push(output.stopReason === 'stop'
+          ? {type:'done',reason:'stop',message:output}
+          : {type:'error',reason:output.stopReason,error:output});
+      }
       stream.end();
     });
     slot.queue = turn.catch(() => {});
@@ -403,8 +428,12 @@ export default async function register(pi, config, {transport=createDiscordTrans
   }
   pi.registerProvider(provider, {
     baseUrl:'acp://local/dori', apiKey:'local-cli', api:'dori-agy', streamSimple,
-    models:['Hydrogen','Neon'].map(name => ({
-      id:`gemini-4-${name.toLowerCase()}`, name:`${name} (Google direct)`,reasoning:true,input:['text','image'],
+    models:[
+      { id:'gemini-4-hydrogen', name:'Hydrogen (Google direct)' },
+      { id:'gemini-4-neon', name:'Neon (Google direct)' },
+      { id:'gemini-helium', name:'Helium (Google direct)' }
+    ].map(({id, name}) => ({
+      id, name, reasoning:true,input:['text','image'],
       contextWindow:1048576,maxTokens:65536,cost:{input:0,output:0,cacheRead:0,cacheWrite:0},
       defaultThinkingLevel:'high',
       thinkingLevelMap:{off:null,minimal:null,low:'low',medium:'medium',high:'high',xhigh:'xhigh',max:null}

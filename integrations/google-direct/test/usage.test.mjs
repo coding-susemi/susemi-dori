@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -480,6 +480,14 @@ test('concurrent side-call while main awaits toolResult leaves main session, awa
     assert.equal(sideOk.content[0].text, 'side-ok');
     assert.equal(instances[1].closed, true);
 
+    const peer = await consume(streamSimpleFn(model, {
+      messages: [mainStep1,
+        { role: 'toolResult', toolCallId: 'tc_main_1', content: 'snapshot only' },
+        { role: 'user', content: 'peer question' }],
+    }, { sessionId: 'test:peer:pending' }));
+    assert.equal(peer.content[0].text, 'side-ok');
+    assert.equal(instances[2].closed, true);
+
     await assert.rejects(() => consume(streamSimpleFn(model, {
       messages: [{ role: 'system', content: 'compact' }, { role: 'user', content: 'side-fail' }],
     })), /side failure/);
@@ -498,6 +506,65 @@ test('concurrent side-call while main awaits toolResult leaves main session, awa
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('idle main stays resident across tool-free peer success, failure and abort', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dori-peer-'));
+  const bootBrief = join(root, 'boot.md');
+  writeFileSync(bootBrief, 'main only');
+  const sessions = [];
+  let provider, shutdown;
+  const tools = [];
+  class Session {
+    toolsReady = true;
+    constructor(tools) {
+      this.tools = tools;
+      sessions.push(this);
+    }
+    open(system, model, effort, options) { Object.assign(this, {system, options}); }
+    updateTools() {}
+    select() {}
+    prompt(input) { this.input = input; this.sent = false; }
+    next() {
+      if (this.input.at(-1).text === 'fail') throw Error('peer failure');
+      if (this.sent) return {type:'done'};
+      this.sent = true;
+      return {type:'text', text:this.input.at(-1).text};
+    }
+    close() { this.closed = true; }
+  }
+  await register({
+    on(name, fn) { if (name === 'session_shutdown') shutdown = fn; },
+    registerProvider(_, spec) { provider = spec; },
+    registerTool(tool) { tools.push(tool.name); },
+  }, {profile:root, stateDir:root, bootBrief, homeChannel:'123'}, {
+    runtime:{Conversation:Session, Inbox}, transport:() => assert.fail('unexpected delivery'),
+  });
+  t.after(() => { shutdown(); rmSync(root, {recursive:true,force:true}); });
+  const model = provider.models.find(m => m.id === 'gemini-helium');
+  assert.ok(model);
+  assert.deepEqual(tools, ['dori_reply','dori_report']);
+  const turn = async (text, options) => {
+    const stream = provider.streamSimple(model, {systemPrompt:'peer system', messages:[
+      {role:'system', content:'main system', toolsAdded:[{name:'read',parameters:{type:'object'}}]},
+      {role:'user', content:text},
+    ]}, options);
+    return stream.result();
+  };
+  assert.equal((await turn('first')).stopReason, 'stop');
+  assert.equal((await turn('side', {toolChoice:'none'})).stopReason, 'stop');
+  assert.equal(sessions[1].system, 'peer system');
+  assert.deepEqual(sessions[1].tools, []);
+  assert.equal(sessions[1].options.noTools, true);
+  assert.equal((await turn('fail', {sessionId:'a:peer:b'})).stopReason, 'error');
+  const abort = new AbortController();
+  abort.abort();
+  assert.equal((await turn('cancel', {toolChoice:'none',signal:abort.signal})).stopReason, 'aborted');
+  assert.equal((await turn('second')).stopReason, 'stop');
+  assert.deepEqual(sessions.map(s=>s.input.at(-1).text), ['second','side','fail']);
+  assert.deepEqual(sessions.map(s=>!!s.closed), [false,true,true]);
+  const events = readFileSync(join(root, 'direct-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.filter(e=>e.event==='peer_disposed').map(e=>e.slots), [1,1,1]);
 });
 
 test('mapAcpUsage sets contextUsage from used when ACP cumulative turnUsage exceeds context occupancy', () => {

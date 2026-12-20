@@ -78,7 +78,9 @@ export class Conversation {
   #listed = new Set();
   #nonce = randomUUID();
   #pipe = `\\\\.\\pipe\\dori-${randomUUID()}`;
-  #server = createServer(socket => this.#mcp(socket));
+  #server;
+  #noTools = false;
+  #childClosed;
   #child;
   #waiting;
   #timer;
@@ -99,17 +101,26 @@ export class Conversation {
   get toolsReady() {
     return !this.#closed && [...this.#listed].some(socket=>socket.writable && !socket.destroyed);
   }
-  async open(system, model = 'gemini-4-hydrogen', effort = 'high') {
+  async open(system, model = 'gemini-4-hydrogen', effort = 'high', {noTools = false} = {}) {
     const profile = this.#profile;
     const gemini = agentHome(profile);
-    this.#server.listen(this.#pipe);
-    await once(this.#server, 'listening');
+    this.#noTools = noTools;
+    if (!noTools) {
+      this.#server = createServer(socket => this.#mcp(socket));
+      this.#server.listen(this.#pipe);
+      await once(this.#server, 'listening');
+    }
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
       /^(USERPROFILE|LOCALAPPDATA|APPDATA|HOMEDRIVE|HOMEPATH|PATH|PATHEXT|SystemRoot|TEMP|TMP|COMSPEC|USERNAME|ProgramFiles|ProgramData|WINDIR|OS|PROCESSOR_ARCHITECTURE|LANG)$/i.test(k)));
     env.HOME = env.USERPROFILE = profile;
     const child = this.#child = spawn(this.#agyBin,
       ['acp', '--agent', agent, '--gemini-dir', gemini],
       { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    if (noTools) this.#childClosed = new Promise(resolve => {
+      // On Windows the child emits close before libuv releases its process and
+      // pipe handles. Cross a full close-callback phase before reporting disposal.
+      child.once('close', () => setImmediate(() => setImmediate(resolve)));
+    });
     child.once('error', err => this.close(err));
     child.stdin.on('error', err => this.close(err));
     child.once('exit', code => this.close(new Error(`agy stopped (${code})`)));
@@ -120,7 +131,7 @@ export class Conversation {
       clientInfo: { name: 'dori-senpi', version: '1.0.0' } });
     if (init.protocolVersion !== 1) throw Error('Unsupported ACP version');
     const session = await this.#rpc('session/new', {
-      cwd: process.cwd(), mcpServers: [{ name: 'dori', command: process.execPath,
+      cwd: process.cwd(), mcpServers: noTools ? [] : [{ name: 'dori', command: process.execPath,
         args: [fileURLToPath(new URL('./mcp.mjs', import.meta.url))],
         env: [{ name: 'DORI_PIPE', value: this.#pipe }, { name: 'DORI_NONCE', value: this.#nonce }] }],
       _meta: { antigravity: { systemPrompt: { append: system } } }
@@ -129,7 +140,7 @@ export class Conversation {
     this.trace('agent', { agent, session:this.id });
     // agy can return a valid session even after its MCP preload timed out.
     // Do not submit any owner input until the authenticated tools/list exchange.
-    if (!this.toolsReady) {
+    if (!noTools && !this.toolsReady) {
       const error = new Error('Dori MCP: tool catalog not loaded before session start');
       error.code = 'DORI_MCP_NOT_READY';
       this.close(error);
@@ -186,7 +197,7 @@ export class Conversation {
       const input = call?.rawInput ?? call?.args;
       const tool = name === 'call_mcp_tool' && input?.ServerName === 'dori'
         ? input.ToolName : name?.match(/^mcp_dori_(.+)$/)?.[1];
-      const known = this.catalog.exposed.some(t => t.name === tool);
+      const known = !this.#noTools && this.catalog.exposed.some(t => t.name === tool);
       const same = params.sessionId === this.id && this.#active;
       const option = same && known && params.options.find(o => o.kind === 'allow_once');
       const reason = !same ? 'inactive' : !known ? 'unavailable' : !option ? 'no-allow-once' : undefined;
@@ -262,14 +273,14 @@ export class Conversation {
   #lastUsage = null;
   prompt(prompt) {
     if (this.#active || this.#closed) throw this.#closed || Error('ACP request still active');
-    if (!this.toolsReady) throw Error('Dori MCP: tool connection lost before prompt');
+    if (!this.#noTools && !this.toolsReady) throw Error('Dori MCP: tool connection lost before prompt');
     this.#active = true;
     this.#unavailable = false;
     this.#lastUsage = null;
-    this.trace('prompt', { session: this.id, tools:this.catalog.exposed.map(t=>t.name) });
-    const guide = {type:'text',text:`<system-reminder>PiOMO tools on MCP server dori (required arguments): ${this.catalog.help}. Use only these exact names via call_mcp_tool. Do not guess tool names. For an unavailable operation, report the blocker using existing evidence.</system-reminder>`};
-    prompt = [...prompt,guide];
-    this.#rpc('session/prompt', { sessionId: this.id, prompt }).then(result => {
+    this.trace('prompt', { session: this.id, tools:this.#noTools ? [] : this.catalog.exposed.map(t=>t.name) });
+    const input = this.#noTools ? prompt : [...prompt,
+      {type:'text',text:`<system-reminder>PiOMO tools on MCP server dori (required arguments): ${this.catalog.help}. Use only these exact names via call_mcp_tool. Do not guess tool names. For an unavailable operation, report the blocker using existing evidence.</system-reminder>`}];
+    this.#rpc('session/prompt', { sessionId: this.id, prompt:input }).then(result => {
       this.#active = false;
       if (this.#calls.size || result.stopReason !== 'end_turn') return this.close(Error(`ACP terminated: ${result.stopReason}`));
       const usage = result.usage ?? this.#lastUsage?.usage ?? null;
@@ -293,7 +304,7 @@ export class Conversation {
     return this.#waiting.promise;
   }
   close(err = Error('ACP session closed')) {
-    if (this.#closed) return;
+    if (this.#closed) return this.#childClosed;
     this.#closed = err;
     this.#waiting?.reject(err);
     for (const request of this.#pending.values()) {
@@ -303,8 +314,13 @@ export class Conversation {
     this.#pending.clear();
     this.#calls.clear();
     for (const s of this.#sockets) s.destroy();
-    this.#server.close();
+    this.#server?.close();
     const child = this.#child;
+    if (this.#noTools) {
+      // No persistent session or MCP child to drain. Await stdio closure even on abort.
+      if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill();
+      return this.#childClosed;
+    }
     if (!child || child.exitCode !== null) return;
     if (this.#active && child.stdin.writable) child.stdin.write(encode({ method: 'session/cancel', params: { sessionId: this.id } }));
     child.stdin.end();
