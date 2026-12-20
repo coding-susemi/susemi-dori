@@ -8,7 +8,7 @@ import { PREFACE_NEW, PREFACE_REDIRECT } from "../adapters/body-endpoint/preface
 import { hasSecret, sanitizeForSpeech } from "../adapters/body-mcp/speakable.mjs";
 
 export const BODY_CONTEXT_DEFAULTS = Object.freeze({
-  tail: 8, timeoutMs: 2_000, maxChars: 700, maxTurnChars: 160, maxTurns: 6, maxQueueTitles: 4, maxQueueTitleChars: 80,
+  tail: 120, timeoutMs: 2_000, maxChars: 700, maxTurnChars: 160, maxTurns: 6, maxQueueTitles: 4, maxQueueTitleChars: 80,
 });
 
 const HEADER = "최근 본체 대화·작업 요약 (참고용, 최신 상태가 불확실하면 본체에 위임해 확인한다):";
@@ -97,7 +97,13 @@ export function extractRecentTurns(entries, options = {}) {
   const maxTurnChars = options.maxTurnChars ?? BODY_CONTEXT_DEFAULTS.maxTurnChars;
   const turns = [];
   for (const entry of entries) {
-    if (!isRecord(entry) || entry.type === "custom" || entry.type === "custom_message") continue;
+    if (!isRecord(entry) || entry.type === "custom") continue;
+    if (entry.type === "custom_message") {
+      if (entry.customType !== "session_control_delivery") continue;
+      const voiceText = sanitizeContextSegment(rawMessageText(entry), { maxChars: maxTurnChars });
+      if (voiceText !== "") turns.push({ role: "user", text: voiceText });
+      continue;
+    }
     const message = entry.type === "message" && isRecord(entry.message)
       ? entry.message
       : (entry.type === undefined && typeof entry.role === "string" ? entry : null);
@@ -124,12 +130,25 @@ export function extractActiveWorkQueueTitles(raw, options = {}) {
     if (!isRecord(item)) continue;
     const status = typeof item.status === "string" ? item.status.trim().toLowerCase() : "";
     if (!ACTIVE_STATUSES.has(status)) continue;
-    const candidate = item.title ?? item.label ?? item.summary ?? item.name;
+    const candidate = item.title ?? item.label ?? item.summary ?? item.name ?? item.key;
     const clean = sanitizeContextSegment(typeof candidate === "string" ? candidate : "", { maxChars: maxQueueTitleChars });
     if (clean === "" || seen.has(clean)) continue;
     seen.add(clean);
     titles.push(clean);
     if (titles.length >= maxQueueTitles) break;
+  }
+  if (titles.length < maxQueueTitles && isRecord(raw) && Array.isArray(raw.deferredMemos)) {
+    for (const memo of raw.deferredMemos) {
+      if (!isRecord(memo)) continue;
+      const status = typeof memo.status === "string" ? memo.status.trim().toLowerCase() : "";
+      if (status === "completed" || status === "confirmed_and_launched" || status === "cancelled" || status === "dropped") continue;
+      const candidate = memo.summary ?? memo.title ?? memo.key;
+      const clean = sanitizeContextSegment(typeof candidate === "string" ? candidate : "", { maxChars: maxQueueTitleChars });
+      if (clean === "" || seen.has(clean)) continue;
+      seen.add(clean);
+      titles.push(clean);
+      if (titles.length >= maxQueueTitles) break;
+    }
   }
   return titles;
 }

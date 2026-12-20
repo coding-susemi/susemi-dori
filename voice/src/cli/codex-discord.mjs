@@ -486,6 +486,7 @@ async function createAdapters({
   const agentDir = defaultAgentDir(io.env);
   let session = null;
   let rtcRef = null;
+  let appServerRef = null;
   let promptAtMs = 0;
   let confirmMetadata = null;
 
@@ -569,12 +570,29 @@ async function createAdapters({
       const { createSileroVadScorer } = await import("../adapters/codex-live/silero-vad-runtime.mjs");
       return createSileroVadScorer({ env: io.env });
     },
-    createAppServer: () => new CodexAppServer(),
+    createAppServer: () => {
+      appServerRef = new CodexAppServer();
+      return appServerRef;
+    },
     createRtcClient: () => {
       rtcRef = spawnRtcPeer();
       return rtcRef;
     },
     connectBody,
+    speakNotice: async (notice) => {
+      const text = typeof notice?.text === "string" ? notice.text.trim() : "";
+      if (text === "" || appServerRef === null || !appServerRef.session || !appServerRef.threadId) return;
+      try {
+        await appServerRef.request("thread/realtime/appendText", {
+          threadId: appServerRef.threadId,
+          role: "user",
+          text: `[본체 전달 안내 — 아래 내용을 소유자에게 한국어로 짧고 자연스럽게 소리 내어 말해 주세요. 작업을 새로 위임하지 마세요.] ${text}`,
+        }, { timeoutMs: 5_000, label: "thread/realtime/appendText" });
+        opsLog.line("call: report-speech ok via=appendText");
+      } catch (err) {
+        opsLog.line(`call: report-speech err via=appendText msg=${String(err?.message ?? err).slice(0, 120)}`);
+      }
+    },
     appendSpeakable: (event) => {
       if (rtcRef === null) throw new Error("the Realtime lane is not open");
       return rtcRef.sendEvent(event);

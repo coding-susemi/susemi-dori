@@ -27,6 +27,7 @@ describe("body-context-summary extraction and sanitization", () => {
         { type: "text", text: "하이패스 필터와 순차 드레인 테스트가 모두 통과했어." },
       ], { stopReason: "stop" }),
       { type: "custom_message", customType: "session_control_delivery", id: "s2", details: { delivery_id: "cid-2" } },
+      { type: "custom_message", customType: "session_control_delivery", id: "s3", content: "[음성] 소유자가 마이크로 말한 것을 받아쓴 글이다.\n\n배기음 목업 다음으로 이어서 기억해 줘." },
       message("u2", "user", [{ type: "text", text: withPreface(PREFACE_REDIRECT, "그럼 재연결 맥락 주입도 바로 진행해 줘.") }]),
       message("e1", "assistant", [{ type: "text", text: "실패한 임시 출력" }], { stopReason: "error", errorMessage: "provider error" }),
       message("e2", "assistant", [{ type: "text", text: "중단된 임시 출력" }], { stopReason: "aborted" }),
@@ -37,6 +38,7 @@ describe("body-context-summary extraction and sanitization", () => {
     assert.deepEqual(turns, [
       { role: "user", text: "음성 브리지 잡음 테스트 어디까지 됐어?" },
       { role: "assistant", text: "하이패스 필터와 순차 드레인 테스트가 모두 통과했어." },
+      { role: "user", text: "배기음 목업 다음으로 이어서 기억해 줘." },
       { role: "user", text: "그럼 재연결 맥락 주입도 바로 진행해 줘." },
       { role: "assistant", text: "알겠어, 본체 최근 대화 요약 주입을 준비할게." },
     ]);
@@ -104,18 +106,20 @@ describe("body-context-summary extraction and sanitization", () => {
         { id: "3", status: "done", title: "이미 완료된 이전 작업" },
         { id: "4", status: "failed", title: "실패해서 끝난 작업" },
         { id: "5", status: "active", title: "OBS 필터 빌드 점검 sk-secret12345678" },
+        { id: "6", status: "running", key: "delivery-uxui-exec-20261220" },
       ],
     });
-    assert.equal(titles.length, 3);
+    assert.equal(titles.length, 4);
     assert.ok(titles[0].includes("음성 재연결 맥락 주입") && !/https?:\/\//.test(titles[0]));
     assert.ok(titles[1].includes("오프라인 검증") && !/[A-Za-z]:\\/.test(titles[1]));
     assert.ok(titles[2].includes("OBS 필터 빌드 점검") && !/sk-/.test(titles[2]));
+    assert.equal(titles[3], "delivery-uxui-exec-20261220");
     assert.equal(titles.some((t) => t.includes("이미 완료된") || t.includes("실패해서")), false);
   });
 });
 
 describe("loadBodyContextSummary fail-open and read-only guarantees", () => {
-  it("queries get_entries({ tail: 8 }) read-only, closes the temporary connection, and returns the brief", async () => {
+  it("queries get_entries({ tail: BODY_CONTEXT_DEFAULTS.tail }) read-only, closes the temporary connection, and returns the brief", async () => {
     const commands = [];
     let closed = 0;
     const result = await loadBodyContextSummary({
@@ -141,7 +145,8 @@ describe("loadBodyContextSummary fail-open and read-only guarantees", () => {
     assert.equal(result.status, "ok");
     assert.equal(result.turnCount, 2);
     assert.equal(closed, 1);
-    assert.deepEqual(commands, [{ type: "get_entries", fields: { tail: 8 } }]);
+    assert.deepEqual(commands, [{ type: "get_entries", fields: { tail: BODY_CONTEXT_DEFAULTS.tail } }]);
+    assert.ok(BODY_CONTEXT_DEFAULTS.tail >= 48);
     assert.ok(result.summary.includes("도리야 현재 작업 알려줘"));
   });
 
