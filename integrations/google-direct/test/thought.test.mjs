@@ -42,6 +42,50 @@ if (packageBase) {
 const { default: register, toolSearchCatalogTools } = await import('../direct/provider.js');
 const { sessionUpdateToEvent } = await import('../direct/session.mjs');
 
+test('split Discord wakes wait for END and deliver the verified request once, not the raw fragments', async t => {
+  const { Inbox } = await import('../direct/inbox.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'dori-split-wake-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const id = '900000000000000001';
+  const bootBrief = join(root, 'boot.md');
+  writeFileSync(bootBrief, 'test');
+  writeFileSync(join(root, 'inbound-lastid.txt'), id);
+  const prompts = [], reactions = [];
+  class Conversation {
+    async open() {}
+    prompt(parts) { prompts.push(parts); }
+    async next() { return {type:'done'}; }
+    close() {}
+  }
+  const transport = async args => {
+    if (args[0] === 'reaction') {
+      reactions.push(args[3]);
+      return {success:true, messageId:args[3]};
+    }
+    assert.equal(args[1], 'list');
+    return {messages:[{id, channel_id:'321', author:'owner', content:'새 요청'}]};
+  };
+  let stream;
+  await register({on(){},registerTool(){},registerProvider(_,s){stream=s.streamSimple;}},
+    {profile:root, stateDir:root, bootBrief, monitorDescription:'watch', ownerName:'owner'},
+    {transport, runtime:{Conversation, Inbox}});
+  const wake = async line => {
+    const content = `<system-reminder>Monitor event(watch): ${line}</system-reminder>`;
+    const events = stream({id:'test',api:'dori-agy'}, {messages:[{role:'user',content}]});
+    for await (const _ of events) {}
+    const result = await events.result();
+    assert.equal(result.stopReason, 'stop', result.errorMessage);
+  };
+  await wake(`INBOUND_MSG m=${id} ch=321 th=none n=2\nINBOUND_MSG_TEXT ${id} 1/2 "새 "`);
+  await wake(`INBOUND_MSG_TEXT ${id} 2/2 "요청"`);
+  assert.deepEqual([prompts,reactions],[[],[]]);
+  await wake(`INBOUND_MSG_END ${id}`);
+  assert.deepEqual(reactions,[id]);
+  assert.equal(prompts.length,1);
+  assert.match(prompts[0][0].text,/새 요청/);
+  assert.doesNotMatch(prompts[0][0].text,/INBOUND_MSG/);
+});
+
 test('sessionUpdateToEvent maps both agent_thought_chunk and agent_message_chunk', () => {
   assert.deepEqual(
     sessionUpdateToEvent({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'think ' } }),

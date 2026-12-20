@@ -259,7 +259,7 @@ export default async function register(pi, config, {transport=createDiscordTrans
       const replies = () => tools.filter(t=>t.name==='dori_reply' && inbox.open.length);
       const inputs = isPeerSide ? peerInput(messages) : messages.slice(messages.findLastIndex(m=>m.role==='assistant') + 1)
         .filter(m=>m.role==='user').flatMap(parts);
-      const notices = isMain && monitorHeader ? inputs.filter(b=>b.text?.startsWith('<system-reminder>') && b.text?.includes(monitorHeader) && b.text?.includes('INBOUND_MSG m=')) : [];
+      const notices = isMain && monitorHeader ? inputs.filter(b=>b.text?.startsWith('<system-reminder>') && b.text.includes(monitorHeader) && /INBOUND_MSG(?: m=|_TEXT |_END )/.test(b.text)) : [];
       if (isMain && !arrivals.length && notices.length)
         arrivals.push(...await inbox.receiveConverted(notices.map(n=>n.text).join('\n'),ownerName,transport,options.signal));
       const received = isMain ? arrivals.splice(0) : [];
@@ -472,6 +472,12 @@ export default async function register(pi, config, {transport=createDiscordTrans
         slot.recovering = false;
         slot.pendingImages.length = 0;
         const fresh = isMain ? inputs.filter(b=> !notices.includes(b)) : inputs;
+        if (notices.length && !owner.length && !fresh.length && inbox.awaitingConvertedEnd) {
+          trace('discord_fragment_buffered', {count:notices.length});
+          output.stopReason = 'stop';
+          stream.push({type:'done', reason:'stop', message:output});
+          return;
+        }
         if (isMain && notices.length && !owner.length && !fresh.length) throw Error('No fresh verified Discord message; not replaying.');
         fresh.push(...owner);
         if (!fresh.length) throw Error('Missing current user input; refusing to replay older messages.');

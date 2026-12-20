@@ -9,7 +9,9 @@ export class Inbox {
   #botName;
   #active = [];
   #deferred = [];
-  #partial = '';
+  // Converted text must never complete a trusted monitor record (or vice versa).
+  #partial = { monitor: '', converted: '' };
+  get awaitingConvertedEnd() { return Boolean(this.#partial.converted); }
   #seen = new Map();
   #lastKey;
   #streak = 0;
@@ -78,13 +80,15 @@ export class Inbox {
     }
     return out;
   }
-  *#parse(content, bufferPartial = false) {
+  *#parse(content, source) {
     const sections = this.#sections(content);
     if (!sections.length) return;
     const recordPattern = /(?:^|\n)INBOUND_MSG m=(\d{17,20}) ch=(\d+) th=(none|\d+) [^\n]*\bn=(\d+)\r?\n([\s\S]*?)INBOUND_MSG_END \1\b/g;
     for (const rawSection of sections) {
-      const section = bufferPartial && this.#partial ? `${this.#partial}\n${rawSection}` : rawSection;
-      if (bufferPartial) this.#partial = '';
+      const previous = this.#partial[source];
+      this.#partial[source] = '';
+      const section = previous && !rawSection.startsWith('INBOUND_MSG m=')
+        ? `${previous}\n${rawSection}` : rawSection;
       let consumed = 0;
       for (const match of section.matchAll(recordPattern)) {
         const [,id,channel,thread,total,body] = match;
@@ -98,11 +102,10 @@ export class Inbox {
         consumed = match.index + match[0].length;
         yield {id,channel,thread,text:chunks.join('')};
       }
-      if (bufferPartial) {
-        const tail = section.slice(consumed);
-        const partialMatch = /(?:^|\n)(INBOUND_MSG m=\d{17,20}[\s\S]*)$/.exec(tail);
-        if (partialMatch && partialMatch[1].length <= 65536) this.#partial = partialMatch[1];
-      }
+      const tail = section.slice(consumed);
+      const partialMatch = /(?:^|\n)(INBOUND_MSG m=\d{17,20}[\s\S]*)$/.exec(tail);
+      if (partialMatch && partialMatch[1].length <= 65536 &&
+          !/(?:^|\n)INBOUND_MSG_END /.test(partialMatch[1])) this.#partial[source] = partialMatch[1];
     }
   }
   #accept(records) {
@@ -133,12 +136,12 @@ export class Inbox {
       message.content.includes('[Shortened; full text in session message details.fullWakeText.]')
       ? `<system-reminder>${message.details.fullWakeText}</system-reminder>`
       : message.content;
-    return this.#accept(this.#parse(content, true));
+    return this.#accept(this.#parse(content, 'monitor'));
   }
   async receiveConverted(content, owner, transport, signal) {
     // Senpi's provider can see a plain user block before the custom entry
     // is journaled. Text alone never authorizes a reply.
-    const records = [...this.#parse(content)];
+    const records = [...this.#parse(content, 'converted')];
     if (!records.length) return [];
     const cursor = readFileSync(join(this.#dir,'inbound-lastid.txt'),'utf8').trim();
     if (!records.some(data=>data.id===cursor)) return [];
