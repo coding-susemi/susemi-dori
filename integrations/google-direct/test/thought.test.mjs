@@ -42,6 +42,40 @@ if (packageBase) {
 const { default: register, toolSearchCatalogTools } = await import('../direct/provider.js');
 const { sessionUpdateToEvent } = await import('../direct/session.mjs');
 
+test('Dori replies remain available for genuine live monitor events after a provider switch', async t => {
+  const { Inbox } = await import('../direct/inbox.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'dori-switch-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const hooks = new Map(), tools = new Map();
+  const id = '900000000000000002', text = '새 메시지';
+  const source = {id, channel_id:'321', author:'owner', content:text};
+  const sends = [];
+  const transport = async args => {
+    if (args[0] === 'reaction') return {success:true, messageId:args[3]};
+    if (args[1] === 'list') return {messages:[source]};
+    sends.push(args);
+    return {id:'900000000000000003',channel_id:'321',author:'bot',content:args[3]};
+  };
+  await register({
+    on(name, handler) { hooks.set(name, handler); },
+    registerTool(tool) { tools.set(tool.name, tool); },
+    registerProvider() {},
+  }, {profile:root, stateDir:root, bootBrief:join(root,'boot.md'), monitorDescription:'watch',
+    ownerName:'owner', botName:'bot'}, {transport, runtime:{Inbox}});
+  const notice = {role:'custom',customType:'senpi-monitor:notification',details:{monitors:[{description:'watch'}]},
+    content:`<system-reminder>Monitor event(watch): INBOUND_MSG m=${id} ch=321 th=none n=1\nINBOUND_MSG_TEXT ${id} 1/1 "${text}"\nINBOUND_MSG_END ${id}</system-reminder>`};
+  const context = (message, source) => hooks.get('context')({messages:[message],source}, {model:{provider:'other'}});
+  const reply = () => tools.get('dori_reply').execute('call',{id,text:'확인'});
+  await context(notice,'projection');
+  await context({...notice, role:'user'});
+  await assert.rejects(reply(), /No open Discord request/);
+  await context(notice);
+  await reply();
+  await context(notice);
+  await assert.rejects(reply(), /No open Discord request/);
+  assert.deepEqual(sends,[['message','send','321','확인']]);
+});
+
 test('split Discord wakes wait for END and deliver the verified request once, not the raw fragments', async t => {
   const { Inbox } = await import('../direct/inbox.mjs');
   const root = mkdtempSync(join(tmpdir(), 'dori-split-wake-'));

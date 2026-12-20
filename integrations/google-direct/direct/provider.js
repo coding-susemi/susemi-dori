@@ -178,9 +178,13 @@ export default async function register(pi, config, {transport=createDiscordTrans
   });
   trace('provider_loaded', {revision,inboxRevision,replyTool:!!bootBrief,reportTool:Boolean(bootBrief && homeChannel)});
   if (bootBrief) pi.on('context', (event, ctx) => {
-    if (event.source === 'projection' || ctx.model?.provider !== provider) return;
+    if (event.source === 'projection' || !ctx.model?.provider) return;
     const current = event.messages.slice(event.messages.findLastIndex(m=>m.role==='assistant')+1);
-    for (const message of current) arrivals.push(...inbox.receive(message));
+    // The host owns the verified inbox. Only the Google stream consumes ACP arrivals.
+    for (const message of current) {
+      const accepted = inbox.receive(message);
+      if (ctx.model.provider === provider) arrivals.push(...accepted);
+    }
   });
   const disposeSlot = (slot) => {
     clearTimeout(slot.idle);
