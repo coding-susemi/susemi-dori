@@ -35,6 +35,46 @@ function schema(value) {
   return copy;
 }
 
+// Parse catalog tools surfaced by Senpi's own tool_search results so deferred
+// MCP/extension tools can be permitted and activated on their first call.
+export function toolSearchCatalogTools(messages) {
+  const discovered = new Map();
+  for (const message of messages ?? []) {
+    if (message?.role !== 'toolResult' || message.toolName !== 'tool_search' || message.isError === true) continue;
+    const allowed = Array.isArray(message.details?.matched)
+      ? new Set(message.details.matched.filter(name => typeof name === 'string' && name))
+      : null;
+    const text = Array.isArray(message.content)
+      ? message.content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
+      : '';
+    const catalogSection = text.split(/\r?\n(?:Eval-only tools matching|The query also names a tool)/)[0] ?? '';
+    const lines = catalogSection.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const match = /^- ([A-Za-z0-9_.:-]+) - (.*)$/.exec(lines[i]);
+      if (!match) continue;
+      const [, name, description] = match;
+      if (allowed && !allowed.has(name)) continue;
+      let inputSchema = { type: 'object', properties: {} };
+      const paramMatch = /^\s+parameters:\s*(\{.*\})\s*$/.exec(lines[i + 1] ?? '');
+      if (paramMatch) {
+        try {
+          const json = JSON.parse(paramMatch[1]);
+          if (json && typeof json === 'object' && !Array.isArray(json)) inputSchema = schema(json);
+        } catch {}
+      }
+      discovered.set(name, { name, description, inputSchema });
+    }
+    if (allowed) {
+      for (const name of allowed) {
+        if (!discovered.has(name)) {
+          discovered.set(name, { name, description: '', inputSchema: { type: 'object', properties: {} } });
+        }
+      }
+    }
+  }
+  return [...discovered.values()];
+}
+
 // A new ACP session has no history. Keep the visible snapshot as data, never
 // replay tool calls or use an embedded system message as the side instructions.
 function peerInput(messages) {
@@ -198,9 +238,14 @@ export default async function register(pi, config, {transport=createDiscordTrans
       stream.push({type:'start', partial:output});
       options.signal?.throwIfAborted();
       options.signal?.addEventListener('abort', abort, {once:true});
-      const tools = isPeerSide ? [] : getCurrentTools(messages).map(t => ({
+      const activeTools = isPeerSide ? [] : getCurrentTools(messages).map(t => ({
         name:t.name, description:t.description, inputSchema:schema(t.parameters)
       }));
+      const activeNames = new Set(activeTools.map(t => t.name));
+      const tools = isPeerSide ? [] : [
+        ...activeTools,
+        ...toolSearchCatalogTools(messages).filter(t => !activeNames.has(t.name))
+      ];
       const replies = () => tools.filter(t=>t.name==='dori_reply' && inbox.open.length);
       const inputs = isPeerSide ? peerInput(messages) : messages.slice(messages.findLastIndex(m=>m.role==='assistant') + 1)
         .filter(m=>m.role==='user').flatMap(parts);
@@ -235,7 +280,7 @@ export default async function register(pi, config, {transport=createDiscordTrans
       } else {
         slot.recovering = false;
         const fresh = isMain ? inputs.filter(b=> !notices.includes(b)) : inputs;
-        if (isMain && notices.length && !owner.length) throw Error('No fresh verified Discord message; not replaying.');
+        if (isMain && notices.length && !owner.length && !fresh.length) throw Error('No fresh verified Discord message; not replaying.');
         fresh.push(...owner);
         if (!fresh.length) throw Error('Missing current user input; refusing to replay older messages.');
         // ACP accepts the system prompt only at session/new, not when selecting a model.

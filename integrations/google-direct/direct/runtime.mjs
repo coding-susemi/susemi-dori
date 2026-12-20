@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 
 const tuningByModel = new Map([
   ['gemini-4-hydrogen', 'Hydrogen: Once the key questions are settled, stop deliberating. Take the next concrete action or give the evidence-backed answer now.'],
-  ['gemini-4-neon', 'Neon: Read the target files and relevant tests before editing. Inspect the diff and run the affected checks before claiming success. State what remains unverified.']
+  ['gemini-4-neon', 'Neon: Read the target files and relevant tests before editing. Inspect the diff and run the affected checks before claiming success. State what remains unverified.'],
+  ['gemini-helium', 'Helium: Once the key questions are settled, make targeted edits without re-reading unchanged files. Run the affected checks before claiming success and state what remains unverified.']
 ]);
 
 export function geminiPreset(model, {selectedTools, customPrompt}) {
