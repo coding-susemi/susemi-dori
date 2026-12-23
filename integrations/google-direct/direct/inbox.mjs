@@ -80,32 +80,141 @@ export class Inbox {
     }
     return out;
   }
+  #readSpool(id, channel, thread) {
+    if (typeof id !== 'string' || !/^\d{17,20}$/.test(id)) return undefined;
+    const file = join(this.#dir, 'inbound-spool', `${id}.json`);
+    if (!existsSync(file)) return undefined;
+    try {
+      const raw = JSON.parse(readFileSync(file, 'utf8'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+      if (raw.id !== id || raw.channel !== channel || raw.thread !== thread) return undefined;
+      if (typeof raw.text !== 'string') return undefined;
+      return { id, channel, thread, text: raw.text };
+    } catch (err) {
+      if (!(err instanceof Error)) throw err;
+      return undefined;
+    }
+  }
+  #parseInlineChunks(id, total, body) {
+    if (total <= 0) return undefined;
+    const trimmed = body.trimEnd();
+    if (!trimmed) return undefined;
+    const lines = trimmed.split(/\r?\n/);
+    if (lines.length !== total) return undefined;
+    const chunks = lines.map((line, i) => {
+      const prefix = `INBOUND_MSG_TEXT ${id} ${i + 1}/${total} `;
+      if (!line.startsWith(prefix)) throw Error('Incomplete Discord record');
+      return JSON.parse(line.slice(prefix.length));
+    });
+    return chunks.join('');
+  }
+  #countLeadingChunks(id, total, body) {
+    if (total <= 0 || !body) return 0;
+    const lines = body.trimEnd().split(/\r?\n/);
+    let count = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const prefix = `INBOUND_MSG_TEXT ${id} ${i + 1}/${total} `;
+      if (!lines[i].startsWith(prefix)) break;
+      try {
+        JSON.parse(lines[i].slice(prefix.length));
+        count += 1;
+      } catch (err) {
+        if (!(err instanceof Error)) throw err;
+        break;
+      }
+    }
+    return count;
+  }
+  #recordDroppedFragment(fields) {
+    try {
+      appendFileSync(
+        join(this.#dir, 'direct-events.jsonl'),
+        JSON.stringify({ time: new Date().toISOString(), host: process.pid, event: 'discord_fragment_dropped', ...fields }) + '\n',
+        { mode: 0o600, flush: true },
+      );
+    } catch (err) {
+      if (!(err instanceof Error)) throw err;
+    }
+  }
   *#parse(content, source) {
     const sections = this.#sections(content);
     if (!sections.length) return;
-    const recordPattern = /(?:^|\n)INBOUND_MSG m=(\d{17,20}) ch=(\d+) th=(none|\d+) [^\n]*\bn=(\d+)\r?\n([\s\S]*?)INBOUND_MSG_END \1\b/g;
+    const headerPattern = /(?:^|\r?\n)(INBOUND_MSG m=(\d{17,20}) ch=(\d+) th=(none|\d+)([^\n]*))/g;
     for (const rawSection of sections) {
       const previous = this.#partial[source];
       this.#partial[source] = '';
-      const section = previous && !rawSection.startsWith('INBOUND_MSG m=')
-        ? `${previous}\n${rawSection}` : rawSection;
-      let consumed = 0;
-      for (const match of section.matchAll(recordPattern)) {
-        const [,id,channel,thread,total,body] = match;
-        const lines = body.trimEnd().split(/\r?\n/);
-        if (lines.length !== Number(total)) continue;
-        const chunks = lines.map((line,i) => {
-          const prefix = `INBOUND_MSG_TEXT ${id} ${i+1}/${total} `;
-          if (!line.startsWith(prefix)) throw Error('Incomplete Discord record');
-          return JSON.parse(line.slice(prefix.length));
+      const section = previous ? `${previous}\n${rawSection}` : rawSection;
+      const headers = [...section.matchAll(headerPattern)];
+      if (!headers.length) continue;
+      for (let idx = 0; idx < headers.length; idx++) {
+        const header = headers[idx];
+        const blockStart = header.index + header[0].length - header[1].length;
+        const blockEnd = idx + 1 < headers.length ? headers[idx + 1].index : section.length;
+        const block = section.slice(blockStart, blockEnd);
+        const isLast = idx === headers.length - 1;
+        const [, , id, channel, thread, attrs] = header;
+        const totalMatch = /\bn=(\d+)\b/.exec(attrs);
+        if (!totalMatch) continue;
+        const total = Number(totalMatch[1]);
+        const hasSpool = /\bsp=1\b/.test(attrs);
+        const firstNewline = block.indexOf('\n');
+        const headerEnd = firstNewline >= 0 ? firstNewline + 1 : block.length;
+        const endMatch = new RegExp(`(?:^|\\r?\\n)INBOUND_MSG_END ${id}\\b`).exec(block);
+
+        if (endMatch) {
+          const body = endMatch.index > headerEnd ? block.slice(headerEnd, endMatch.index) : '';
+          if (hasSpool) {
+            const spooled = this.#readSpool(id, channel, thread);
+            if (spooled) {
+              yield spooled;
+              continue;
+            }
+          }
+          const inlineText = this.#parseInlineChunks(id, total, body);
+          if (inlineText !== undefined) {
+            yield { id, channel, thread, text: inlineText };
+            continue;
+          }
+          const fallbackSpool = hasSpool ? undefined : this.#readSpool(id, channel, thread);
+          if (fallbackSpool) {
+            yield fallbackSpool;
+            continue;
+          }
+          this.#recordDroppedFragment({
+            source, id, channel, thread,
+            expectedChunks: total,
+            receivedChunks: this.#countLeadingChunks(id, total, body),
+            reason: hasSpool ? 'spool_unavailable' : 'incomplete_chunks',
+          });
+          continue;
+        }
+
+        const body = firstNewline >= 0 ? block.slice(headerEnd) : '';
+        if (hasSpool) {
+          const spooled = this.#readSpool(id, channel, thread);
+          if (spooled) {
+            yield spooled;
+            continue;
+          }
+        }
+        if (isLast) {
+          if (block.length <= 65536 && !/(?:^|\n)INBOUND_MSG_END /.test(block)) {
+            this.#partial[source] = block;
+          }
+          continue;
+        }
+        const spooled = hasSpool ? undefined : this.#readSpool(id, channel, thread);
+        if (spooled) {
+          yield spooled;
+          continue;
+        }
+        this.#recordDroppedFragment({
+          source, id, channel, thread,
+          expectedChunks: total,
+          receivedChunks: this.#countLeadingChunks(id, total, body),
+          reason: 'superseded_without_spool',
         });
-        consumed = match.index + match[0].length;
-        yield {id,channel,thread,text:chunks.join('')};
       }
-      const tail = section.slice(consumed);
-      const partialMatch = /(?:^|\n)(INBOUND_MSG m=\d{17,20}[\s\S]*)$/.exec(tail);
-      if (partialMatch && partialMatch[1].length <= 65536 &&
-          !/(?:^|\n)INBOUND_MSG_END /.test(partialMatch[1])) this.#partial[source] = partialMatch[1];
     }
   }
   #accept(records) {

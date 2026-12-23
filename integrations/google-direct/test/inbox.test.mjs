@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -306,3 +306,268 @@ test('report rejects invalid channel, disallowed mentions, and missing homeChann
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function buildLongKoreanText(targetChars) {
+  const header = '장문 테스트 "큰따옴표" \'작은따옴표\' 역슬래시 alpha\\beta\\gamma\n줄바꿈 포함 🚀✅🔥\n';
+  const unit = '한글장문무손실검증테스트문장입니다.\n';
+  const chars = Array.from(header);
+  while (chars.length < targetChars) chars.push(...Array.from(unit));
+  return chars.slice(0, targetChars).join('');
+}
+
+function writeSpoolFile(dir, record) {
+  const spoolDir = join(dir, 'inbound-spool');
+  mkdirSync(spoolDir, { recursive: true });
+  writeFileSync(join(spoolDir, `${record.id}.json`), JSON.stringify(record), 'utf8');
+}
+
+function monitorNotice(body) {
+  return {
+    role: 'custom',
+    customType: 'senpi-monitor:notification',
+    details: { monitors: [{ description: desc }] },
+    content: `<system-reminder>Monitor event(${desc}): ${body}</system-reminder>`,
+  };
+}
+
+test('spool-backed long Korean messages (1400, 2000, 4000 chars) restore losslessly for sp=1 n=0 and truncated missing END', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dori-inbox-test-spool-long-'));
+  try {
+    const channel = '1000000000000000101';
+    const thread = '1000000000000000202';
+    const inbox = new Inbox(dir, { monitorDescription: desc, botName });
+
+    const cases = [
+      { id: '1585359433418936401', chars: 1400, withEnd: true, targetThread: 'none' },
+      { id: '1585359433418936402', chars: 2000, withEnd: false, targetThread: thread },
+      { id: '1585359433418936403', chars: 4000, withEnd: true, targetThread: 'none', converted: true },
+    ];
+
+    for (const c of cases) {
+      const fullText = buildLongKoreanText(c.chars);
+      assert.equal(Array.from(fullText).length, c.chars);
+      writeSpoolFile(dir, {
+        id: c.id,
+        channel,
+        thread: c.targetThread,
+        reply_to: 'none',
+        files: 0,
+        text: fullText,
+        catchup: false,
+        emittedAt: Date.now(),
+      });
+
+      const wire = c.withEnd
+        ? `INBOUND_MSG m=${c.id} ch=${channel} th=${c.targetThread} rp=none f=0 cp=0 sp=1 n=0\nINBOUND_MSG_END ${c.id}`
+        : `INBOUND_MSG m=${c.id} ch=${channel} th=${c.targetThread} rp=none f=0 cp=0 sp=1 n=0`;
+
+      let accepted;
+      if (c.converted) {
+        writeFileSync(join(dir, 'inbound-lastid.txt'), c.id);
+        const target = c.targetThread === 'none' ? channel : c.targetThread;
+        const transport = async () => ({
+          messages: [{ id: c.id, channel_id: target, author: 'owner', content: fullText }],
+        });
+        accepted = await inbox.receiveConverted(monitorNotice(wire).content, 'owner', transport);
+      } else {
+        accepted = inbox.receive(monitorNotice(wire));
+      }
+
+      assert.equal(accepted.length, 1);
+      assert.equal(accepted[0].id, c.id);
+      assert.equal(accepted[0].channel, channel);
+      assert.equal(accepted[0].thread, c.targetThread);
+      assert.equal(accepted[0].text, fullText);
+
+      const persisted = JSON.parse(readFileSync(join(dir, `direct-request-${c.id}.jsonl`), 'utf8').trim());
+      assert.equal(persisted.text, fullText);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('03:12->03:13 regression: truncated long message buffered in partial recovers chronologically from spool on follow-up message', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dori-inbox-test-0312-'));
+  try {
+    const channel = '1000000000000000105';
+    const longText = buildLongKoreanText(1400);
+    const shortText = '디코 안보나!';
+
+    // Verify on both trusted monitor receive() and converted receiveConverted() paths.
+    for (const mode of ['monitor', 'converted']) {
+      const subDir = join(dir, mode);
+      mkdirSync(subDir, { recursive: true });
+      const inbox = new Inbox(subDir, { monitorDescription: desc, botName });
+      const oldId = mode === 'monitor' ? '1585359433418936392' : '1585359433418936592';
+      const newId = mode === 'monitor' ? '1585359660821647413' : '1585359660821647613';
+
+      writeSpoolFile(subDir, {
+        id: oldId,
+        channel,
+        thread: 'none',
+        reply_to: 'none',
+        files: 0,
+        text: longText,
+        catchup: false,
+        emittedAt: Date.now(),
+      });
+
+      const truncatedLong =
+        `INBOUND_MSG m=${oldId} ch=${channel} th=none rp=none f=0 cp=0 n=47\n` +
+        `INBOUND_MSG_TEXT ${oldId} 1/47 ${JSON.stringify(longText.slice(0, 30))}\n` +
+        `INBOUND_MSG_TEXT ${oldId} 2/47 ${JSON.stringify(longText.slice(30, 60))}`;
+      const followUp =
+        `INBOUND_MSG m=${newId} ch=${channel} th=none rp=none f=0 cp=0 n=1\n` +
+        `INBOUND_MSG_TEXT ${newId} 1/1 ${JSON.stringify(shortText)}\n` +
+        `INBOUND_MSG_END ${newId}`;
+
+      if (mode === 'monitor') {
+        assert.deepEqual(inbox.receive(monitorNotice(truncatedLong)), []);
+        const recovered = inbox.receive(monitorNotice(followUp));
+        assert.deepEqual(recovered.map((r) => r.id), [oldId, newId]);
+        assert.equal(recovered[0].text, longText);
+        assert.equal(recovered[1].text, shortText);
+        assert.deepEqual(inbox.groups, [[oldId, newId]]);
+      } else {
+        writeFileSync(join(subDir, 'inbound-lastid.txt'), oldId);
+        const transport = async () => ({
+          messages: [
+            { id: oldId, channel_id: channel, author: 'owner', content: longText },
+            { id: newId, channel_id: channel, author: 'owner', content: shortText },
+          ],
+        });
+        assert.deepEqual(await inbox.receiveConverted(monitorNotice(truncatedLong).content, 'owner', transport), []);
+        assert.equal(inbox.awaitingConvertedEnd, true);
+
+        writeFileSync(join(subDir, 'inbound-lastid.txt'), newId);
+        const recovered = await inbox.receiveConverted(monitorNotice(followUp).content, 'owner', transport);
+        assert.equal(inbox.awaitingConvertedEnd, false);
+        assert.deepEqual(recovered.map((r) => r.id), [oldId, newId]);
+        assert.equal(recovered[0].text, longText);
+        assert.equal(recovered[1].text, shortText);
+        assert.deepEqual(inbox.groups, [[oldId, newId]]);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('unspooled superseded partial logs discord_fragment_dropped while delivering next message, and legacy split wakes still reassemble', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dori-inbox-test-legacy-drop-'));
+  try {
+    const channel = '1000000000000000108';
+    const inbox = new Inbox(dir, { monitorDescription: desc, botName });
+    const droppedId = '1585359433418936701';
+    const nextId = '1585359433418936702';
+    const splitId = '1585359433418936703';
+
+    assert.deepEqual(
+      inbox.receive(monitorNotice(
+        `INBOUND_MSG m=${droppedId} ch=${channel} th=none n=5\n` +
+        `INBOUND_MSG_TEXT ${droppedId} 1/5 "part1 "\n` +
+        `INBOUND_MSG_TEXT ${droppedId} 2/5 "part2"`,
+      )),
+      [],
+    );
+    const nextAccepted = inbox.receive(monitorNotice(
+      `INBOUND_MSG m=${nextId} ch=${channel} th=none n=1\n` +
+      `INBOUND_MSG_TEXT ${nextId} 1/1 "후속 단문"\n` +
+      `INBOUND_MSG_END ${nextId}`,
+    ));
+    assert.deepEqual(nextAccepted.map((r) => r.id), [nextId]);
+    assert.equal(nextAccepted[0].text, '후속 단문');
+
+    const events = readFileSync(join(dir, 'direct-events.jsonl'), 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line));
+    const dropEvent = events.find((e) => e.event === 'discord_fragment_dropped' && e.id === droppedId);
+    assert.ok(dropEvent);
+    assert.equal(dropEvent.reason, 'superseded_without_spool');
+    assert.equal(dropEvent.expectedChunks, 5);
+    assert.equal(dropEvent.receivedChunks, 2);
+
+    // Legacy 2-wake split without spool still reassembles cleanly.
+    assert.deepEqual(
+      inbox.receive(monitorNotice(
+        `INBOUND_MSG m=${splitId} ch=${channel} th=none n=2\n` +
+        `INBOUND_MSG_TEXT ${splitId} 1/2 "legacy-first "`,
+      )),
+      [],
+    );
+    const splitAccepted = inbox.receive(monitorNotice(
+      `INBOUND_MSG_TEXT ${splitId} 2/2 "legacy-second"\n` +
+      `INBOUND_MSG_END ${splitId}`,
+    ));
+    assert.deepEqual(splitAccepted.map((r) => r.id), [splitId]);
+    assert.equal(splitAccepted[0].text, 'legacy-first legacy-second');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('spool validation rejects corrupt or mismatched payloads, falls back to inline chunks for short sp=1, and enforces converted owner check', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dori-inbox-test-spool-sec-'));
+  try {
+    const channel = '1000000000000000109';
+    const inbox = new Inbox(dir, { monitorDescription: desc, botName });
+    const spoolDir = join(dir, 'inbound-spool');
+    mkdirSync(spoolDir, { recursive: true });
+
+    // 1. Corrupt JSON spool for sp=1 n=0 must be rejected.
+    const badJsonId = '1585359433418936801';
+    writeFileSync(join(spoolDir, `${badJsonId}.json`), '{broken-json', 'utf8');
+    assert.deepEqual(
+      inbox.receive(monitorNotice(`INBOUND_MSG m=${badJsonId} ch=${channel} th=none sp=1 n=0\nINBOUND_MSG_END ${badJsonId}`)),
+      [],
+    );
+
+    // 2. Mismatched channel/thread/id or non-string text must be rejected.
+    const badCases = [
+      { id: '1585359433418936802', payload: { id: '1585359433418936802', channel: '9999999999999999999', thread: 'none', text: 'tampered' } },
+      { id: '1585359433418936803', payload: { id: '1585359433418936803', channel, thread: '1000000000000000999', text: 'tampered' } },
+      { id: '1585359433418936804', payload: { id: '1585359433418936899', channel, thread: 'none', text: 'tampered' } },
+      { id: '1585359433418936805', payload: { id: '1585359433418936805', channel, thread: 'none', text: 12345 } },
+    ];
+    for (const bad of badCases) {
+      writeFileSync(join(spoolDir, `${bad.id}.json`), JSON.stringify(bad.payload), 'utf8');
+      assert.deepEqual(
+        inbox.receive(monitorNotice(`INBOUND_MSG m=${bad.id} ch=${channel} th=none sp=1 n=0\nINBOUND_MSG_END ${bad.id}`)),
+        [],
+      );
+    }
+
+    // 3. Short message with sp=1 n=2 falls back cleanly to inline chunks when spool is missing.
+    const shortId = '1585359433418936806';
+    const shortRes = inbox.receive(monitorNotice(
+      `INBOUND_MSG m=${shortId} ch=${channel} th=none sp=1 n=2\n` +
+      `INBOUND_MSG_TEXT ${shortId} 1/2 "인라인 "\n` +
+      `INBOUND_MSG_TEXT ${shortId} 2/2 "폴백"\n` +
+      `INBOUND_MSG_END ${shortId}`,
+    ));
+    assert.deepEqual(shortRes.map((r) => r.id), [shortId]);
+    assert.equal(shortRes[0].text, '인라인 폴백');
+
+    // 4. Converted sp=1 record still enforces Discord owner verification.
+    const spoofId = '1585359433418936807';
+    writeSpoolFile(dir, { id: spoofId, channel, thread: 'none', text: 'spoofed text' });
+    writeFileSync(join(dir, 'inbound-lastid.txt'), spoofId);
+    const wrongOwner = async () => ({
+      messages: [{ id: spoofId, channel_id: channel, author: 'intruder', content: 'spoofed text' }],
+    });
+    await assert.rejects(
+      () => inbox.receiveConverted(
+        monitorNotice(`INBOUND_MSG m=${spoofId} ch=${channel} th=none sp=1 n=0\nINBOUND_MSG_END ${spoofId}`).content,
+        'owner',
+        wrongOwner,
+      ),
+      /Discord source mismatch/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
