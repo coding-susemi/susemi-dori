@@ -103,4 +103,19 @@ describe("codex-live-prompts", () => {
     assert.equal(loadVoiceContext(parseCodexDiscordArgs(["--no-context"]).options), null);
     assert.throws(() => loadVoiceContext(parseCodexDiscordArgs(["--context-file", "./missing-context.md"]).options), /CLI_INVALID_VALUE|not found/);
   });
+
+  it("encodes Layer A light-chat local handling, 4 body-routing categories, and concise distilled forwarding on realtime prompt only", () => {
+    const prompt = buildRealtimePrompt();
+    const backing = buildBackingThreadInstructions();
+    assert.match(prompt, /WITHOUT calling the body tool\. Do not publish a delegation\./);
+    assert.match(prompt, /오케이.*굿.*응.*고마워.*알겠어.*잠깐만.*오키/);
+    assert.match(prompt, /Live workspace, lane, file, Git, Discord, YouTube, PC, or API state or actions/);
+    assert.match(prompt, /Launching, steering, checking, or closing work lanes, tasks, or reports/);
+    assert.match(prompt, /Complex technical analysis, architecture\/code judgment, or memory lookup/);
+    assert.match(prompt, /본체한테 물어봐.*본체에 전달해.*디코에 올려/);
+    assert.match(prompt, /concise, self-contained distilled request/);
+    assert.match(prompt, /preserving exact entity names, IDs, numbers, and commands/);
+    assert.equal(backing.includes("WITHOUT calling the body tool"), false);
+    assert.equal(backing.includes("concise, self-contained distilled request"), false);
+  });
 });

@@ -22,6 +22,7 @@ import { sanitizeForSpeech } from "../src/adapters/body-mcp/speakable.mjs";
 import { singleSendClient, WriteOutcomeUnknown } from "../src/adapters/body-mcp/single-send.mjs";
 import { evaluateConfirmChannel, isEligibleConfirmation, judgeConfirmation } from "../e2e/confirm-gate.mjs";
 import { buildStatusText, createSpeechSink, REAL_CLOCK, splitSpeakable, STATUS_TEXT } from "../src/front/live-status.mjs";
+import { evaluateLightChatGate } from "../src/front/light-chat-gate.mjs";
 import * as phrases from "../src/front/phrases.mjs";
 import { extractTurnOutcomeFromEntries } from "./entries.mjs";
 
@@ -514,6 +515,21 @@ export function createLiveHandoff(options = {}) {
     }
     dropSpentPieces(state);
     record.text = pieces.map((piece) => piece.text).join(" ");
+    const gate = evaluateLightChatGate(record.text);
+    if (gate.handledLocally) {
+      const result = {
+        disposition: "handled_locally",
+        handledLocally: true,
+        reason: gate.reason,
+        callEpoch: record.callEpoch,
+        delegationItemId: record.delegationItemId,
+        text: record.text,
+        speech_delivered: false,
+      };
+      record.state = "handled_locally";
+      settleOnce(record, result, "handled_locally");
+      return undefined;
+    }
     const receipt = receiptDisposition(record);
     emitStatus(record, receipt);
     void speakStatus(record, receipt);
@@ -1213,6 +1229,36 @@ export function createLiveHandoff(options = {}) {
       });
     }
     const session = sessionFor(bodySession);
+    if (rawText !== "") {
+      const gate = evaluateLightChatGate(rawText);
+      if (gate.handledLocally) {
+        if (normalizedText !== "") consumeQuotedPieces(callEpoch, normalizedText);
+        recordTombstone(callEpoch, created.delegationItemId);
+        statusCounts.handled_locally = (statusCounts.handled_locally ?? 0) + 1;
+        lastStatus = {
+          disposition: "handled_locally",
+          callEpoch,
+          delegationItemId: created.delegationItemId,
+          queueDepth: session.order.length,
+          position: null,
+          reason: gate.reason,
+        };
+        try {
+          onStatus(lastStatus);
+        } catch (error) {
+          void error;
+        }
+        return {
+          disposition: "handled_locally",
+          handledLocally: true,
+          reason: gate.reason,
+          callEpoch,
+          delegationItemId: created.delegationItemId,
+          text: rawText,
+          speech_delivered: false,
+        };
+      }
+    }
     if (session.order.length >= HANDOFF_LIMITS.queue) {
       if (normalizedText !== "") consumeQuotedPieces(callEpoch, normalizedText);
       return refuseIntake(created.delegationItemId, callEpoch, bodySession, "queue_full", "capacity");

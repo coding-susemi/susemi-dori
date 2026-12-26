@@ -64,7 +64,7 @@ export const FALLBACK_TRIGGER_CODES = Object.freeze(["LIVE_SIN_QUOTA", "LIVE_UNA
 /** Privacy, DAVE, and backing-thread safety faults end the call; they never fall back. */
 export const TERMINAL_FAULT_CODES = Object.freeze(["LIVE_UNSAFE", "PRIVACY_GATE_VIOLATION", "DAVE_DECRYPT_BLOCKED"]);
 export const BARGE_IN_RMS = 0.04;
-export const BACKCHANNEL_PATTERN = /^(?:응|어|음|예|네|그래|아|오|흠|알았어|알겠어)[.!?\s]*$/u;
+export const BACKCHANNEL_PATTERN = /^(?:응|어|음|예|네|그래|아|오|흠|알았어|알겠어|오케이|오키|굿|고마워|ㅇㅋ)[.!?\s]*$/u;
 /** Terminal call-side delegation records kept for duplicate suppression; tombstones live in the handoff. */
 const DELEGATED_TERMINAL_LIMIT = 128;
 const DEFAULT_CLOSE_TIMEOUT_MS = 8_000;
@@ -479,6 +479,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   const stats = {
     delegations: 0,
     deliveries: 0,
+    handledLocally: 0,
     duplicatesIgnored: 0,
     aliases: 0,
     queueRejections: 0,
@@ -1591,6 +1592,7 @@ export function createCodexDiscordCall({ call, adapters = {}, fallback = {}, log
   /** Terminal accounting: deliveries means the status speech actually reached the lane. */
   function accountTerminalResult(result) {
     const disposition = typeof result?.disposition === "string" ? result.disposition : "unknown";
+    if (disposition === "handled_locally") stats.handledLocally += 1;
     if (disposition === "duplicate_ignored" && typeof result?.aliasedTo === "string") stats.aliases += 1;
     if (disposition === "queue_full") stats.queueRejections += 1;
     if (disposition === "delivered" || disposition === "no_speech") stats.completions += 1;
